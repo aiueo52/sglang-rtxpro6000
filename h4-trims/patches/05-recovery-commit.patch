@@ -1,0 +1,366 @@
+diff --git a/python/sglang/srt/layers/attention/hybrid_linear_attn_backend.py b/python/sglang/srt/layers/attention/hybrid_linear_attn_backend.py
+--- a/python/sglang/srt/layers/attention/hybrid_linear_attn_backend.py
++++ b/python/sglang/srt/layers/attention/hybrid_linear_attn_backend.py
+@@ -34,6 +34,7 @@
+ )
+ from sglang.srt.layers.radix_attention import RadixAttention
+ from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
++from sglang.srt.mem_cache.pb_recovery_fence import _PB_TRIM5, register_recovery_event
+ from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
+ from sglang.srt.model_executor.model_runner import ModelRunner
+ from sglang.srt.runtime_context import (
+@@ -998,6 +999,13 @@
+         self._commit_glue_fused = (
+             self._recover_ssm and envs.SGLANG_OPT_COMMIT_GLUE_FUSED.get()
+         )
++        if _PB_TRIM5:
++            self._pb_separate_plan = (
++                self._commit_glue_fused and envs.SGLANG_ENABLE_OVERLAP_PLAN_STREAM.get()
++            )
++            self._pb_plan_commit_pending = False
++            if self._commit_glue_fused:
++                self._pb_commit_pool = linear_attn_backend.req_to_token_pool.mamba_pool
+         if self._commit_glue_fused:
+             logger.info("SGLANG_OPT_COMMIT_GLUE_FUSED on: RecoverSSM commit glue fused")
+         # gdn_mtp_cache_mode=none recovery overlap: run the (eager) SSM-state
+@@ -1073,6 +1081,12 @@
+             return
+         self._recovery_stream = torch.cuda.Stream()
+         self._recovery_event = torch.cuda.Event()
++        if _PB_TRIM5:
++            # Metadata is allocated, consumed and evicted on this stream only.
++            self._pb_commit_meta_cache = {}
++            pool = getattr(self, "_pb_commit_pool", None)
++            if pool is not None:
++                register_recovery_event(pool, self, self._recovery_event)
+         self._recovery_join_event = torch.cuda.Event()
+         self._recovery_stream_ctx = torch.cuda.stream(self._recovery_stream)
+ 
+@@ -1107,6 +1121,22 @@
+             )
+             return
+         if not in_capture:
++            if (
++                _PB_TRIM5
++                and not self._recovery_event_pending
++                and self._pb_separate_plan
++                and self._pb_plan_commit_pending
++                and (
++                    forward_batch.forward_mode.is_target_verify()
++                    or forward_batch.forward_mode.is_idle()
++                )
++            ):
++                # The plan rewrites the fixed physical slot indices lent to scatter.
++                # A width drain or prefill may already have joined on forward.
++                # Ordinary replay takes only the existing target wait below.
++                if not self._recovery_event.query():
++                    self._recovery_event.wait()
++                self._pb_plan_commit_pending = False
+             self._wait_recovery_if_pending()
+         for attn_backend in self.attn_backend_list:
+             attn_backend.init_forward_metadata_out_graph(
+@@ -2089,14 +2119,38 @@
+             return False
+         # Accept and track slots are disjoint pool slots, as the existing
+         # fused_conv_window_scatter_multi (one launch for both sets) relies on.
+-        fused_commit_glue_scatter(
+-            conv_pairs=conv_pairs,
+-            flat_pairs=flat_pairs,
+-            dst_indices_raw=state_indices_tensor,
+-            step_indices_raw=last_correct_step_indices,
+-            dst_indices2_raw=mamba_track_indices,
+-            step_indices2_raw=mamba_steps_to_track,
+-        )
++        side = (_PB_TRIM5 and self._recovery_event_pending and mamba_track_indices is None
++                and not torch.cuda.is_current_stream_capturing())
++        if side:
++            # The recovery producer fork in _no_cache_mtp_recompute follows
++            # all four verify inputs. Track slots can be consumed by radix
++            # outside target metadata; keep that case on the caller's stream.
++            self._recovery_join_event.record()
++            self._recovery_stream.wait_event(self._recovery_join_event)
++            with self._recovery_stream_ctx:
++                for tensor in (state_indices_tensor, last_correct_step_indices):
++                    tensor.record_stream(self._recovery_stream)
++                for dst, src in conv_pairs + flat_pairs:
++                    dst.record_stream(self._recovery_stream)
++                    src.record_stream(self._recovery_stream)
++                try:
++                    fused_commit_glue_scatter(
++                        conv_pairs=conv_pairs, flat_pairs=flat_pairs,
++                        dst_indices_raw=state_indices_tensor, step_indices_raw=last_correct_step_indices,
++                        meta_cache=self._pb_commit_meta_cache,
++                    )
++                finally:
++                    self._recovery_event.record(self._recovery_stream)
++                    self._pb_plan_commit_pending = True
++        else:
++            fused_commit_glue_scatter(
++                conv_pairs=conv_pairs,
++                flat_pairs=flat_pairs,
++                dst_indices_raw=state_indices_tensor,
++                step_indices_raw=last_correct_step_indices,
++                dst_indices2_raw=mamba_track_indices,
++                step_indices2_raw=mamba_steps_to_track,
++            )
+         return True
+ 
+ 
+diff --git a/python/sglang/kernels/ops/mamba/mamba_state_scatter_triton.py b/python/sglang/kernels/ops/mamba/mamba_state_scatter_triton.py
+--- a/python/sglang/kernels/ops/mamba/mamba_state_scatter_triton.py
++++ b/python/sglang/kernels/ops/mamba/mamba_state_scatter_triton.py
+@@ -1059,6 +1059,7 @@
+     step_indices_raw: torch.Tensor,
+     dst_indices2_raw: torch.Tensor | None = None,
+     step_indices2_raw: torch.Tensor | None = None,
++    *, meta_cache=None,
+ ) -> None:
+     """Bit-exact single launch of the per-pair conv-window and flat scatters for
+     both index sets. Needs ``commit_glue_eligible`` and disjoint accept/track
+@@ -1081,11 +1082,13 @@
+         + tuple(dst.shape)
+         for dst, src in list(conv_pairs) + list(flat_pairs)
+     ) + (len(conv_pairs),)
+-    cached = _commit_glue_meta_cache.get(key)
++    if meta_cache is None:
++        meta_cache = _commit_glue_meta_cache
++    cached = meta_cache.get(key)
+     if cached is None:
+         cached = _commit_glue_build_meta(conv_pairs, flat_pairs, BLOCK_SIZE)
+-        _commit_glue_meta_cache.clear()
+-        _commit_glue_meta_cache[key] = cached
++        meta_cache.clear()
++        meta_cache[key] = cached
+     meta, total_blocks = cached
+ 
+     idx1 = (
+diff --git a/python/sglang/srt/mem_cache/memory_pool.py b/python/sglang/srt/mem_cache/memory_pool.py
+--- a/python/sglang/srt/mem_cache/memory_pool.py
++++ b/python/sglang/srt/mem_cache/memory_pool.py
+@@ -68,6 +68,7 @@
+     mamba_entry_bytes,
+     mha_entry_bytes,
+ )
++from sglang.srt.mem_cache.pb_recovery_fence import _PB_TRIM5, wait_for_pending_commit
+ from sglang.srt.mem_cache.utils import (
+     get_mla_kv_buffer_triton,
+     maybe_init_custom_mem_pool,
+@@ -968,6 +969,8 @@
+ 
+     def clear_slots(self, indices: torch.Tensor):
+         """Zero out mamba state at the given pool indices. Must run on forward stream."""
++        if _PB_TRIM5:
++            wait_for_pending_commit(self)
+         for sibling in self._slot_siblings:
+             sibling.reset_slots(indices)
+         if self._should_fuse_slot_ops():
+@@ -1009,6 +1012,8 @@
+         caps the donate to the last flush boundary. The dst cursor is reset to 0
+         (the copied checkpoint has no pending ring entries).
+         """
++        if _PB_TRIM5:
++            wait_for_pending_commit(self)
+         if self.replayssm_write_pos is not None and self.debug_memory_pool:
+             # Debug-only (syncs): catch any copy of an active, un-flushed slot.
+             src_wp = self.replayssm_write_pos[src_indices]
+@@ -1694,6 +1699,8 @@
+             req.mamba_last_track_idx = None
+ 
+     def clear(self):
++        if _PB_TRIM5:
++            wait_for_pending_commit(self.mamba_pool)
+         logger.info("Reset HybridReqToTokenPool")
+         super().clear()
+         self.mamba_allocator.clear()
+diff --git a/python/sglang/srt/mem_cache/mamba_checkpoint_pool.py b/python/sglang/srt/mem_cache/mamba_checkpoint_pool.py
+--- a/python/sglang/srt/mem_cache/mamba_checkpoint_pool.py
++++ b/python/sglang/srt/mem_cache/mamba_checkpoint_pool.py
+@@ -53,6 +53,7 @@
+ import torch
+ 
+ from sglang.srt.mem_cache.allocator.mamba import MambaSlotAllocator
++from sglang.srt.mem_cache.pb_recovery_fence import _PB_TRIM5, wait_for_pending_commit
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -245,6 +246,8 @@
+     def store_from_active(self, active_mamba_pool, active_slots, ckpt_slots) -> None:
+         """Quantize temporal + copy conv from the active pool into checkpoint slots
+         (the radix donate / cache-store)."""
++        if _PB_TRIM5:
++            wait_for_pending_commit(active_mamba_pool)
+         cache = active_mamba_pool.mamba_cache
+         self.temporal.store_from_pool(cache.temporal, active_slots, ckpt_slots)
+         for i, c in enumerate(self.conv):
+@@ -253,6 +256,8 @@
+     def load_to_active(self, active_mamba_pool, ckpt_slots, active_slots) -> None:
+         """Dequantize temporal + copy conv from checkpoint slots into the active pool
+         (the cache-hit copy-on-write)."""
++        if _PB_TRIM5:
++            wait_for_pending_commit(active_mamba_pool)
+         cache = active_mamba_pool.mamba_cache
+         self.temporal.copy_to_pool(cache.temporal, ckpt_slots, active_slots)
+         for i, c in enumerate(self.conv):
+diff --git a/python/sglang/srt/mem_cache/multi_ended_allocator.py b/python/sglang/srt/mem_cache/multi_ended_allocator.py
+--- a/python/sglang/srt/mem_cache/multi_ended_allocator.py
++++ b/python/sglang/srt/mem_cache/multi_ended_allocator.py
+@@ -38,6 +38,7 @@
+     alloc_extend_kernel,
+ )
+ from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
++from sglang.srt.mem_cache.pb_recovery_fence import _PB_TRIM5, wait_for_pending_commit
+ from sglang.srt.mem_cache.unified_memory_pool import (
+     UnifiedKVPool,
+     UnifiedMLATokenToKVPool,
+@@ -268,6 +269,8 @@
+ 
+     def clear(self) -> None:
+         """Reset to initial state. Pages in `[0, min_page_index)` are reserved."""
++        if _PB_TRIM5 and self.sub_pool_name == "mamba":
++            wait_for_pending_commit(self._kvcache)
+         if self.grow_direction == "up":
+             self.watermark_physical = self.min_page_index
+         else:
+@@ -983,6 +986,9 @@
+             if not self.is_not_in_free_group:
+                 self.free_group.append(self._copy_for_free_group(free_index))
+                 return
++            # Even a boundary free without a move can hand these bytes to KV.
++            if _PB_TRIM5 and self.sub_pool_name == "mamba":
++                wait_for_pending_commit(self._kvcache)
+             if self.lazy_compaction:
+                 self._free_lazy(free_index)
+                 return
+diff --git a/python/sglang/srt/mem_cache/pool_host/mamba.py b/python/sglang/srt/mem_cache/pool_host/mamba.py
+--- a/python/sglang/srt/mem_cache/pool_host/mamba.py
++++ b/python/sglang/srt/mem_cache/pool_host/mamba.py
+@@ -9,6 +9,7 @@
+ import torch
+ 
+ from sglang.srt.mem_cache.memory_pool import MambaPool
++from sglang.srt.mem_cache.pb_recovery_fence import _PB_TRIM5, wait_for_pending_commit
+ from sglang.srt.mem_cache.pool_host.base import (
+     HostKVCache,
+     host_memory_budget_bytes,
+@@ -555,6 +556,9 @@
+         self, device_pool, host_indices, device_indices, io_backend="kernel"
+     ) -> None:
+         """Restore slot-indexed PLE state before any layer is released."""
++        # L2 calls this once before its layer loop, including conv-only pools.
++        if _PB_TRIM5:
++            wait_for_pending_commit(device_pool)
+         if not self.slot_sibling_specs:
+             return
+         host_slots = host_indices.to("cpu").tolist()
+@@ -575,6 +579,8 @@
+     def backup_from_device_all_layer(
+         self, device_pool, host_indices, device_indices, io_backend="kernel"
+     ):
++        if _PB_TRIM5:
++            wait_for_pending_commit(device_pool)
+         if self.layout in ["page_first", "page_first_direct"]:
+             # no ssm state on conv-only models: a 0-size batched memcpy errors
+             if self.temporal_state_elem_size > 0:
+diff --git a/python/sglang/srt/disaggregation/prefill.py b/python/sglang/srt/disaggregation/prefill.py
+--- a/python/sglang/srt/disaggregation/prefill.py
++++ b/python/sglang/srt/disaggregation/prefill.py
+@@ -68,6 +68,7 @@
+     release_kv_cache,
+ )
+ from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
++from sglang.srt.mem_cache.pb_recovery_fence import _PB_TRIM5, wait_for_pending_commit
+ from sglang.srt.observability.req_time_stats import set_schedule_time_batch
+ from sglang.srt.runtime_context import (
+     get_disagg,
+@@ -1180,6 +1181,9 @@
+             c128_seq_len = transfer_input_len
+ 
+             def _mamba_payload():
++                # The blocking index D2H below completes before the peer gets the address.
++                if _PB_TRIM5:
++                    wait_for_pending_commit(self.req_to_token_pool.mamba_pool)
+                 return [
+                     self.req_to_token_pool.translate_mamba_indices(
+                         self.req_to_token_pool.req_index_to_mamba_index_mapping[
+diff --git a/python/sglang/srt/disaggregation/decode.py b/python/sglang/srt/disaggregation/decode.py
+--- a/python/sglang/srt/disaggregation/decode.py
++++ b/python/sglang/srt/disaggregation/decode.py
+@@ -89,6 +89,7 @@
+     KVCache,
+     ReqToTokenPool,
+ )
++from sglang.srt.mem_cache.pb_recovery_fence import _PB_TRIM5, wait_for_pending_commit
+ from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+ from sglang.srt.observability.req_time_stats import (
+     set_schedule_time_batch,
+@@ -1374,6 +1375,9 @@
+             seq_len = origin_input_len
+ 
+             def _mamba_payload():
++                # The blocking index D2H below completes before the peer gets the address.
++                if _PB_TRIM5:
++                    wait_for_pending_commit(self.req_to_token_pool.mamba_pool)
+                 return [
+                     self.req_to_token_pool.translate_mamba_indices(
+                         self.req_to_token_pool.req_index_to_mamba_index_mapping[
+diff --git a/python/sglang/srt/managers/scheduler_components/weight_updater.py b/python/sglang/srt/managers/scheduler_components/weight_updater.py
+--- a/python/sglang/srt/managers/scheduler_components/weight_updater.py
++++ b/python/sglang/srt/managers/scheduler_components/weight_updater.py
+@@ -41,6 +41,7 @@
+     UpdateWeightsFromTensorReqInput,
+     UpdateWeightsFromTensorReqOutput,
+ )
++from sglang.srt.mem_cache.pb_recovery_fence import _PB_TRIM5, wait_for_pending_commit
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -217,6 +218,14 @@
+ 
+         if tags is None or len(tags) == 0:
+             tags = GPU_MEMORY_ALL_TYPES
++
++        if _PB_TRIM5 and (
++            GPU_MEMORY_TYPE_KV_CACHE in tags or GPU_MEMORY_TYPE_CUDA_GRAPH in tags
++        ):
++            # Native teardown can release these addresses outside the current
++            # stream. Complete this pool's producers before deregister/pause.
++            req_pool = self.tp_worker.model_runner.req_to_token_pool
++            wait_for_pending_commit(getattr(req_pool, "mamba_pool", None), host=True)
+ 
+         for tag in tags:
+             self.offload_tags.add(tag)
+diff --git a/python/sglang/srt/mem_cache/pb_recovery_fence.py b/python/sglang/srt/mem_cache/pb_recovery_fence.py
+new file mode 100644
+--- /dev/null
++++ b/python/sglang/srt/mem_cache/pb_recovery_fence.py
+@@ -0,0 +1,30 @@
++"""Fence physical Mamba slot consumers outside target forward metadata."""
++import os
++import weakref
++
++
++_PB_TRIM5 = os.environ.get("HBMTP_PB_TRIM5", "0") == "1"
++
++
++def register_recovery_event(pool, backend, event):
++    """Keep each producer's reusable event on its physical pool, across width switches."""
++    # Registration is on backend stream creation, never on an ordinary verify step.
++    # A retired backend may still have a write in flight. Keep that event alive.
++    entries = tuple(
++        (owner, done)
++        for owner, done in getattr(pool, "_pb_recovery_events", ())
++        if owner() is not None or not done.query()
++    )
++    pool._pb_recovery_events = (*entries, (weakref.ref(backend), event))
++
++
++def wait_for_pending_commit(pool, *, host=False):
++    """Fence the current stream, or the host before native memory teardown."""
++    # A wait on the plan/forward/transfer stream is local to that stream. Never
++    # consume the target's pending flag or drop an event after enqueuing a wait.
++    for _, event in getattr(pool, "_pb_recovery_events", ()):
++        if not event.query():
++            if host:
++                event.synchronize()
++            else:
++                event.wait()

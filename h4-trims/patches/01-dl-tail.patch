@@ -1,0 +1,30 @@
+diff --git a/python/sglang/srt/speculative/eagle_worker_v2.py b/python/sglang/srt/speculative/eagle_worker_v2.py
+--- a/python/sglang/srt/speculative/eagle_worker_v2.py
++++ b/python/sglang/srt/speculative/eagle_worker_v2.py
+@@ -160,6 +160,7 @@
+ 
+ 
+ logger = logging.getLogger(__name__)
++_PB_TRIM1 = os.environ.get("HBMTP_PB_TRIM1", "0") == "1"
+ 
+ #: N1 stage A -- serve the draft's hot-vocab lm_head as NVFP4 instead of the FP8 row
+ #: slice of the target head. Off by default; see _install_nvfp4_draft_head.
+@@ -1442,7 +1443,7 @@
+             forward_batch,
+             enabled=self.index_share_for_mtp_iteration,
+             keep_carry_seed=self.seed_dsa_topk_from_draft_extend,
+-        ):
++        ), contextlib.ExitStack() as tail:
+             for i in range(self.speculative_num_steps):
+                 if draft_tokens_topk1 is not None:
+                     input_ids = topk_index.flatten()
+@@ -1457,6 +1458,9 @@
+                 if i == self.speculative_num_steps - 1:
+                     break
+ 
++                if dl_enabled and _PB_TRIM1 and i == 3 and self.speculative_num_steps > 5:
++                    # Only leaf IFs may enlist the shared QSA stream during this tail capture.
++                    tail.enter_context(conditional_if(self._dl_predicate))
+                 with (
+                     conditional_if(self._dl_predicate)
+                     if dl_enabled else contextlib.nullcontext()

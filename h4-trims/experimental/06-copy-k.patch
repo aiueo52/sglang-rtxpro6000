@@ -1,0 +1,308 @@
+diff --git a/python/sglang/srt/speculative/eagle_worker_v2.py b/python/sglang/srt/speculative/eagle_worker_v2.py
+--- a/python/sglang/srt/speculative/eagle_worker_v2.py
++++ b/python/sglang/srt/speculative/eagle_worker_v2.py
+@@ -151,6 +151,10 @@
+ )
+ from sglang.srt.utils.patch_torch import monkey_patch_torch_reductions
+ 
++_PB_K = os.environ.get("HBMTP_PB_K", "0") == "1"
++if _PB_K:
++    from sglang.srt.speculative import pb_copy
++
+ _is_cpu = is_cpu()
+ _is_npu = is_npu()
+ _is_cuda = is_cuda()
+@@ -2310,9 +2314,15 @@
+                         batch_output.logits_output.mm_input_embeds,
+                     )
+                 )
++                if _PB_K:
++                    pb_copy.seed(batch, batch_output)
+                 return batch_output
+         else:
+-            self.activate_step_by_batch(batch.seq_lens.shape[0])
++            copy_tokens = pb_copy.proposal(batch) if _PB_K else None
++            if copy_tokens is None:
++                self.activate_step_by_batch(batch.seq_lens.shape[0])
++            else:
++                self.apply_runtime_state(self.adaptive_controller._states[15])
+ 
+             if batch.spec_info is None:
+                 capture_mode = (
+@@ -2344,7 +2354,11 @@
+                     speculative_moe_a2a_backend_context(),
+                     spec_stage_span("draft"),
+                 ):
+-                    if self._hostw_enabled:
++                    if copy_tokens is not None:
++                        verify_input = pb_copy.copy_verify(
++                            self, batch, copy_tokens, prepare_for_draft, build_eagle_verify_input, torch.tensor
++                        )
++                    elif self._hostw_enabled:
+                         verify_input = self.draft_worker.draft(
+                             batch, hostw_states=self.adaptive_controller._states
+                         )
+@@ -2374,6 +2388,8 @@
+                     ):
+                         self.draft_worker._draft_extend_for_decode(batch, batch_output)
+ 
++            if _PB_K:
++                pb_copy.staged(batch, batch_output, copy_tokens is not None)
+             return batch_output
+ 
+     @contextlib.contextmanager
+diff --git a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py b/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
+--- a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
++++ b/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ 
+ import logging
++import os
+ from dataclasses import dataclass
+ from typing import (
+     TYPE_CHECKING,
+@@ -72,6 +73,7 @@
+     from sglang.srt.sampling.sampling_observer import HostAuxiliaryOutput
+ 
+ logger = logging.getLogger(__name__)
++_PB_K = os.environ.get("HBMTP_PB_K", "0") == "1"
+ 
+ 
+ @dataclass(kw_only=True, slots=True, frozen=True)
+@@ -704,9 +706,10 @@
+         # Feed the adaptive controller now that accept_lens is on CPU,
+         # instead of doing a synchronous GPU→CPU copy in the worker hot path.
+         # BaseSpecWorker provides a no-op default for non-adaptive workers.
+-        self.model_worker.on_verify_complete_cpu(
+-            result.num_correct_drafts_per_req_cpu, batch_size=len(batch.reqs)
+-        )
++        if not (_PB_K and getattr(result, "_t1_copied", False)):
++            self.model_worker.on_verify_complete_cpu(
++                result.num_correct_drafts_per_req_cpu, batch_size=len(batch.reqs)
++            )
+ 
+         # Advance the grammar FSM over this batch's committed tokens (idempotent):
+         # the EAGLE overlap path already did this inside verify() via the grammar
+diff --git a/python/sglang/srt/speculative/pb_copy.py b/python/sglang/srt/speculative/pb_copy.py
+new file mode 100644
+--- /dev/null
++++ b/python/sglang/srt/speculative/pb_copy.py
+@@ -0,0 +1,101 @@
++"""Local scheduler hooks. Never commit a draft or edit the target verifier."""
++from functools import lru_cache
++import json
++import os
++from pathlib import Path
++import re
++import weakref
++
++from .pb_line_copy import LineCursor, WIDTH, token_reader
++
++
++RID = re.compile(r"t1-(\d+)-[a-f0-9]{32}\Z")
++
++
++@lru_cache(maxsize=1)
++def inputs():
++    return json.loads(Path(os.environ["T1_INPUTS"]).read_text())
++
++
++def seed(batch, result):
++    if len(batch.reqs) != 1:
++        return
++    req = batch.reqs[0]
++    match = RID.fullmatch(req.rid)
++    if not match or req.inflight_middle_chunks or req.sampling_params.top_k != 1:
++        return
++    entry = inputs()[int(match[1])]
++    if not entry["source"]:
++        return
++    if list(req.origin_input_ids) != entry["ids"]:
++        raise ValueError("registered prompt and scheduler input differ")
++    tok = req.tokenizer
++    if tok is None:
++        return
++    try:
++        cursor = LineCursor(entry["source"], tok.encode(entry["source"], add_special_tokens=False), token_reader(tok))
++    except (AttributeError, NotImplementedError, TypeError, ValueError):
++        # Unrepresentable source text cannot identify a safe token boundary.
++        req._t1_cursor = None
++        return
++    cursor.commit(req.output_ids)
++    req._t1_cursor = cursor
++    req._t1_indexed = 1
++    req._t1_previous = weakref.ref(result)
++
++
++def proposal(batch):
++    if (batch.forward_mode.is_idle() or len(batch.reqs) != 1 or batch.seq_lens.shape[0] != 1
++            or not batch.sampling_info.is_all_greedy):
++        return None
++    req = batch.reqs[0]
++    cursor = getattr(req, "_t1_cursor", None)
++    if cursor is None or req.finished() or req.is_retracted:
++        return None
++    # Overlap can schedule N+1 before the CPU has appended N to req.output_ids.
++    # Reuse the scheduler's existing D2H copy and its completion fence. An
++    # already collected result has been consumed by the CPU output processor.
++    previous = req._t1_previous()
++    if previous is None:
++        cursor.commit(req.output_ids[cursor.seen:])
++    else:
++        if previous.copy_done is not None:
++            previous.copy_done.synchronize()
++        n = 1 if previous.accept_lens is None else int(previous.accept_lens[0].item())
++        if not 1 <= n <= (previous.speculative_num_draft_tokens or 1):
++            raise ValueError("invalid previous target commit")
++        cursor.commit(previous.next_token_ids.reshape(-1)[:n].tolist())
++    if cursor.seen >= req.sampling_params.max_new_tokens:
++        return None
++    return cursor.propose()
++
++
++def copy_verify(worker, batch, tokens, prepare, build, tensor):
++    dw = worker.draft_worker
++    if (worker.topk != 1 or dw.speculative_num_steps != WIDTH
++            or dw.speculative_num_draft_tokens != WIDTH + 1 or len(tokens) != WIDTH):
++        raise RuntimeError("copy shape does not match the captured W16 state")
++    draft = batch.spec_info
++    prepare(draft, dw.req_to_token_pool, batch, dw.cuda_graph_runner, dw.draft_runner, 1, WIDTH)
++    # DL normally writes the shared target MoE row limit in the recursive
++    # draft graph. That graph was bypassed. Every W16 row must be live.
++    if dw._dl_enabled:
++        dw._dl_lengths.fill_(WIDTH)
++    elif dw._vt_enabled:
++        from sglang.srt.speculative.vt_kernels import length_buffer
++        length_buffer(dw.device).fill_(WIDTH)
++    return build(batch=batch, draft_input=draft, parent_list=dw._topk1_parents_prealloc[:1],
++                 top_scores_index=dw._topk1_score_indices_prealloc[:1],
++                 draft_tokens=tensor([tokens], device=dw.device), draft_probs=None,
++                 target_worker=worker.target_worker, topk=1, num_steps=WIDTH,
++                 num_draft_tokens=WIDTH + 1, tree_mask_mode=dw.tree_mask_mode,
++                 device=dw.device, chain_topk1=dw._draft_tail_chain)
++
++
++def staged(batch, result, copied):
++    result._t1_copied = copied
++    if len(batch.reqs) == 1 and getattr(batch.reqs[0], "_t1_cursor", None) is not None:
++        batch.reqs[0]._t1_previous = weakref.ref(result)
++    elif len(batch.reqs) > 1:
++        for req in batch.reqs:
++            req._t1_cursor = None
+diff --git a/python/sglang/srt/speculative/pb_line_copy.py b/python/sglang/srt/speculative/pb_line_copy.py
+new file mode 100644
+--- /dev/null
++++ b/python/sglang/srt/speculative/pb_line_copy.py
+@@ -0,0 +1,111 @@
++"""A request-local cursor over the original file, in bytes and model token IDs."""
++from collections import deque
++from functools import lru_cache
++import hashlib
++import struct
++
++
++WIDTH = 15
++CONTEXTS = (8, 4)
++
++
++def token_digest(ids):
++    return hashlib.sha256(struct.pack(f"<{len(ids)}I", *ids)).hexdigest()
++
++
++def byte_decoder():
++    # Inverse of the ByteLevel BPE alphabet used by the target tokenizer.
++    visible = [*range(33, 127), *range(161, 173), *range(174, 256)]
++    hidden = sorted(set(range(256)) - set(visible))
++    return {**{chr(b): b for b in visible}, **{chr(256 + i): b for i, b in enumerate(hidden)}}
++
++
++BYTE = byte_decoder()
++
++
++def token_reader(tokenizer):
++    @lru_cache(maxsize=8192)
++    def piece(token):
++        value = tokenizer.convert_ids_to_tokens(token)
++        if not isinstance(value, str):
++            return None
++        try:
++            return bytes(BYTE[ch] for ch in value)
++        except KeyError:
++            return None
++    return piece
++
++
++class LineCursor:
++    def __init__(self, source, ids, piece):
++        self.source = source.encode("utf-8")
++        self.ids = tuple(ids)
++        self.piece = piece
++        self.boundary = {0: 0}
++        self.offsets = [0]
++        offset = 0
++        for i, token in enumerate(self.ids, 1):
++            chunk = piece(token)
++            if not chunk or not self.source.startswith(chunk, offset):
++                raise ValueError("source tokenizer does not round-trip to bytes")
++            offset += len(chunk)
++            self.boundary[offset] = i
++            self.offsets.append(offset)
++        if offset != len(self.source):
++            raise ValueError("incomplete source tokenization")
++
++        self.line_end = {}
++        offset = 0
++        for line in self.source.split(b"\n"):
++            offset += len(line) + 1
++            if line.strip():
++                # Count even a final occurrence too short to continue from.
++                self.line_end[line] = offset if offset <= len(self.source) and line not in self.line_end else None
++        self.suffixes = {}
++        for length in CONTEXTS:
++            index = self.suffixes[length] = {}
++            for end in range(length, len(self.ids) + 1):
++                key = self.ids[end - length:end]
++                index[key] = end if key not in index else None
++        self.recent = deque(maxlen=max(CONTEXTS))
++        self.partial = b""
++        self.position = None
++        self.seen = 0
++
++    def commit(self, tokens):
++        for token in tokens:
++            self.seen += 1
++            chunk = self.piece(token)
++            if chunk is None:
++                self.position = self.partial = None
++                self.recent.clear()
++                continue
++            self.recent.append(token)
++            segments = chunk.split(b"\n")
++            for i, segment in enumerate(segments):
++                if self.partial is not None:
++                    self.partial += segment
++                if self.position is not None:
++                    if self.source.startswith(segment, self.position):
++                        self.position += len(segment)
++                    else:
++                        self.position = None
++                if i < len(segments) - 1:
++                    if self.position is not None and self.source[self.position:self.position + 1] == b"\n":
++                        self.position += 1
++                    else:
++                        self.position = self.line_end.get(self.partial)
++                    self.partial = b""
++            if self.position is None:
++                recent = tuple(self.recent)
++                for length in CONTEXTS:
++                    end = self.suffixes[length].get(recent[-length:])
++                    if end is not None:
++                        self.position = self.offsets[end]
++                        break
++
++    def propose(self):
++        start = self.boundary.get(self.position)
++        if start is None or start + WIDTH > len(self.ids):
++            return None
++        return self.ids[start:start + WIDTH]

@@ -1,0 +1,152 @@
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -2028,6 +2028,7 @@
+         hidden_states: torch.Tensor,
+         positions: torch.Tensor,
+         forward_batch: ForwardBatch,
++        deferred_copies=None,
+     ) -> torch.Tensor:
+         from sglang.srt.layers.attention.qsa.glue import (
+             get_qsa_indexer_metadata,
+@@ -2056,6 +2057,16 @@
+             sparse_backend, "should_capture_mtp_sparse_indices", None
+         )
+         if should_capture is not None and should_capture(forward_batch):
++            if deferred_copies is not None:
++                side = torch.cuda.current_stream()
++                # Record after the indexer but before the anchor/copy kernels.
++                deferred_copies[side] = side.record_event()
++                spec = forward_batch.spec_info
++                _rnd_record_stream((forward_batch.req_pool_indices,
++                                    getattr(forward_batch, "extend_seq_lens", None),
++                                    getattr(spec, "extend_seq_lens_tensor", None),
++                                    getattr(spec, "num_accept_tokens", None),
++                                    indexer_metadata.sequence_lengths, indexer_metadata.token_to_batch_idx), side)
+             sparse_backend.capture_mtp_sparse_indices(
+                 topk_indices, forward_batch, self.layer_id, metadata=indexer_metadata
+             )
+@@ -2079,10 +2090,14 @@
+             # QSA-private pool buffers, so it runs concurrently with the main
+             # qkv projection + norm/rope chain.
+             current_stream = torch.cuda.current_stream()
++            pending = getattr(forward_batch, "_pb_qsa_copies", None)
+             self.alt_stream.wait_stream(current_stream)
++            if pending is not None:
++                pending[self.alt_stream] = None
++                _rnd_record_stream((hidden_states, positions), self.alt_stream)
+             with torch.cuda.stream(self.alt_stream):
+                 topk_indices = self._compute_qsa_topk_indices(
+-                    hidden_states, positions, forward_batch
++                    hidden_states, positions, forward_batch, pending
+                 )
+ 
+         q, k, v, gate = self._prepare_qkv_gate(
+@@ -2092,7 +2107,11 @@
+         )
+ 
+         if overlap_indexer:
+-            current_stream.wait_stream(self.alt_stream)
++            ready = pending[self.alt_stream] if pending is not None else None
++            if ready is not None:
++                current_stream.wait_event(ready)
++            else:
++                current_stream.wait_stream(self.alt_stream)
+             # Allocated on alt_stream, consumed by attention on the current
+             # stream; tell the caching allocator before alt_stream is reused.
+             topk_indices.record_stream(current_stream)
+diff --git a/python/sglang/srt/models/qwen4_exp_mtp.py b/python/sglang/srt/models/qwen4_exp_mtp.py
+--- a/python/sglang/srt/models/qwen4_exp_mtp.py
++++ b/python/sglang/srt/models/qwen4_exp_mtp.py
+@@ -27,6 +27,7 @@
+ from sglang.srt.utils import add_prefix, is_npu, set_weight_attrs
+ 
+ logger = logging.getLogger(__name__)
++_PB_TRIM3 = os.environ.get("HBMTP_PB_TRIM3", "0") == "1"
+ 
+ # Route the MTP entry projections through the tuned skinny BF16 GEMV at
+ # decode sizes (SGLANG_MTP_FC_GEMV=1).
+@@ -570,39 +571,50 @@
+         input_embeds: Optional[torch.Tensor] = None,
+         **kwargs,
+     ):
+-        with self._npu_quant_context():
+-            embed_proj = self._table_embed_proj(input_ids, forward_batch, input_embeds)
+-            if embed_proj is None:
+-                input_embeds = self._prepare_input_embeds(
+-                    input_ids, forward_batch, input_embeds
+-                )
+-            hidden_states = forward_batch.spec_info.hidden_states
+-            if not forward_batch.forward_mode.is_idle():
+-                hidden_states = self._mtp_input_fusion(
+-                    input_embeds, hidden_states, embed_proj
+-                )
+-
+-            with get_global_expert_distribution_recorder().disable_this_region():
+-                model_output = self.model(
+-                    input_ids,
+-                    positions,
+-                    forward_batch,
+-                    hidden_states,
+-                )
+-
+-            hc_hidden_states = None
+-            if isinstance(model_output, tuple):
+-                hidden_states, hc_hidden_states = model_output
+-            else:
+-                hidden_states = model_output
+-
+-        logits_output = self.logits_processor(
+-            input_ids, hidden_states, self.lm_head, forward_batch
+-        )
+-        self._set_hc_logits_hidden_states(
+-            logits_output, hc_hidden_states, forward_batch
+-        )
+-        return logits_output
++        deferred_copies = None
++        if _PB_TRIM3 and forward_batch.forward_mode.is_draft_extend_v2():
++            deferred_copies = {}
++            forward_batch._pb_qsa_copies = deferred_copies
++        try:
++            with self._npu_quant_context():
++                embed_proj = self._table_embed_proj(input_ids, forward_batch, input_embeds)
++                if embed_proj is None:
++                    input_embeds = self._prepare_input_embeds(
++                        input_ids, forward_batch, input_embeds
++                    )
++                hidden_states = forward_batch.spec_info.hidden_states
++                if not forward_batch.forward_mode.is_idle():
++                    hidden_states = self._mtp_input_fusion(
++                        input_embeds, hidden_states, embed_proj
++                    )
++
++                with get_global_expert_distribution_recorder().disable_this_region():
++                    model_output = self.model(
++                        input_ids,
++                        positions,
++                        forward_batch,
++                        hidden_states,
++                    )
++
++                hc_hidden_states = None
++                if isinstance(model_output, tuple):
++                    hidden_states, hc_hidden_states = model_output
++                else:
++                    hidden_states = model_output
++
++            logits_output = self.logits_processor(
++                input_ids, hidden_states, self.lm_head, forward_batch
++            )
++            self._set_hc_logits_hidden_states(
++                logits_output, hc_hidden_states, forward_batch
++            )
++            return logits_output
++        finally:
++            if deferred_copies is not None:
++                # Join each participating stream once, including partial forwards.
++                del forward_batch._pb_qsa_copies
++                for stream in deferred_copies:
++                    torch.cuda.current_stream().wait_stream(stream)
+ 
+ 
+ EntryClass = [Qwen4ExpForCausalLMMTP]
