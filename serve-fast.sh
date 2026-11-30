@@ -172,6 +172,9 @@ if [ "$PROFILE" = wa ] && [ "$CONC" != 1 ]; then
   WA_MEM_FRACTION="${WA_MEM_FRACTION:-0.96}"
   export SGLANG_FP8_W8A16_GEMV_MAX_M="${SGLANG_FP8_W8A16_GEMV_MAX_M:-32}"
   export SGLANG_NVFP4_GEMV_MAX_M="${SGLANG_NVFP4_GEMV_MAX_M:-32}"
+  # OUTPUT-CHANGING: target GDN in_proj_qkvz through the NVFP4 GEMV for small decode batches (an FP8 copy stays for
+  # prefill). Costs about 0.55 GB of KV pool; falls back to FP8 by itself on a shape mismatch or OOM. Off: SGLANG_GDN_QKVZ_NVFP4=0
+  export SGLANG_GDN_QKVZ_NVFP4="${SGLANG_GDN_QKVZ_NVFP4:-1}"
   export SGLANG_OPT_MAMBA_NONE_MODE_SIZING="${SGLANG_OPT_MAMBA_NONE_MODE_SIZING:-1}"
 fi
 if [ "$CONC" != 1 ]; then
@@ -261,6 +264,68 @@ export SGLANG_MOE_PRUNE_IN_PROLOGUE=${SGLANG_MOE_PRUNE_IN_PROLOGUE:-1}
 export SGLANG_LMHEAD_NVFP4=${SGLANG_LMHEAD_NVFP4:-0}
 export FLASHINFER_MOE_PACK_GROUPS=${FLASHINFER_MOE_PACK_GROUPS:-1}
 export SGLANG_TRITON_PDL=${SGLANG_TRITON_PDL:-1}
+# Start-up path (cold start, RTX PRO 6000 Max-Q, 32 GB HiCache). Each switch is read only at start-up; set it to 0 (or as
+# noted) to get the previous behaviour. Cold ready went from 88.2 s to about 37 s with all of them on.
+# HiCache host pool: fill its pages in paced steps and keep 1 GiB of RAM free while filling (MIN_FREE_MB=2048 = before);
+# touch the pages from 4 threads; pin the pool after the CUDA graphs instead of before them.
+export SGLANG_HICACHE_PACED_POPULATE=${SGLANG_HICACHE_PACED_POPULATE:-1}
+export SGLANG_HICACHE_POPULATE_MIN_FREE_MB="${SGLANG_HICACHE_POPULATE_MIN_FREE_MB:-1024}"
+export SGLANG_HICACHE_POPULATE_TOUCH="${SGLANG_HICACHE_POPULATE_TOUCH:-1}"
+export SGLANG_HICACHE_PREPIN_LATE="${SGLANG_HICACHE_PREPIN_LATE:-1}"
+export SGLANG_HICACHE_POPULATE_TOUCH_THREADS_HICACHE="${SGLANG_HICACHE_POPULATE_TOUCH_THREADS_HICACHE:-4}"
+# Keep Python's cyclic GC off during imports and freeze the objects alive at target load (45.6 -> 39.5 s).
+export SGLANG_LOAD_GC_FREEZE="${SGLANG_LOAD_GC_FREEZE:-1}"
+export SGLANG_IMPORT_GC_OFF="${SGLANG_IMPORT_GC_OFF:-1}"
+# Draft (MTP) and graph set-up: precomputed index plan, one GC pass after graph capture (SGLANG_GRAPH_GC_COLLECT= for
+# every graph), persistent CuTe DSL and GDN DSL compile caches, ahead-of-time GDN kernels (target_verify 12.5 -> 3.1 s),
+# one pinned FlashInfer workspace slab, and the PLE host buffer as anonymous memory (SGLANG_PLE_HOST_ALLOC= for pinned).
+export SGLANG_MTP_INDEX_PLAN="${SGLANG_MTP_INDEX_PLAN:-1}"
+export SGLANG_GRAPH_GC_COLLECT="${SGLANG_GRAPH_GC_COLLECT-once}"
+export SGLANG_CUTE_DSL_PERSIST="${SGLANG_CUTE_DSL_PERSIST:-1}"
+export SGLANG_FI_PINNED_SLAB="${SGLANG_FI_PINNED_SLAB:-1}"
+export SGLANG_PLE_HOST_ALLOC="${SGLANG_PLE_HOST_ALLOC-anon}"
+export SGLANG_GDN_DSL_PERSIST="${SGLANG_GDN_DSL_PERSIST:-1}"
+export SGLANG_GDN_AOT="${SGLANG_GDN_AOT:-1}"
+# Read the draft weights in the background while the target loads, under a lock so the two reads do not interleave.
+export SGLANG_MTP_PREFETCH="${SGLANG_MTP_PREFETCH:-1}"
+export SGLANG_MTP_PREFETCH_LOCK="${SGLANG_MTP_PREFETCH_LOCK:-1}"
+# Weight read: kernel readahead plus a page touch ahead of the loader, O_DIRECT reads of large tensors, one bulk read per
+# MoE expert group through a staged host-to-device copy with an expert-map index, and a reused header scratch buffer
+# (88.2 -> 61.8 s together with the next block; the header scratch alone 12.75 -> 11.56 s of target load).
+export SGLANG_WEIGHT_READAHEAD="${SGLANG_WEIGHT_READAHEAD:-1}"
+export SGLANG_WEIGHT_READAHEAD_TOUCH="${SGLANG_WEIGHT_READAHEAD_TOUCH:-1}"
+export SGLANG_WEIGHT_DIRECT_READ="${SGLANG_WEIGHT_DIRECT_READ:-1}"
+export SGLANG_EXPERT_MAP_INDEX="${SGLANG_EXPERT_MAP_INDEX:-1}"
+export SGLANG_MOE_STAGED_H2D="${SGLANG_MOE_STAGED_H2D:-1}"
+export SGLANG_MOE_BULK_LOAD="${SGLANG_MOE_BULK_LOAD:-1}"
+export SGLANG_BULK_HEADER_SCRATCH="${SGLANG_BULK_HEADER_SCRATCH:-1}"
+# Overlap host set-up with the load: pin the HiCache pool and allocate the PLE host buffer on helper threads, batch the
+# MTP embedding table, start the HTTP front end early, warm the GDN prefill kernel, and log front-end timings.
+export SGLANG_HICACHE_PREPIN_ASYNC="${SGLANG_HICACHE_PREPIN_ASYNC:-1}"
+export SGLANG_PLE_HOST_ALLOC_ASYNC="${SGLANG_PLE_HOST_ALLOC_ASYNC:-1}"
+export SGLANG_PLE_COPY_THREADS="${SGLANG_PLE_COPY_THREADS:-4}"
+export SGLANG_MTP_EMBED_TABLE_BATCH="${SGLANG_MTP_EMBED_TABLE_BATCH:-1}"
+export SGLANG_FAST_FRONT="${SGLANG_FAST_FRONT:-1}"
+export SGLANG_WARMUP_GDN_PREFILL="${SGLANG_WARMUP_GDN_PREFILL:-1}"
+export SGLANG_FRONT_TIMING="${SGLANG_FRONT_TIMING:-1}"
+# Read the PLE tables in the server process before the scheduler starts, in 64 MB populate and 256 MB register chunks
+# (36.32 -> 34.78 s; one piece as before: SGLANG_PLE_EARLY_REGISTER_CHUNK_MB=0 SGLANG_PLE_EARLY_POPULATE_CHUNK_MB=1024).
+export SGLANG_PLE_EARLY_READ="${SGLANG_PLE_EARLY_READ:-1}"
+export SGLANG_PLE_EARLY_POPULATE_CHUNK_MB="${SGLANG_PLE_EARLY_POPULATE_CHUNK_MB:-64}"
+export SGLANG_PLE_EARLY_REGISTER_CHUNK_MB="${SGLANG_PLE_EARLY_REGISTER_CHUNK_MB:-256}"
+# Register the pinned HiCache pool with CUDA in 256 MB pieces cut at KV-page edges (425,984 B) while the graphs are
+# captured (graphs -> event loop 1.1 s shorter).
+export SGLANG_HICACHE_PREPIN_REGISTER_EARLY="${SGLANG_HICACHE_PREPIN_REGISTER_EARLY:-1}"
+export SGLANG_HICACHE_PREPIN_REGISTER_PIECE_MB="${SGLANG_HICACHE_PREPIN_REGISTER_PIECE_MB:-256}"
+export SGLANG_HICACHE_PREPIN_REGISTER_UNIT="${SGLANG_HICACHE_PREPIN_REGISTER_UNIT:-425984}"
+# Swizzle the NVFP4 scales on the GPU instead of the CPU (post-load 11.9 -> 0.08 s).
+export SGLANG_SWIZZLE_ON_DEVICE="${SGLANG_SWIZZLE_ON_DEVICE:-1}"
+# H4 draft-loop trims 1-4 (h4-trims patches 01-05 are now in the tree; h4-trims/README.md says what each does): output-identical, about
+# -0.6% per step at 1 stream. Any of them =0 turns that trim off. TRIM5 stays off by default.
+export HBMTP_PB_TRIM1=${HBMTP_PB_TRIM1:-1}
+export HBMTP_PB_TRIM2=${HBMTP_PB_TRIM2:-1}
+export HBMTP_PB_TRIM3=${HBMTP_PB_TRIM3:-1}
+export HBMTP_PB_TRIM4=${HBMTP_PB_TRIM4:-1}
 export PYTHONPATH="$REPO/flashinfer-vt:$REPO/python"
 export FLASHINFER_WORKSPACE_BASE
 case "${PLE_SIDE:-1}:${STACK_D:-1}" in
@@ -294,6 +359,9 @@ case "$OEA:${OEA_STATS:-0}" in
   [01]:[01]) ;;
   *) echo "[serve-fast] OEA and OEA_STATS must be 0 or 1" >&2; exit 2 ;;
 esac
+# OUTPUT-CHANGING: hyper pro wa at CONC 4 or 8 starts with OEA_K0=1 (CONC 4 A/B: c2 x1.17, c4 x1.16, gsm8k 118 vs 114 of
+# 128). Other forms keep 6. Off: OEA_K0=6.
+if [ "$PROFILE" = wa ] && { [ "$CONC" = 4 ] || [ "$CONC" = 8 ]; } && [ "$FLASH_NEXT_EDITION" = hyperpro ] && [ -z "${OEA_K0+x}" ]; then OEA_K0=1; fi
 case "${OEA_K0:-6}" in [1-9]) ;; *) echo "[serve-fast] OEA_K0 must be 1..9" >&2; exit 2 ;; esac
 case "${OEA_MIN_ROWS:-16}" in
   [2-9]|1[0-6]) ;;
@@ -387,9 +455,8 @@ if [ "$PROFILE" = wa ] && [ "$CONC" != 1 ]; then
              --hicache-host-memory-mode cache --hicache-write-policy write_through
              --hicache-io-backend kernel --hicache-mem-layout page_first)
     # Pin the HiCache host pool once, before the weights load (P9). SGLANG_HICACHE_PREPIN_BYTES=0 keeps the previous path.
-    if [ "$FLASH_NEXT_EDITION" = normal ]; then
-      export SGLANG_HICACHE_PREPIN_BYTES="${SGLANG_HICACHE_PREPIN_BYTES-$((10#$WA_HICACHE_GB * 1000000000 + 200000000))}"
-    fi
+    # Both editions (hyper pro used to pin the same pool later: cold ready 61 s vs 51 s).
+    export SGLANG_HICACHE_PREPIN_BYTES="${SGLANG_HICACHE_PREPIN_BYTES-$((10#$WA_HICACHE_GB * 1000000000 + 200000000))}"
   fi
 fi
 if [ "$PROFILE" = ngram ]; then export SGLANG_OPT_SPEC_SPARSE_RS=0

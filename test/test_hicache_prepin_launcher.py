@@ -53,10 +53,13 @@ def test_prepin_size(size, expected):
 @pytest.mark.parametrize("overrides", [
     {"FLASH_NEXT_HICACHE_GB": "0"},
     {"CONC": "1"},
-    {"FLASH_NEXT_EDITION": "hyperpro"},
 ])
 def test_prepin_not_exported(overrides):
     assert PREPIN not in launch(**overrides)["env"]
+
+
+def test_hyperpro_prepin():
+    assert launch(FLASH_NEXT_EDITION="hyperpro")["env"][PREPIN] == "32200000000"
 
 
 @pytest.mark.parametrize("value", ["0", "12345", ""])
