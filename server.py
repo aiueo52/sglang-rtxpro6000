@@ -8,6 +8,31 @@ from pathlib import Path
 import sys
 
 
+if __name__ == "__main__" and os.environ.get("SGLANG_PLE_EARLY_READ") == "1":
+    try:  # Start the PLE early reader before the sglang imports
+        _pe_spec = importlib.util.spec_from_file_location(
+            "sglang_ple_early_reader",
+            Path(__file__).resolve().parent / "python/sglang/srt/model_loader/ple_early_reader.py")
+        _pe_mod = importlib.util.module_from_spec(_pe_spec)
+        _pe_spec.loader.exec_module(_pe_mod)
+        _pe_mod.start_from_launcher(sys.argv)
+    except Exception as _pe_exc:
+        print(f"[ple-early] not started: {type(_pe_exc).__name__}", file=sys.stderr)
+
+
+# With SGLANG_IMPORT_GC_OFF=1 the cyclic GC stays off while this process imports
+# (~2,000 passes, ~1.5 s per process). Back on: the launcher after it spawns the scheduler, the
+# scheduler at target load begin (after a freeze), the detokenizer at start, and every process
+# after SGLANG_IMPORT_GC_OFF_MAX_S seconds (default 300) whatever happens.
+if __name__ in ("__main__", "__mp_main__") and os.environ.get("SGLANG_IMPORT_GC_OFF", "0") == "1":
+    import gc
+    import threading
+
+    gc.disable()
+    _gc_back = threading.Timer(float(os.environ.get("SGLANG_IMPORT_GC_OFF_MAX_S", "300")), gc.enable)
+    _gc_back.daemon = True
+    _gc_back.start()
+
 # Multiprocessing imports the original entry as __mp_main__ in each scheduler.
 # Tokenization and the public API are unchanged; there is no ID-only entry shim.
 if __name__ in ("__main__", "__mp_main__") and os.environ.get("SGLANG_TACTIC_ROWS", "0") != "0":

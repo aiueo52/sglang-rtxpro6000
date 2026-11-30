@@ -34,6 +34,7 @@ import tempfile
 import uuid
 from typing import Any, Callable, Dict, List, Literal, Optional, Union
 
+from sglang._front_timing import front_phase
 from sglang.kernels.ops.kv_canary.consts import RealKvHashMode
 from sglang.srt.arg_groups.arg_utils import NS, A, Arg, add_cli_args_from_dataclass
 from sglang.srt.arg_groups.argparse_actions import (
@@ -10841,6 +10842,7 @@ def prepare_server_args(argv: List[str]) -> ServerArgs:
     Returns:
         The server arguments.
     """
+    front_phase("launcher_imports_done")
     parser = argparse.ArgumentParser(prog="sglang serve")
     ServerArgs.add_cli_args(parser)
 

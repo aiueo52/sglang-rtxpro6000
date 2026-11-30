@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 import logging
 import os
 import time
@@ -7,6 +9,7 @@ import msgspec
 import torch
 import torch.distributed as dist
 
+from sglang._front_timing import front_phase
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.distributed import (
     get_default_distributed_backend,
@@ -77,6 +80,7 @@ def init_torch_distributed(
     local_omp_cpuid: Optional[List[int]],
 ):
     tic = time.perf_counter()
+    front_phase("init_torch_distributed_begin")
     logger.info("Init torch distributed begin.")
 
     backend = _resolve_backend(device=device, server_args=server_args)

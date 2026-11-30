@@ -889,6 +889,138 @@ def bf16_gemv(
     return y if y2 is None else (y, y2)
 
 
+@triton.jit
+def _bf16_gemv_rows_kernel(
+    x_ptr,
+    w_ptr,
+    one_ptr,
+    y_ptr,
+    ws_ptr,
+    cnt_ptr,
+    N,
+    K,
+    stride_xm,
+    stride_xk,
+    stride_wn,
+    stride_wk,
+    stride_ym,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    M_PAD: tl.constexpr,
+    SPLITS: tl.constexpr,
+    EVEN_K: tl.constexpr,
+    W_KN: tl.constexpr,
+    USE_DOT: tl.constexpr,
+    USE_PDL: tl.constexpr,
+):
+    row = tl.program_id(2)
+    x_row = x_ptr + row.to(tl.int64) * stride_xm
+    y_row = y_ptr + row.to(tl.int64) * stride_ym
+    if SPLITS > 1:
+        n_blocks = tl.num_programs(0)
+        ws_ptr += row * (n_blocks * SPLITS * M_PAD * BLOCK_N)
+        cnt_ptr += row * n_blocks
+    _w8a16_gemv_kernel(
+        x_row,
+        w_ptr,
+        one_ptr,
+        y_row,
+        y_row,
+        ws_ptr,
+        cnt_ptr,
+        x_row,
+        x_row,
+        1,
+        N,
+        K,
+        stride_xm,
+        stride_xk,
+        stride_wn,
+        stride_wk,
+        stride_ym,
+        1,
+        stride_ym,
+        stride_xm,
+        0.0,
+        SPLIT_N=0,
+        PER_CHANNEL=False,
+        BLOCK_N=BLOCK_N,
+        BLOCK_K=BLOCK_K,
+        M_PAD=M_PAD,
+        SPLITS=SPLITS,
+        EVEN_K=EVEN_K,
+        W_KN=W_KN,
+        USE_DOT=USE_DOT,
+        USE_PDL=USE_PDL,
+    )
+
+
+def bf16_gemv_rows(
+    x: torch.Tensor, w: torch.Tensor, out: Optional[torch.Tensor] = None
+) -> torch.Tensor:
+    """Project [R,K] bf16 rows independently with the live M=1 plan and epilogue."""
+    rows, K = x.shape
+    N = w.shape[0]
+    assert w.shape[1] == K and x.dtype == w.dtype == torch.bfloat16
+    y = _out_or_new(out, rows, N, x.device)
+    if rows == 0 or N == 0:
+        return y
+
+    one = _ONES.get(x.device)
+    if one is None:
+        one = torch.ones(1, dtype=torch.float32, device=x.device)
+        _ONES[x.device] = one
+    contig_n = w.stride(0) == 1
+    block_n, block_k, splits, use_dot, w_kn, warps, stages = _plan(
+        1, N, K, contig_n, w.element_size(), _num_sms(x.device)
+    )
+    m_pad = _m_pad(1, use_dot)
+    n_blocks = triton.cdiv(N, block_n)
+    chunk = min(rows, 65535)  # CUDA grid.z limit
+    if splits == 1:
+        # Triton type-checks the callee's split-K branch past its early return.
+        # Single-split kernels never access these typed placeholders.
+        ws, cnt = one, one.view(torch.int32)
+    else:
+        partials_per_row = n_blocks * splits * m_pad * block_n
+        scratch_bytes_per_row = 4 * (partials_per_row + n_blocks)
+        chunk = min(chunk, max(1, (32 << 20) // scratch_bytes_per_row))
+        # Reuse only within this call, on this stream. Each row owns its
+        # partials and counters; the winning CTA resets its counter to zero.
+        ws = torch.empty((chunk, partials_per_row), dtype=torch.float32, device=x.device)
+        cnt = torch.zeros((chunk, n_blocks), dtype=torch.int32, device=x.device)
+
+    for lo in range(0, rows, chunk):
+        hi = min(lo + chunk, rows)
+        _bf16_gemv_rows_kernel[(n_blocks, splits, hi - lo)](
+            x[lo:hi],
+            w,
+            one,
+            y[lo:hi],
+            ws,
+            cnt,
+            N,
+            K,
+            x.stride(0),
+            x.stride(1),
+            w.stride(0),
+            w.stride(1),
+            y.stride(0),
+            BLOCK_N=block_n,
+            BLOCK_K=block_k,
+            M_PAD=m_pad,
+            SPLITS=splits,
+            EVEN_K=K % block_k == 0,
+            W_KN=contig_n if w_kn is None else w_kn,
+            USE_DOT=use_dot,
+            USE_PDL=PDL,
+            launch_pdl=PDL,
+            num_warps=warps,
+            num_stages=stages,
+        )
+    return y
+
+
 # ---------------------------------------------------------------------------
 # Fused gate_up + SiLU-and-mul (SGLANG_SHARED_GATEUP_FUSED=1)
 #

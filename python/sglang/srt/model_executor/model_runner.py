@@ -18,8 +18,10 @@
 from __future__ import annotations
 
 import contextlib
+import gc
 import inspect
 import logging
+import os
 import time
 from dataclasses import dataclass
 from typing import Optional, Union
@@ -287,6 +289,60 @@ def resolve_draft_attention_backend(
     return draft_attention_backend or get_spec().speculative_draft_attention_backend
 
 
+_boot_gc_trace_installed = False
+
+
+def _boot_gc_setup():
+    """At target load begin (draft loads skip this).
+
+    SGLANG_BOOT_GC_TRACE=1 logs every GC pass of >= 50 ms from here on (measuring only).
+    SGLANG_LOAD_GC_FREEZE=1 moves the objects alive now (imports, tokenizer, ...) to the
+    permanent generation, so the full passes and the explicit gc.collect() calls during the
+    load and the first graph capture walk only the newer objects. The graph capture's
+    freeze_gc() unfreezes everything on exit, so serving runs with the same GC as before.
+    """
+    global _boot_gc_trace_installed
+    if envs.SGLANG_BOOT_GC_TRACE.get() and not _boot_gc_trace_installed:
+        _boot_gc_trace_installed = True
+        started = {}
+        total = [0.0, 0]
+
+        def trace(phase, info):
+            if phase == "start":
+                started[0] = time.perf_counter()
+            elif 0 in started:
+                took = time.perf_counter() - started.pop(0)
+                if took >= 0.05:
+                    total[0] += took
+                    total[1] += 1
+                    logger.info(
+                        "Boot GC: gen=%s %.3f s collected=%s (passes >= 50 ms so far: %d, %.3f s)",
+                        info.get("generation"),
+                        took,
+                        info.get("collected"),
+                        total[1],
+                        total[0],
+                    )
+
+        gc.callbacks.append(trace)
+    import_gc_off = os.environ.get("SGLANG_IMPORT_GC_OFF", "0") == "1"
+    if envs.SGLANG_LOAD_GC_FREEZE.get() or import_gc_off:
+        # With the imports run with GC off, everything sits in gen0; freeze
+        # before turning GC back on, or the first young pass walks the whole heap.
+        before = gc.get_freeze_count()
+        tic = time.perf_counter()
+        gc.freeze()
+        logger.info(
+            "Load GC freeze: frozen objects %d -> %d (%.3f s)",
+            before,
+            gc.get_freeze_count(),
+            time.perf_counter() - tic,
+        )
+        if import_gc_off and not gc.isenabled():
+            gc.enable()
+            logger.info("Import GC off: back on at load begin")
+
+
 class ModelRunner:
     """ModelRunner runs the forward passes of the models."""
 
@@ -342,6 +398,10 @@ class ModelRunner:
         # draft runners, which serve adapters' target model unadapted.
         self.lora_manager: Optional[LoRAManager] = None
         self.device = get_device().device
+        if self.device == "cuda" and envs.SGLANG_CUTE_DSL_PERSIST.get():
+            from sglang.kernels.jit.cute_dsl_cache import enable_cute_dsl_cache
+
+            enable_cute_dsl_cache()
         self.draft_attention_backend = resolve_draft_attention_backend(
             draft_attention_backend=draft_attention_backend,
             is_draft_worker=is_draft_worker,
@@ -649,10 +709,17 @@ class ModelRunner:
         self.maybe_init_elastic_ep()
         self.init_token_oracle()
         self.sampler = create_sampler()
+        # With SGLANG_HICACHE_PREPIN_LATE=1 the arena's populate and
+        # register start after this runner's load, out of the weight read window;
+        # the pool init joins them as before (nothing pinned is allocated earlier).
+        prepin_late = os.environ.get("SGLANG_HICACHE_PREPIN_LATE", "0") == "1"
         if self.device == "cuda":
             from sglang.srt.mem_cache.pool_host.common import prepin_host_arena
-            prepin_host_arena()
+            if not prepin_late:
+                prepin_host_arena()
         self.load_model()
+        if self.device == "cuda" and prepin_late:
+            prepin_host_arena()
         prepare_moe_topk(
             model=self.model,
             model_config=self.model_config,
@@ -1121,6 +1188,8 @@ class ModelRunner:
         logger.info(
             f"Load weight begin. avail mem={get_available_gpu_memory(self.device, self.gpu_id):.2f} GB"
         )
+        if not self.is_draft_worker:
+            _boot_gc_setup()
 
         # This can reduce thread conflicts and speed up weight loading.
         if self.device != "cpu":

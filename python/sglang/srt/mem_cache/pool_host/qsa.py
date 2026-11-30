@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 from __future__ import annotations
 
 import logging
@@ -10,6 +12,7 @@ from sglang.srt.mem_cache.pool_host.base import HostKVCache, host_memory_budget_
 from sglang.srt.mem_cache.pool_host.common import (
     ALLOC_MEMORY_FUNCS,
     get_allocator_from_storage,
+    host_copy_unit,
 )
 from sglang.srt.utils import is_cuda, is_hip
 
@@ -145,14 +148,17 @@ class QSACompressedPoolHost(HostKVCache):
         )
 
         alloc = ALLOC_MEMORY_FUNCS[self.device_pool.device]
+        # Page_first uses UVA kernels, which can cross
+        # registration boundaries. Other layouts need a conservative copy unit.
         if self.layout == "layer_first":
-            self.compressed_k_buffer = alloc(
-                (self.layer_num, self.page_num, self.page_stride_elements),
-                dtype=self.dtype,
-                device=self.device,
-                pin_memory=self.pin_memory,
-                allocator=self.allocator,
-            )
+            with host_copy_unit(None):
+                self.compressed_k_buffer = alloc(
+                    (self.layer_num, self.page_num, self.page_stride_elements),
+                    dtype=self.dtype,
+                    device=self.device,
+                    pin_memory=self.pin_memory,
+                    allocator=self.allocator,
+                )
             self.host_refs = [
                 self.compressed_k_buffer[layer] for layer in range(self.layer_num)
             ]
@@ -162,13 +168,14 @@ class QSACompressedPoolHost(HostKVCache):
                 device=self.device_pool.device,
             )
         elif self.layout in ("page_first", "page_first_direct"):
-            self.compressed_k_buffer = alloc(
-                (self.page_num, self.layer_num, 1, self.page_stride_elements),
-                dtype=self.dtype,
-                device=self.device,
-                pin_memory=self.pin_memory,
-                allocator=self.allocator,
-            )
+            with host_copy_unit(0 if self.layout == "page_first" else None):
+                self.compressed_k_buffer = alloc(
+                    (self.page_num, self.layer_num, 1, self.page_stride_elements),
+                    dtype=self.dtype,
+                    device=self.device,
+                    pin_memory=self.pin_memory,
+                    allocator=self.allocator,
+                )
             self.host_refs = []
             self.host_ptrs = None
         else:

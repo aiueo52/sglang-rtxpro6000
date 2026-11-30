@@ -313,6 +313,11 @@ class Envs:
     #        group at offset (r * k), improving multi-rank I/O concurrency while
     #        keeping access relatively ordered.
     SGLANG_SORT_WEIGHT_FILES = EnvInt(0)
+    SGLANG_MTP_INDEX_PLAN = EnvBool(True)
+    # Warm the draft tensor ranges in the page cache during target loading.
+    SGLANG_MTP_PREFETCH = EnvBool(False)
+    SGLANG_MTP_PREFETCH_LOCK = EnvBool(False)
+    SGLANG_MTP_PREFETCH_HOLD_S = EnvFloat(600.0)
     SGLANG_DISABLED_MODEL_ARCHS = EnvTuple(tuple())
     # Shard the Qwen4-Exp PLE n-gram embedding within each attention-TP group
     # instead of gathering DP tokens for a global-TP lookup.
@@ -335,6 +340,33 @@ class Envs:
     # tokens); bitwise identical output.
     SGLANG_QSA_PAGED_PREFILL = EnvBool(False)
     SGLANG_PREFETCH_BLOCK_SIZE_MB = EnvInt(16)
+    SGLANG_WEIGHT_READAHEAD = EnvBool(False)
+    SGLANG_WEIGHT_READAHEAD_THREADS = EnvInt(8)
+    SGLANG_WEIGHT_READAHEAD_AHEAD_GB = EnvFloat(32.0)
+    SGLANG_WEIGHT_READAHEAD_TOUCH = EnvBool(False)
+    SGLANG_WEIGHT_DIRECT_READ = EnvBool(False)
+    SGLANG_WEIGHT_DIRECT_READ_THREADS = EnvInt(4)
+    SGLANG_WEIGHT_DIRECT_READ_SPAN_MB = EnvInt(256)
+    SGLANG_WEIGHT_DIRECT_READ_AHEAD_GB = EnvFloat(8.0)
+    SGLANG_WEIGHT_DIRECT_READ_BLOCK_MB = EnvInt(32)
+    SGLANG_EXPERT_MAP_INDEX = EnvBool(False)
+    SGLANG_MOE_BULK_LOAD = EnvBool(False)
+    SGLANG_MOE_BULK_LOAD_THREADS = EnvInt(4)
+    SGLANG_MOE_BULK_LOAD_BLOCK_MB = EnvInt(32)
+    SGLANG_MOE_BULK_LOAD_BUFFER_MB = EnvInt(1024)
+    SGLANG_MOE_BULK_LOAD_CHECK = EnvInt(0)
+    SGLANG_MOE_STAGED_H2D = EnvBool(False)
+    SGLANG_MOE_STAGED_H2D_SLOT_MB = EnvInt(64)
+    SGLANG_MOE_STAGED_H2D_SLOTS = EnvInt(8)
+    SGLANG_PLE_COPY_THREADS = EnvInt(0)
+    SGLANG_LOAD_CHECKSUM = EnvBool(False)
+    # Freeze the objects alive at target load begin and keep the cyclic GC off
+    # while the bulk plan is built (each full pass walked the whole import heap, ~0.5 s).
+    SGLANG_LOAD_GC_FREEZE = EnvBool(False)
+    # Log each GC pass >= 50 ms in the scheduler from target load begin (measuring only).
+    SGLANG_BOOT_GC_TRACE = EnvBool(False)
+    SGLANG_LOAD_CHECKSUM_FILE = EnvStr("")
+    SGLANG_SWIZZLE_ON_DEVICE = EnvBool(False)
     SGLANG_GEMMA_OUT_OF_PLACE_POSITION_MUTATION = EnvBool(False)
     SGLANG_ENABLE_WEIGHT_LOADER_V2 = EnvBool(False)
     # Copy rank-local MoE slices into independent CPU storage before H2D when
@@ -369,6 +401,7 @@ class Envs:
     # Logging
     # ===================================================================
     SGLANG_LOG_GC = EnvBool(False)
+    SGLANG_GRAPH_GC_COLLECT = EnvStr("")
     SGLANG_LOG_FORWARD_ITERS = EnvBool(False)
     SGLANG_LOG_DECODE_GRAPH_KEY = EnvBool(False)
     SGLANG_LOG_MS = EnvBool(False)
@@ -1107,6 +1140,7 @@ class Envs:
     # Cache directories
     # ===================================================================
     SGLANG_CACHE_DIR = EnvStr(os.path.expanduser("~/.cache/sglang"))
+    SGLANG_CUTE_DSL_PERSIST = EnvBool(False)
     # JIT kernel build cache. None = unset, resolving to ~/.cache/sglang/jit;
     # point it at a persistent mount to share builds across CI jobs.
     SGLANG_JIT_CACHE_DIR = EnvStr(None)
@@ -1319,6 +1353,7 @@ class Envs:
     SGLANG_RESIZE_RESAMPLE = EnvStr("")
     SGLANG_MM_BUFFER_SIZE_MB = EnvInt(0)
     SGLANG_MM_PRECOMPUTE_HASH = EnvBool(False)
+    SGLANG_MM_PREWARM_POOL = EnvBool(False)
     SGLANG_VIT_ENABLE_CUDA_GRAPH = EnvBool(False)
     # Use the fully-vectorized ViT position-embedding interpolation (no per-image
     # Python loop / CPU<->GPU sync). Bit-exact with the legacy implementation;
@@ -1859,7 +1894,7 @@ def _handle_deprecated_envs():
 
 def third_party_cache_defaults() -> Dict[str, str]:
     base = os.path.expanduser(envs.SGLANG_CACHE_DIR.get())
-    return {
+    defaults = {
         "TRITON_CACHE_DIR": os.path.join(base, "triton"),
         "TORCHINDUCTOR_CACHE_DIR": os.path.join(base, "inductor"),
         "CUDA_CACHE_PATH": os.path.join(base, "nv"),
@@ -1867,6 +1902,9 @@ def third_party_cache_defaults() -> Dict[str, str]:
         # is the base dir rather than the final cache dir.
         "FLASHINFER_WORKSPACE_BASE": base,
     }
+    if envs.SGLANG_CUTE_DSL_PERSIST.get():
+        defaults["CUTE_DSL_CACHE_DIR"] = os.path.join(base, "cute_dsl")
+    return defaults
 
 
 def redirect_third_party_caches():

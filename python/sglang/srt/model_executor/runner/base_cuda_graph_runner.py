@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 # Copyright 2023-2026 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -20,8 +22,12 @@ import gc
 import logging
 from abc import abstractmethod
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, List, Sequence, Tuple
 
+import torch
+
+from sglang.srt.environ import envs
 from sglang.srt.model_executor.runner.base_runner import BaseRunner
 from sglang.srt.runtime_context import (
     get_exec,
@@ -41,6 +47,32 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_startup_gc_started: ContextVar[bool | None] = ContextVar(
+    "_startup_gc_started", default=None
+)
+
+
+@contextmanager
+def graph_capture_gc_phase():
+    """Coalesce explicit collections across startup captures on this thread."""
+    if (
+        envs.SGLANG_GRAPH_GC_COLLECT.get() != "once"
+        or _startup_gc_started.get() is not None
+    ):
+        yield
+        return
+
+    token = _startup_gc_started.set(False)
+    try:
+        yield
+    finally:
+        started = _startup_gc_started.get()
+        _startup_gc_started.reset(token)
+        if started:
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
 
 @contextmanager
 def freeze_gc(enable_cudagraph_gc: bool):
@@ -49,7 +81,11 @@ def freeze_gc(enable_cudagraph_gc: bool):
     Clean up first, then freeze remaining objects from being included in
     future collections if GC is disabled during capture.
     """
-    gc.collect()
+    started = _startup_gc_started.get()
+    if not started:
+        gc.collect()
+        if started is not None:
+            _startup_gc_started.set(True)
     should_freeze = not enable_cudagraph_gc
     if should_freeze:
         gc.freeze()
@@ -58,7 +94,8 @@ def freeze_gc(enable_cudagraph_gc: bool):
     finally:
         if should_freeze:
             gc.unfreeze()
-            gc.collect()
+            if started is None:
+                gc.collect()
 
 
 def get_batch_sizes_to_capture(

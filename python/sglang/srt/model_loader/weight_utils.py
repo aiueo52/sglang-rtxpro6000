@@ -1,23 +1,34 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/model_executor/model_loader/weight_utils.py
 
 """Utilities for downloading and initializing model weights."""
 
+import atexit
 import collections
 import concurrent.futures
+import ctypes
 import fnmatch
 import glob
 import hashlib
+import inspect
 import itertools
 import json
 import logging
+import math
+import mmap
 import os
 import re
 import struct
+import sys
 import tempfile
 import threading
+import time
 from collections import defaultdict
+from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import (
     Any,
@@ -38,11 +49,13 @@ import safetensors.torch
 import torch
 from huggingface_hub import HfFileSystem, hf_hub_download, snapshot_download
 from pydantic import BaseModel, ConfigDict, ValidationInfo, model_validator
+from torch.multiprocessing.reductions import StorageWeakRef
 from tqdm.auto import tqdm
 
 from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.configs.model_config import REQUANTIZATION_METHODS, ModelConfig
 from sglang.srt.distributed import get_world_group
+from sglang.srt.environ import envs
 from sglang.srt.layers.quantization import QuantizationConfig, get_quantization_config
 from sglang.srt.layers.quantization.fp8 import Fp8Config
 from sglang.srt.layers.quantization.modelopt_quant import (
@@ -714,13 +727,22 @@ def download_safetensors_index_file_from_hf(
 # Passing both of these to the weight loader functionality breaks.
 # So, we use the index_file to
 # look up which safetensors files should be used.
-def filter_duplicate_safetensors_files(
-    hf_weights_files: List[str], hf_folder: str, index_file: str
-) -> List[str]:
+def resolve_safetensors_files(
+    hf_weights_files: List[str],
+    hf_folder: str,
+    index_file: str,
+    *,
+    weight_name_filter: Optional[Callable[[str], bool]] = None,
+) -> Tuple[List[str], Optional[Dict[str, List[str]]]]:
+    """Resolve indexed shards and optionally select the original keys to read."""
     # model.safetensors.index.json is a mapping from keys in the
     # torch state_dict to safetensors file holding that weight.
     index_file_name = os.path.join(hf_folder, index_file)
     if not os.path.isfile(index_file_name):
+        if weight_name_filter is not None:
+            logger.info(
+                "MTP index plan missing %s. Scanning shards.", index_file
+            )
         # NOTE: this is a trick of handling mistral model
         # skip the unsupported consolidated.safetensors file
         if len(hf_weights_files) == 2:
@@ -728,16 +750,17 @@ def filter_duplicate_safetensors_files(
             if hf_weights_files[0].endswith(
                 "consolidated.safetensors"
             ) and hf_weights_files[1].endswith("model.safetensors"):
-                return [hf_weights_files[1]]
-        return hf_weights_files
+                return [hf_weights_files[1]], None
+        return hf_weights_files, None
 
     # Iterate through the weight_map (weight_name: safetensors files)
     # to identify weights that we should use.
     with open(index_file_name) as f:
         weight_map = json.load(f)["weight_map"]
-    weight_files_in_index = set()
-    for weight_name in weight_map:
-        weight_files_in_index.add(os.path.join(hf_folder, weight_map[weight_name]))
+    shard_paths = {
+        shard: os.path.join(hf_folder, shard) for shard in set(weight_map.values())
+    }
+    weight_files_in_index = set(shard_paths.values())
     # Fail fast if the index references shard files that are not on disk (e.g. an
     # incomplete or interrupted download). Otherwise those shards are silently
     # dropped and the model loads with uninitialized weights.
@@ -748,9 +771,259 @@ def filter_duplicate_safetensors_files(
             f"from {hf_folder} (incomplete download?): "
             f"{[os.path.basename(f) for f in missing_files]}"
         )
-    # Filter out any fields that are not found in the index file.
-    hf_weights_files = [f for f in hf_weights_files if f in weight_files_in_index]
-    return hf_weights_files
+    # Filter out any files that are not found in the index.
+    indexed_files = [f for f in hf_weights_files if f in weight_files_in_index]
+    if weight_name_filter is None:
+        return indexed_files, None
+
+    available_files = set(indexed_files)
+    keys_by_file = defaultdict(list)
+    for name, shard in weight_map.items():
+        if weight_name_filter(name) and shard_paths[shard] in available_files:
+            keys_by_file[shard_paths[shard]].append(name)
+    if not keys_by_file:
+        logger.info("MTP index plan is empty. Scanning shards.")
+        return (indexed_files if weight_map else hf_weights_files), None
+
+    # Match safe_open.keys() and the buffered reader's lexicographic order.
+    return indexed_files, {path: sorted(names) for path, names in keys_by_file.items()}
+
+
+def filter_duplicate_safetensors_files(
+    hf_weights_files: List[str], hf_folder: str, index_file: str
+) -> List[str]:
+    """Upstream name kept for callers: the indexed shard files only."""
+    return resolve_safetensors_files(hf_weights_files, hf_folder, index_file)[0]
+
+
+class _MtpDraftPrefetchHold:
+    def __init__(self):
+        self.libc = ctypes.CDLL(None, use_errno=True)
+        self.libc.mmap.argtypes = (
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_long,
+        )
+        self.libc.mmap.restype = ctypes.c_void_p
+        for fn in (self.libc.mlock, self.libc.munlock, self.libc.munmap):
+            fn.argtypes = (ctypes.c_void_p, ctypes.c_size_t)
+            fn.restype = ctypes.c_int
+        self.released = threading.Event()
+        self.mappings = []
+        self.bytes_locked = 0
+        self.started_at = None
+
+    def unmap(self, address, length):
+        try:
+            self.libc.munlock(address, length)
+        finally:
+            self.libc.munmap(address, length)
+
+    def lock_range(self, fd, start, end):
+        if self.released.is_set():
+            return False
+        page_size = mmap.PAGESIZE
+        offset = start // page_size * page_size
+        # Count the full pages charged against the process's memlock limit.
+        length = (end + page_size - 1) // page_size * page_size - offset
+        address = self.libc.mmap(
+            None, length, mmap.PROT_READ, mmap.MAP_SHARED, fd, offset
+        )
+        if address == ctypes.c_void_p(-1).value:
+            logger.warning(
+                "MTP draft prefetch mmap failed (errno %d)", ctypes.get_errno()
+            )
+            return False
+
+        kept = False
+        try:
+            if self.released.is_set():
+                return False
+            if self.libc.mlock(address, length) != 0:
+                logger.warning(
+                    "MTP draft prefetch mlock failed (errno %d)", ctypes.get_errno()
+                )
+                return False
+            # Release can run during mlock. Publish the mapping only if this
+            # hold is still active, and otherwise clean it up locally.
+            with _mtp_draft_prefetch_hold_lock:
+                if not self.released.is_set():
+                    if self.started_at is None:
+                        self.started_at = time.perf_counter()
+                    self.mappings.append((address, length))
+                    self.bytes_locked += length
+                    kept = True
+            return kept
+        finally:
+            if not kept:
+                self.unmap(address, length)
+
+
+_mtp_draft_prefetch_holds = set()
+_mtp_draft_prefetch_hold_lock = threading.Lock()
+
+
+def _release_mtp_draft_prefetch(reason, hold=None):
+    bytes_held = 0
+    started_at = None
+    with _mtp_draft_prefetch_hold_lock:
+        holds = (
+            list(_mtp_draft_prefetch_holds)
+            if hold is None
+            else _mtp_draft_prefetch_holds.intersection((hold,))
+        )
+        for current in holds:
+            current.released.set()
+            _mtp_draft_prefetch_holds.remove(current)
+            for address, length in current.mappings:
+                try:
+                    current.unmap(address, length)
+                except Exception as exc:
+                    logger.warning(
+                        "MTP draft prefetch unmap failed (%s)", type(exc).__name__
+                    )
+                bytes_held += length
+            current.mappings.clear()
+            if current.started_at is not None:
+                if started_at is None or current.started_at < started_at:
+                    started_at = current.started_at
+    if bytes_held:
+        logger.info(
+            "MTP draft prefetch hold released (%s): %.2f GB held for %.1f s",
+            reason,
+            bytes_held / 1e9,
+            time.perf_counter() - started_at,
+        )
+
+
+def release_mtp_draft_prefetch(reason: str) -> None:
+    """Release all held draft mappings and cancel any in-flight holds."""
+    with suppress(Exception):
+        _release_mtp_draft_prefetch(reason)
+
+
+atexit.register(release_mtp_draft_prefetch, "atexit")
+
+
+def start_mtp_draft_prefetch(
+    hf_folder: str, index_file: str, name_filter: Callable[[str], bool]
+) -> Optional[threading.Thread]:
+    """Warm the indexed draft tensor ranges in the OS page cache."""
+    from sglang.srt.environ import envs
+
+    hold = None
+    try:
+        with open(os.path.join(hf_folder, index_file)) as f:
+            weight_map = json.load(f)["weight_map"]
+        keys_by_shard = defaultdict(list)
+        for name, shard in weight_map.items():
+            if name_filter(name):
+                keys_by_shard[shard].append(name)
+        if not keys_by_shard:
+            return None
+        if envs.SGLANG_MTP_PREFETCH_LOCK.get():
+            hold_seconds = envs.SGLANG_MTP_PREFETCH_HOLD_S.get()
+            hold = _MtpDraftPrefetchHold()
+
+        def prefetch():
+            started_at = time.perf_counter()
+            bytes_read = 0
+            shard_name = "<unopened>"
+            try:
+                block_size = _get_prefetch_block_size()
+                if block_size <= 0:
+                    raise ValueError("Prefetch block size must be positive")
+                buffer = memoryview(bytearray(block_size))
+                for shard, names in keys_by_shard.items():
+                    shard_name = os.path.basename(shard)
+                    with open(os.path.join(hf_folder, shard), "rb", buffering=0) as f:
+                        (header_len,) = struct.unpack("<Q", f.read(8))
+                        data_start = 8 + header_len
+                        file_size = os.fstat(f.fileno()).st_size
+                        # Safetensors limits its JSON header to 100 MB.
+                        if header_len > 100_000_000 or data_start > file_size:
+                            raise ValueError("Invalid safetensors header length")
+                        header = json.loads(f.read(header_len))
+                        ranges = []
+                        for name in names:
+                            start, end = header[name]["data_offsets"]
+                            if not 0 <= start <= end <= file_size - data_start:
+                                raise ValueError("Invalid safetensors data offsets")
+                            ranges.append((data_start + start, data_start + end))
+
+                        merged = []
+                        for start, end in sorted(ranges):
+                            if merged and start <= merged[-1][1]:
+                                merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+                            else:
+                                merged.append((start, end))
+
+                        for start, end in merged:
+                            if (
+                                hold is not None
+                                and start < end
+                                and hold.lock_range(f.fileno(), start, end)
+                            ):
+                                bytes_read += end - start
+                                continue
+                            f.seek(start)
+                            remaining = end - start
+                            while remaining:
+                                count = f.readinto(buffer[: min(remaining, block_size)])
+                                if not count:
+                                    raise EOFError("Unexpected end of safetensors shard")
+                                bytes_read += count
+                                remaining -= count
+            except Exception as exc:
+                logger.warning(
+                    "MTP draft prefetch stopped at %s (%s)",
+                    shard_name,
+                    type(exc).__name__,
+                )
+                return
+            message = "MTP draft prefetch: %d keys in %d shards, %.2f GB read in %.2f s"
+            args = (
+                sum(map(len, keys_by_shard.values())),
+                len(keys_by_shard),
+                bytes_read / 1e9,
+                time.perf_counter() - started_at,
+            )
+            if hold is not None:
+                message += ", locked %.2f GB"
+                args += (hold.bytes_locked / 1e9,)
+            logger.info(message, *args)
+
+        def prefetch_and_hold():
+            try:
+                try:
+                    prefetch()
+                    if hold.bytes_locked:
+                        hold.released.wait(timeout=hold_seconds)
+                finally:
+                    _release_mtp_draft_prefetch("timeout", hold)
+            except Exception as exc:
+                logger.warning(
+                    "MTP draft prefetch hold failed (%s)", type(exc).__name__
+                )
+
+        thread = threading.Thread(
+            target=prefetch if hold is None else prefetch_and_hold,
+            name="mtp-draft-prefetch",
+            daemon=True,
+        )
+        if hold is not None:
+            with _mtp_draft_prefetch_hold_lock:
+                _mtp_draft_prefetch_holds.add(hold)
+        thread.start()
+        return thread
+    except Exception as exc:
+        if hold is not None:
+            _release_mtp_draft_prefetch("start failed", hold)
+        logger.warning("MTP draft prefetch could not start (%s)", type(exc).__name__)
+        return None
 
 
 def maybe_add_mtp_safetensors(
@@ -1062,6 +1335,251 @@ def _prefetch_all_checkpoints(
     return handle
 
 
+class _WeightReadaheadMincore:
+    def __init__(self):
+        self.libc = ctypes.CDLL(None, use_errno=True)
+        self.libc.mmap.argtypes = (
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_long,
+        )
+        self.libc.mmap.restype = ctypes.c_void_p
+        self.libc.mincore.argtypes = (
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_ubyte),
+        )
+        self.libc.mincore.restype = ctypes.c_int
+        self.libc.madvise.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
+        self.libc.madvise.restype = ctypes.c_int
+        self.libc.munmap.argtypes = (ctypes.c_void_p, ctypes.c_size_t)
+        self.libc.munmap.restype = ctypes.c_int
+
+    def map(self, fd, size):
+        address = self.libc.mmap(None, size, mmap.PROT_READ, mmap.MAP_SHARED, fd, 0)
+        if address == ctypes.c_void_p(-1).value:
+            raise OSError(ctypes.get_errno())
+        return address
+
+    def resident(self, address, length, pages):
+        if self.libc.mincore(address, length, pages) != 0:
+            raise OSError(ctypes.get_errno())
+        count = (length + mmap.PAGESIZE - 1) // mmap.PAGESIZE
+        return b"\x00" not in ctypes.string_at(pages, count)
+
+    def populate(self, address, length):
+        if self.libc.madvise(address, length, 22) != 0:  # MADV_POPULATE_READ
+            raise OSError(ctypes.get_errno())
+
+    def unmap(self, address, size):
+        if self.libc.munmap(address, size) != 0:
+            raise OSError(ctypes.get_errno())
+
+
+class _WeightReadaheadHandle:
+    def __init__(self, files):
+        self._files = files
+        self._condition = threading.Condition()
+        self._cancel = threading.Event()
+        self._threads = []
+        self._consumed = self._next = 0
+        self._offsets = [0]
+        self._started_at = time.perf_counter()
+        self._ahead_gb = 0.0
+        self._mincore = None
+        self._touch = False
+        self._touch_lock = threading.Lock()
+        self.bytes_read = 0
+        self.bytes_cached = 0
+        self.bytes_touched = 0
+        self.files_started = 0
+        self.max_bytes_ahead = 0
+        self.window_wait = 0.0
+        self.errors = 0
+        self.stopped_early = False
+
+    def start(self):
+        thread_count = envs.SGLANG_WEIGHT_READAHEAD_THREADS.get()
+        ahead_gb = envs.SGLANG_WEIGHT_READAHEAD_AHEAD_GB.get()
+        self._touch = envs.SGLANG_WEIGHT_READAHEAD_TOUCH.get()
+        block_size = envs.SGLANG_PREFETCH_BLOCK_SIZE_MB.get() * (1 << 20)
+        if (
+            thread_count < 1
+            or block_size < 1
+            or not math.isfinite(ahead_gb)
+            or ahead_gb < 0
+        ):
+            raise ValueError("Invalid weight readahead settings")
+        self._ahead_gb = ahead_gb
+        self._ahead_bytes = int(ahead_gb * (1 << 30))
+        self._block_size = block_size
+        self._offsets.extend(
+            itertools.accumulate(os.path.getsize(path) for path in self._files)
+        )
+        try:
+            self._mincore = _WeightReadaheadMincore()
+        except Exception:
+            self._record_error()
+        for index in range(thread_count):
+            thread = threading.Thread(
+                target=self._worker, name=f"weight-readahead-{index}", daemon=True
+            )
+            thread.start()
+            self._threads.append(thread)
+
+    def _record_error(self):
+        with self._condition:
+            self.errors += 1
+
+    def _touch_resident(self, address, length):
+        # Touch outside the lock so the readahead threads stay parallel;
+        # the lock only makes a failure disable touching and count once.
+        if not self._touch:
+            return False
+        try:
+            self._mincore.populate(address, length)
+        except Exception:
+            with self._touch_lock:
+                if self._touch:
+                    self._touch = False
+                    self._record_error()
+            return False
+        return True
+
+    def _claim_file(self):
+        with self._condition:
+            while not self._cancel.is_set() and self._next < len(self._files):
+                index = self._next
+                ahead = self._offsets[index + 1] - self._offsets[self._consumed]
+                if index == self._consumed or ahead <= self._ahead_bytes:
+                    self._next += 1
+                    self.files_started += 1
+                    self.max_bytes_ahead = max(self.max_bytes_ahead, ahead)
+                    return index
+                wait_start = time.perf_counter()
+                self._condition.wait()
+                self.window_wait += time.perf_counter() - wait_start
+        return None
+
+    def _worker(self):
+        try:
+            buffer = memoryview(bytearray(self._block_size))
+            page_count = (self._block_size + mmap.PAGESIZE - 1) // mmap.PAGESIZE
+            pages = (ctypes.c_ubyte * page_count)()
+            while (index := self._claim_file()) is not None:
+                try:
+                    self._read_file(index, buffer, pages)
+                except Exception:
+                    self._record_error()
+        except Exception:
+            self._record_error()
+
+    def _read_file(self, index, buffer, pages):
+        size = self._offsets[index + 1] - self._offsets[index]
+        with open(self._files[index], "rb", buffering=0) as file:
+            fd = file.fileno()
+            address = None
+            if self._mincore is not None and size:
+                try:
+                    address = self._mincore.map(fd, size)
+                except Exception:
+                    self._record_error()
+            try:
+                for offset in range(0, size, self._block_size):
+                    if self._cancel.is_set():
+                        break
+                    length = min(self._block_size, size - offset)
+                    if address is not None:
+                        try:
+                            resident = self._mincore.resident(
+                                address + offset, length, pages
+                            )
+                        except Exception:
+                            self._record_error()
+                        else:
+                            if resident:
+                                touched = self._touch and self._touch_resident(
+                                    address + offset, length
+                                )
+                                with self._condition:
+                                    self.bytes_cached += length
+                                    if touched:
+                                        self.bytes_touched += length
+                                continue
+                    remaining = length
+                    while remaining and not self._cancel.is_set():
+                        read = os.preadv(
+                            fd, [buffer[:remaining]], offset + length - remaining
+                        )
+                        if not read:
+                            raise EOFError
+                        remaining -= read
+                        with self._condition:
+                            self.bytes_read += read
+            finally:
+                if address is not None:
+                    self._mincore.unmap(address, size)
+
+    def advance(self, consumed):
+        with self._condition:
+            self._consumed = consumed
+            # The loader may have overtaken the readahead workers.
+            self._next = max(self._next, consumed)
+            self._condition.notify_all()
+
+    def stop(self):
+        with self._condition:
+            if self._cancel.is_set():
+                return
+            self.stopped_early = self._consumed < len(self._files)
+            self._cancel.set()
+            self._condition.notify_all()
+        deadline = time.perf_counter() + 10
+        for thread in self._threads:
+            try:
+                thread.join(timeout=max(0.0, deadline - time.perf_counter()))
+            except Exception:
+                self._record_error()
+        gib = 1 << 30
+        with self._condition:
+            stats = (
+                self.bytes_read / gib,
+                self._offsets[-1] / gib,
+                self.files_started,
+                len(self._files),
+                self.bytes_cached / gib,
+                time.perf_counter() - self._started_at,
+                len(self._threads),
+                self._ahead_gb,
+                self.window_wait,
+                self.errors,
+                self.stopped_early,
+                self.bytes_touched / gib,
+            )
+        logger.info(
+            "Weight readahead: read %.1f GiB of %.1f GiB "
+            "(%d/%d shards started, %.1f GiB already cached) in %.1f s; "
+            "%d threads, ahead %.0f GiB, window wait %.1f s, errors %d, stopped early %s"
+            ", touched %.1f GiB",
+            *stats,
+        )
+
+
+def start_weight_readahead(files: List[str]) -> Optional[_WeightReadaheadHandle]:
+    """Start bounded background reads for an mmap safetensors iterator."""
+    if not envs.SGLANG_WEIGHT_READAHEAD.get():
+        return None
+    handle = _WeightReadaheadHandle(files)
+    try:
+        handle.start()
+    except Exception:
+        handle._record_error()
+    return handle
+
+
 def _drop_file_cache_after_load(path: str) -> None:
     """Release of checkpoint pages after weights have been copied out. Used to avoid CPU OOM in RL."""
     posix_fadvise = getattr(os, "posix_fadvise", None)
@@ -1080,41 +1598,485 @@ def _drop_file_cache_after_load(path: str) -> None:
             os.close(fd)
 
 
+@dataclass
+class SafetensorsReadStats:
+    shards_opened: int = 0
+    keys_read: int = 0
+    used_index_plan: bool = False
+
+
+def safetensors_supports_pread() -> bool:
+    try:
+        return "backend" in inspect.signature(safetensors.safe_open).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+_DIRECT_READ_ALIGNMENT = 4096
+
+
+@dataclass(slots=True)
+class _WeightDirectReadSpan:
+    shard: int
+    index: int
+    start: int
+    end: int
+    remaining: int = 0
+    buffer: Optional[mmap.mmap] = None
+    data: Optional[torch.Tensor] = None
+
+    @property
+    def size(self):
+        return (
+            (self.end - self.start + _DIRECT_READ_ALIGNMENT - 1)
+            // _DIRECT_READ_ALIGNMENT
+            * _DIRECT_READ_ALIGNMENT
+        )
+
+
+@dataclass(slots=True)
+class _WeightDirectReadTensor:
+    dtype: torch.dtype
+    shape: List[int]
+    offset: int
+    length: int
+    span: Optional[_WeightDirectReadSpan] = None
+
+    def view(self):
+        if self.span is None:
+            return torch.empty(self.shape, dtype=self.dtype, device="cpu")
+        if self.span.data is None:
+            self.span.data = torch.frombuffer(self.span.buffer, dtype=torch.uint8)
+        data = self.span.data.narrow(0, self.offset, self.length)
+        if self.offset % self.dtype.itemsize:
+            data = data.clone()
+        return data.view(self.dtype).view(self.shape)
+
+
+def _safetensors_header_size(prefix, file_size):
+    (header_size,) = struct.unpack_from("<Q", prefix)
+    if header_size > min(file_size - 8, 100_000_000):
+        raise ValueError("Invalid safetensors header length")
+    return header_size
+
+
+def _safetensors_tensor_ranges(header, base, file_size):
+    # The safetensors torch backend already maps format dtypes to torch dtypes.
+    dtypes = safetensors.torch._TYPES
+    previous_end = 0
+    for name in sorted(header, key=lambda name: header[name]["data_offsets"]):
+        info = header[name]
+        dtype = dtypes[info["dtype"]]
+        shape = info["shape"]
+        start, end = info["data_offsets"]
+        if (
+            type(start) is not int
+            or type(end) is not int
+            or start != previous_end
+            or start > end
+            or base + end > file_size
+            or any(type(dim) is not int or dim < 0 for dim in shape)
+            or end - start != math.prod(shape) * dtype.itemsize
+        ):
+            raise ValueError("Invalid safetensors tensor range or shape")
+        previous_end = end
+        yield name, dtype, shape, base + start, base + end
+    if base + previous_end != file_size:
+        raise ValueError("Safetensors data does not cover the file")
+
+
+def _plan_weight_direct_read_shard(
+    path, file_size, wanted, shard, first_span, limit, *, sparse=False
+):
+    with open(path, "rb", buffering=0) as file:
+        header_size = _safetensors_header_size(file.read(8), file_size)
+        header = json.loads(file.read(header_size).decode("utf-8"))
+    base = 8 + header_size
+    header.pop("__metadata__", None)
+    names = sorted(header) if wanted is None else wanted
+    key_counts = collections.Counter(names)
+    if key_counts.keys() - header.keys():
+        raise ValueError("Missing safetensors key")
+    spans = []
+    tensors = {}
+    span = None
+    first_byte = 0
+    for name, dtype, shape, start, end in _safetensors_tensor_ranges(
+        header, base, file_size
+    ):
+        if name not in key_counts:
+            continue
+        length = end - start
+        if not length:
+            tensors[name] = _WeightDirectReadTensor(dtype, shape, 0, 0)
+            continue
+        aligned_start = start // _DIRECT_READ_ALIGNMENT * _DIRECT_READ_ALIGNMENT
+        if (
+            span is None
+            or end - first_byte > limit
+            or (sparse and aligned_start > span.start + span.size)
+        ):
+            span = _WeightDirectReadSpan(
+                shard, first_span + len(spans), aligned_start, end
+            )
+            spans.append(span)
+            first_byte = start
+        span.end = end
+        span.remaining += key_counts[name]
+        tensors[name] = _WeightDirectReadTensor(
+            dtype, shape, start - span.start, length, span
+        )
+    return names, tensors, spans
+
+
+class _WeightDirectReadHandle:
+    def __init__(self, files):
+        self.files = files
+        self.plans = []
+        self._spans = []
+        self._threads = []
+        self._condition = threading.Condition()
+        self._cancel = threading.Event()
+        self._next = 0
+        self._waiting_for = -1
+        self._retired = []
+        self._held_bytes = 0
+        self._started_at = time.perf_counter()
+        self._thread_count = envs.SGLANG_WEIGHT_DIRECT_READ_THREADS.get()
+        self._span_mb = envs.SGLANG_WEIGHT_DIRECT_READ_SPAN_MB.get()
+        self._ahead_gb = envs.SGLANG_WEIGHT_DIRECT_READ_AHEAD_GB.get()
+        self._block_bytes = envs.SGLANG_WEIGHT_DIRECT_READ_BLOCK_MB.get() * (1 << 20)
+        self._total_bytes = self._bytes_read = 0
+        self._shards_read = set()
+        self._consumer_wait = self._reader_wait = 0.0
+        self._peak_held = self._over_budget = self._errors = 0
+        self.fallback = 0
+
+    def start(self, keys_by_file, *, sparse=False):
+        if (
+            self._thread_count < 1
+            or self._span_mb < 1
+            or self._block_bytes < 1
+            or not math.isfinite(self._ahead_gb)
+            or self._ahead_gb < 0
+        ):
+            raise ValueError("Invalid weight direct read settings")
+        self._ahead_bytes = int(self._ahead_gb * (1 << 30))
+        if (
+            sys.byteorder != "little"
+            or not hasattr(os, "O_DIRECT")
+            or not hasattr(os, "preadv")
+        ):
+            with self._condition:
+                self._switch_to_mmap("O_DIRECT unavailable")
+        for shard, path in enumerate(self.files):
+            plan = None
+            try:
+                size = os.path.getsize(path)
+                self._total_bytes += size
+                if not self._cancel.is_set():
+                    wanted = None if keys_by_file is None else keys_by_file[path]
+                    names, tensors, spans = _plan_weight_direct_read_shard(
+                        path, size, wanted, shard, len(self._spans),
+                        self._span_mb * (1 << 20),
+                        sparse=sparse,
+                    )
+                    self._spans.extend(spans)
+                    plan = (names, tensors)
+            except (
+                OSError, ValueError, KeyError, TypeError, AttributeError, struct.error
+            ):
+                # Leave unsupported or invalid headers to safe_open for this shard.
+                pass
+            self.plans.append(plan)
+        if self._spans:
+            for index in range(self._thread_count):
+                thread = threading.Thread(
+                    target=self._worker, name=f"weight-direct-read-{index}", daemon=True
+                )
+                thread.start()
+                self._threads.append(thread)
+
+    def _switch_to_mmap(self, reason, *, error=False):
+        # Called under the condition lock. Only the first failure changes modes.
+        if not self._cancel.is_set():
+            self._errors += int(error)
+            self._cancel.set()
+            self._condition.notify_all()
+            logger.warning("Weight direct read switching to mmap (%s)", reason)
+
+    def _reclaim(self, size):
+        available = None
+        held = []
+        for buffer, storage in self._retired:
+            if not storage.expired():
+                held.append((buffer, storage))
+                continue
+            self._held_bytes -= len(buffer)
+            if len(buffer) >= size and (
+                available is None or len(buffer) < len(available)
+            ):
+                available = buffer
+        self._retired = held
+        return available
+
+    def _claim(self):
+        with self._condition:
+            while not self._cancel.is_set() and self._next < len(self._spans):
+                span = self._spans[self._next]
+                size = span.size
+                available = self._reclaim(size)
+                required = self._held_bytes + size
+                limit = self._ahead_bytes
+                if required > limit and self._waiting_for >= self._next:
+                    # Reading out of yield order can also block the consumer on
+                    # an unclaimed span, even when no tensors have escaped yet.
+                    limit *= 2
+                    if required > limit:
+                        self._switch_to_mmap("hard cap of twice the ahead budget reached")
+                        break
+                    self._over_budget += 1
+                if required <= limit:
+                    if (
+                        available is not None
+                        and self._held_bytes + len(available) <= limit
+                    ):
+                        size = len(available)
+                    else:
+                        available = None
+                    self._held_bytes += size
+                    self._peak_held = max(self._peak_held, self._held_bytes)
+                    self._next += 1
+                    return span, available
+                del available
+                wait_start = time.perf_counter()
+                # Outside copy threads can release storage without notifying us.
+                self._condition.wait(timeout=0.025 if self._retired else None)
+                self._reader_wait += time.perf_counter() - wait_start
+        return None
+
+    def _worker(self):
+        try:
+            while (job := self._claim()) is not None:
+                self._read_span(*job)
+                del job
+        except Exception as error:
+            with self._condition:
+                reason = type(error).__name__
+                if isinstance(error, OSError):
+                    reason += f", errno {error.errno}"
+                self._switch_to_mmap(reason, error=True)
+
+    def _read_span(self, span, buffer):
+        if buffer is None:
+            buffer = mmap.mmap(-1, span.size, flags=mmap.MAP_PRIVATE)
+        fd = os.open(self.files[span.shard], os.O_RDONLY | os.O_DIRECT)
+        offset = span.start
+        try:
+            with memoryview(buffer) as target:
+                while offset < span.end and not self._cancel.is_set():
+                    relative = offset - span.start
+                    length = min(self._block_bytes, span.size - relative)
+                    with target[relative : relative + length] as block:
+                        count = os.preadv(fd, [block], offset)
+                    offset += count
+                    if offset < span.end and (
+                        not count or count % _DIRECT_READ_ALIGNMENT
+                    ):
+                        raise EOFError("Short direct read before the end of a tensor")
+        finally:
+            os.close(fd)
+            with self._condition:
+                if offset > span.start:
+                    self._bytes_read += offset - span.start
+                    self._shards_read.add(span.shard)
+        with self._condition:
+            if not self._cancel.is_set():
+                span.buffer = buffer
+                self._condition.notify_all()
+
+    def wait_for(self, span):
+        with self._condition:
+            if span is not None and span.buffer is None and not self._cancel.is_set():
+                start = time.perf_counter()
+                self._waiting_for = span.index
+                self._condition.notify_all()
+                self._condition.wait_for(
+                    lambda: span.buffer is not None or self._cancel.is_set()
+                )
+                self._waiting_for = -1
+                self._consumer_wait += time.perf_counter() - start
+            return not self._cancel.is_set()
+
+    def release_key(self, span):
+        span.remaining -= 1
+        if span.remaining == 0:
+            # Drop our tensor before testing storage liveness. Derived tensors
+            # and explicit storage handles keep the old storage alive.
+            storage = StorageWeakRef(span.data.untyped_storage())
+            span.data = None
+            with self._condition:
+                self._retired.append((span.buffer, storage))
+                span.buffer = None
+                self._condition.notify_all()
+
+    def stop(self):
+        with self._condition:
+            self._cancel.set()
+            self._condition.notify_all()
+        for thread in self._threads:
+            thread.join()
+        self._threads.clear()
+        for span in self._spans:
+            # frombuffer keeps the mapping alive for any surviving tensor views.
+            span.data = span.buffer = None
+        self._spans.clear()
+        self._retired.clear()
+
+    def log_summary(self):
+        gib = 1 << 30
+        logger.info(
+            "Weight direct read: read %.4f GiB of %.4f GiB (%d/%d shards) in %.3f s; "
+            "%d threads, span %d MiB, ahead %.6g GiB, consumer wait %.3f s, "
+            "reader wait %.3f s, peak held %.4f GiB, over budget %d, "
+            "fallback %d, errors %d",
+            self._bytes_read / gib,
+            self._total_bytes / gib,
+            len(self._shards_read),
+            len(self.files),
+            time.perf_counter() - self._started_at,
+            self._thread_count,
+            self._span_mb,
+            self._ahead_gb,
+            self._consumer_wait,
+            self._reader_wait,
+            self._peak_held / gib,
+            self._over_budget,
+            self.fallback,
+            self._errors,
+        )
+
+
+def _direct_read_safetensors_weights(
+    files, keys_by_file, read_stats, drop_cache, enable_tqdm, *, sparse=False
+):
+    reader = _WeightDirectReadHandle(files)
+    try:
+        reader.start(keys_by_file, sparse=sparse)
+        with tqdm(
+            files,
+            desc="Loading safetensors checkpoint shards",
+            disable=not enable_tqdm,
+            bar_format=BAR_FORMAT,
+            position=tqdm._get_free_pos(),
+        ) as shards:
+            for shard, path in enumerate(shards):
+                plan = reader.plans[shard]
+                yielded = 0
+                if plan is not None:
+                    names, tensors = plan
+                    for name in names:
+                        tensor = tensors[name]
+                        span = tensor.span
+                        if not reader.wait_for(span):
+                            reader.stop()
+                            break
+                        yield name, tensor.view()
+                        yielded += 1
+                        if span is not None:
+                            reader.release_key(span)
+                if plan is None or yielded < len(names):
+                    reader.fallback += 1
+                    with safetensors.safe_open(
+                        path, framework="pt", device="cpu"
+                    ) as file:
+                        names = (
+                            file.keys() if keys_by_file is None else keys_by_file[path]
+                        )
+                        for name in itertools.islice(names, yielded, None):
+                            yield name, file.get_tensor(name)
+                if read_stats is not None:
+                    read_stats.shards_opened += 1
+                    read_stats.keys_read += len(names)
+                if drop_cache:
+                    _drop_file_cache_after_load(path)
+    finally:
+        try:
+            reader.stop()
+        finally:
+            reader.log_summary()
+
+
 def safetensors_weights_iterator(
     hf_weights_files: List[str],
     disable_mmap: bool = False,
     prefetch: bool = False,
     prefetch_num_threads: int = 4,
     drop_cache_after_load: bool = False,
+    *,
+    keys_by_file: Optional[Dict[str, List[str]]] = None,
+    read_stats: Optional[SafetensorsReadStats] = None,
+    bulk_filtered: bool = False,
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
     """Iterate over the weights in the model safetensor files."""
     enable_tqdm = (
         not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
     )
 
+    if not disable_mmap and not prefetch and envs.SGLANG_WEIGHT_DIRECT_READ.get():
+        yield from _direct_read_safetensors_weights(
+            hf_weights_files,
+            keys_by_file,
+            read_stats,
+            drop_cache_after_load,
+            enable_tqdm,
+            sparse=bulk_filtered,
+        )
+        return
+
     if prefetch and not disable_mmap:
         _prefetch_all_checkpoints(
             sorted(hf_weights_files), num_threads=prefetch_num_threads
         )
 
-    for st_file in tqdm(
-        hf_weights_files,
-        desc="Loading safetensors checkpoint shards",
-        disable=not enable_tqdm,
-        bar_format=BAR_FORMAT,
-        position=tqdm._get_free_pos(),
-    ):
-        if disable_mmap:
-            with open(st_file, "rb") as f:
-                result = safetensors.torch.load(f.read())
-                for name in sorted(result.keys()):
-                    yield name, result[name]
-        else:
-            with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:
-                for name in f.keys():
-                    yield name, f.get_tensor(name)
-        if drop_cache_after_load:
-            _drop_file_cache_after_load(st_file)
+    readahead = (
+        start_weight_readahead(hf_weights_files)
+        if not prefetch and not disable_mmap and not bulk_filtered
+        else None
+    )
+    try:
+        shards = tqdm(
+            hf_weights_files,
+            desc="Loading safetensors checkpoint shards",
+            disable=not enable_tqdm,
+            bar_format=BAR_FORMAT,
+            position=tqdm._get_free_pos(),
+        )
+        for consumed, st_file in enumerate(shards, 1):
+            if disable_mmap and keys_by_file is None:
+                with open(st_file, "rb") as f:
+                    result = safetensors.torch.load(f.read())
+                    names = sorted(result)
+                    for name in names:
+                        yield name, result[name]
+            else:
+                backend = {"backend": "pread"} if disable_mmap else {}
+                with safetensors.safe_open(
+                    st_file, framework="pt", device="cpu", **backend
+                ) as f:
+                    names = f.keys() if keys_by_file is None else keys_by_file[st_file]
+                    for name in names:
+                        yield name, f.get_tensor(name)
+            if read_stats is not None:
+                read_stats.shards_opened += 1
+                read_stats.keys_read += len(names)
+            if drop_cache_after_load:
+                _drop_file_cache_after_load(st_file)
+            if readahead is not None:
+                readahead.advance(consumed)
+    finally:
+        if readahead is not None:
+            readahead.stop()
 
 
 def fastsafetensors_weights_iterator(
@@ -1228,6 +2190,10 @@ def buffered_multi_thread_safetensors_weights_iterator(
     prefetch: bool = False,
     prefetch_num_threads: int = 4,
     drop_cache_after_load: bool = False,
+    *,
+    keys_by_file: Optional[Dict[str, List[str]]] = None,
+    read_stats: Optional[SafetensorsReadStats] = None,
+    bulk_filtered: bool = False,
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
     """Multi-threaded safetensor loader with bounded memory via a sliding window.
 
@@ -1235,6 +2201,18 @@ def buffered_multi_thread_safetensors_weights_iterator(
     max_workers loading concurrently + 1 prefetched and ready to yield.
     Peak CPU RAM ≈ (max_workers + 2) × shard_file_size.
     """
+    if not disable_mmap and not prefetch and envs.SGLANG_WEIGHT_DIRECT_READ.get():
+        # Same order as the loop below: files in the given order, names sorted per file.
+        yield from _direct_read_safetensors_weights(
+            hf_weights_files,
+            None
+            if keys_by_file is None
+            else {path: sorted(names) for path, names in keys_by_file.items()},
+            read_stats,
+            drop_cache_after_load,
+            not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0,
+        )
+        return
     if prefetch and not disable_mmap:
         _prefetch_all_checkpoints(
             sorted(hf_weights_files), num_threads=prefetch_num_threads
@@ -1244,50 +2222,72 @@ def buffered_multi_thread_safetensors_weights_iterator(
     )
 
     def _load_file(st_file: str):
-        if disable_mmap:
+        if disable_mmap and keys_by_file is None:
             with open(st_file, "rb") as f:
                 result = safetensors.torch.load(f.read())
         else:
-            with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:
-                result = {k: f.get_tensor(k) for k in f.keys()}
+            backend = {"backend": "pread"} if disable_mmap else {}
+            with safetensors.safe_open(
+                st_file, framework="pt", device="cpu", **backend
+            ) as f:
+                names = f.keys() if keys_by_file is None else keys_by_file[st_file]
+                result = {k: f.get_tensor(k) for k in names}
         return result
 
     # Sliding window: max_workers loading + 1 prefetched.
     buffer_size = max_workers + 1
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-        file_iter = iter(hf_weights_files)
-        pending: collections.deque = collections.deque()
+        readahead = (
+            start_weight_readahead(hf_weights_files)
+            if not prefetch and not disable_mmap and not bulk_filtered
+            else None
+        )
+        try:
+            file_iter = iter(hf_weights_files)
+            pending: collections.deque = collections.deque()
 
-        # Seed the buffer.
-        for st_file in itertools.islice(file_iter, buffer_size):
-            pending.append((st_file, executor.submit(_load_file, st_file)))
+            # Seed the buffer.
+            for st_file in itertools.islice(file_iter, buffer_size):
+                pending.append((st_file, executor.submit(_load_file, st_file)))
 
-        with tqdm(
-            total=len(hf_weights_files),
-            desc="Multi-thread loading shards",
-            disable=not enable_tqdm,
-            bar_format=BAR_FORMAT,
-            position=tqdm._get_free_pos(),
-        ) as pbar:
-            while pending:
-                st_file, future = pending.popleft()
-                state_dict = future.result()
-                del future  # let GC reclaim the Future's internal result
+            consumed = 0
+            with tqdm(
+                total=len(hf_weights_files),
+                desc="Multi-thread loading shards",
+                disable=not enable_tqdm,
+                bar_format=BAR_FORMAT,
+                position=tqdm._get_free_pos(),
+            ) as pbar:
+                while pending:
+                    st_file, future = pending.popleft()
+                    state_dict = future.result()
+                    del future  # let GC reclaim the Future's internal result
+                    if read_stats is not None:
+                        read_stats.shards_opened += 1
+                        read_stats.keys_read += len(state_dict)
 
-                # Replenish: submit the next file to keep the buffer full.
-                next_file = next(file_iter, None)
-                if next_file is not None:
-                    pending.append((next_file, executor.submit(_load_file, next_file)))
+                    # Replenish: submit the next file to keep the buffer full.
+                    next_file = next(file_iter, None)
+                    if next_file is not None:
+                        pending.append(
+                            (next_file, executor.submit(_load_file, next_file))
+                        )
 
-                for name in sorted(state_dict.keys()):
-                    yield name, state_dict[name]
-                del state_dict
-                if drop_cache_after_load:
-                    # DONTNEED reduces page-cache pressure after copying weights,
-                    # but later mmap-backed tensor access may fault pages again.
-                    _drop_file_cache_after_load(st_file)
-                pbar.update(1)
+                    for name in sorted(state_dict.keys()):
+                        yield name, state_dict[name]
+                    del state_dict
+                    if drop_cache_after_load:
+                        # DONTNEED reduces page-cache pressure after copying weights,
+                        # but later mmap-backed tensor access may fault pages again.
+                        _drop_file_cache_after_load(st_file)
+                    if readahead is not None:
+                        consumed += 1
+                        readahead.advance(consumed)
+                    pbar.update(1)
+        finally:
+            if readahead is not None:
+                readahead.stop()
 
 
 def _load_pt_file(bin_file: str) -> dict:

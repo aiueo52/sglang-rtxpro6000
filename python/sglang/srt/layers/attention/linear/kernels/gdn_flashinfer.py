@@ -27,6 +27,7 @@ from sglang.srt.utils import is_cuda
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+    from sglang.srt.model_executor.model_runner import ModelRunner
 
 logger = logging.getLogger(__name__)
 
@@ -320,6 +321,73 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
             ssm_states[cache_indices] = new_state
 
         return output_fi.view(1, batch_size, num_v_heads, head_v_dim)
+
+    @torch.inference_mode()
+    def warmup_prefill(self, model_runner: ModelRunner) -> None:
+        """Prime the four SM12x context-parallel prefill kernels on this rank."""
+        if not self._prefill_needs_fp32_state or self._prefill_fn is None:
+            return
+        if model_runner.dtype not in (torch.float16, torch.bfloat16):
+            return
+
+        from flashinfer import gdn_prefill
+
+        from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
+
+        should_use_cp = getattr(gdn_prefill, "should_use_cp_host", None)
+        if should_use_cp is None or not getattr(
+            gdn_prefill, "cp_delta_rule_dsl_sm120", None
+        ):
+            return
+
+        device = torch.device(model_runner.device)
+        props = torch.cuda.get_device_properties(device)
+        if props.major != 12:
+            return
+
+        warmed = set()
+        for layer in model_runner.model.modules():
+            if not isinstance(layer, RadixLinearAttention):
+                continue
+            if (layer.head_q_dim, layer.head_k_dim, layer.head_v_dim) != (128, 128, 128):
+                continue
+            heads = (layer.num_q_heads, layer.num_k_heads, layer.num_v_heads)
+            state_heads = max(heads[0], heads[2])
+            if heads in warmed or not should_use_cp(
+                state_heads, props.multi_processor_count, props.name
+            ):
+                continue
+
+            # One tile with normal serving I/O (including an initial state).
+            # CP's compile keys are shape-dynamic in sequence length. A real
+            # HTTP warmup can skip CP dispatch or be disabled altogether.
+            tokens = 64
+            q, k, v = (
+                torch.zeros((tokens, h, 128), dtype=model_runner.dtype, device=device)
+                for h in heads
+            )
+            gates = torch.ones((tokens, state_heads), dtype=torch.float32, device=device)
+            state = torch.zeros(
+                (1, state_heads, 128, 128), dtype=torch.float32, device=device
+            )
+            self._prefill_fn(
+                q=q,
+                k=k,
+                v=v,
+                g=gates,
+                beta=gates,
+                initial_state=state,
+                output_final_state=True,
+                output_state=torch.empty_like(state),
+                cu_seqlens=torch.tensor([0, tokens], dtype=torch.int64, device=device),
+                use_qk_l2norm_in_kernel=False,
+                use_cp=True,
+            )
+            warmed.add(heads)
+
+        if warmed:
+            torch.cuda.current_stream(device).synchronize()
+            logger.info("Warmed FlashInfer SM12x GDN context-parallel prefill kernels")
 
     # ---- extend (prefill) ----
 

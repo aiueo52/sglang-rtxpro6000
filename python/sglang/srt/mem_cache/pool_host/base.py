@@ -17,6 +17,7 @@ from sglang.srt.mem_cache.pool_host.common import (
     _cuda_host_unregister,
     get_allocator_from_storage,
     prepin_room_bytes,
+    wait_for_prepin,
 )
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_cuda, is_hip
@@ -66,6 +67,7 @@ def host_memory_budget_bytes() -> int:
     An already registered prepin arena can supply a pool without a new allocation,
     so its conservative remaining capacity is also a valid pool budget.
     """
+    wait_for_prepin()
     budget = host_free_budget_bytes()
     room = prepin_room_bytes()
     if room > 0:

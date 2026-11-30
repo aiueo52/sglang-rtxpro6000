@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 from __future__ import annotations
 
 import logging
@@ -18,6 +20,7 @@ from sglang.srt.mem_cache.pool_host.base import (
 from sglang.srt.mem_cache.pool_host.common import (
     ALLOC_MEMORY_FUNCS,
     get_allocator_from_storage,
+    host_copy_unit,
 )
 from sglang.srt.utils import is_cuda, is_hip
 
@@ -193,20 +196,24 @@ class MambaPoolHost(HostKVCache):
     def init_kv_buffer(self):
         _host_alloc = ALLOC_MEMORY_FUNCS[self.device_pool.device]
 
-        def alloc_func(dims, *, dtype, device, pin_memory, allocator):
+        def alloc_func(dims, *, dtype, device, pin_memory, allocator, copy_unit=None):
             # conv-only linear attention has no ssm state: mmap can't map the
             # 0-element temporal buffer, so hand back a plain empty tensor.
             if np.prod(dims) == 0:
                 return torch.empty(dims, dtype=dtype, device=device)
-            return _host_alloc(
-                dims,
-                dtype=dtype,
-                device=device,
-                pin_memory=pin_memory,
-                allocator=allocator,
-            )
+            with host_copy_unit(copy_unit):
+                return _host_alloc(
+                    dims,
+                    dtype=dtype,
+                    device=device,
+                    pin_memory=pin_memory,
+                    allocator=allocator,
+                )
 
         if self.layout in ["page_first", "page_first_direct"]:
+            # Page_first temporal and conv transfers use
+            # UVA kernels. Slot-sibling memcpy copies one contiguous row at a time.
+            state_copy_unit = 0 if self.layout == "page_first" else None
             # page-first: (page_num, num_layers, 1, *shape) — per-page data is contiguous
             temporal_dims = (
                 self.size,
@@ -219,6 +226,7 @@ class MambaPoolHost(HostKVCache):
                 device=self.device,
                 pin_memory=self.pin_memory,
                 allocator=self.allocator,
+                copy_unit=state_copy_unit,
             )
             self.conv_buffer = []
             for conv_shape in self.conv_state_shapes:
@@ -230,6 +238,7 @@ class MambaPoolHost(HostKVCache):
                         device=self.device,
                         pin_memory=self.pin_memory,
                         allocator=self.allocator,
+                        copy_unit=state_copy_unit,
                     )
                 )
             for spec in self.slot_sibling_specs:
@@ -239,6 +248,7 @@ class MambaPoolHost(HostKVCache):
                     device=self.device,
                     pin_memory=self.pin_memory,
                     allocator=self.allocator,
+                    copy_unit=spec.bytes_per_slot,
                 )
         else:
             # layer-first: (num_layers, size, *shape)

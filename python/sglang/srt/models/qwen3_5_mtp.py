@@ -49,6 +49,10 @@ _is_hip = is_hip()
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
 
 
+def _is_mtp_checkpoint_weight(name: str) -> bool:
+    return "mtp" in name and "rotary_emb.inv_freq" not in name
+
+
 def _mtp_quant_config(quant_config):
     """The quantization the MTP module itself is built with.
 
@@ -349,11 +353,8 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
         loaded_params: set[str] = set()
 
         for name, loaded_weight in weights:
-            if "rotary_emb.inv_freq" in name:
-                continue
-
             # Only process MTP branch weights
-            if "mtp" not in name:
+            if not _is_mtp_checkpoint_weight(name):
                 continue
 
             if name.startswith("mtp."):

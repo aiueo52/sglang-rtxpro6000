@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 import asyncio
 import concurrent
 import concurrent.futures
@@ -207,7 +209,14 @@ class BaseMultimodalProcessor(ABC):
     supports_mm_processor_concurrency = False
 
     def __init__(
-        self, hf_config, server_args, _processor, transport_mode, *args, **kwargs
+        self,
+        hf_config,
+        server_args,
+        _processor,
+        transport_mode,
+        *args,
+        cpu_worker_start_method: Optional[str] = None,
+        **kwargs,
     ):
         self.hf_config = hf_config
         self._processor = _processor
@@ -346,9 +355,10 @@ class BaseMultimodalProcessor(ABC):
                 self.mm_processor_worker_num,
                 "auto" if requested_mm_processor_worker_num == 0 else "explicit",
             )
-        cpu_worker_start_method = (
-            "spawn" if self.mm_feature_transport == "cuda_vmm" else "fork"
-        )
+        if cpu_worker_start_method is None:
+            cpu_worker_start_method = (
+                "spawn" if self.mm_feature_transport == "cuda_vmm" else "fork"
+            )
         self.cpu_executor = concurrent.futures.ProcessPoolExecutor(
             mp_context=mp.get_context(cpu_worker_start_method),
             max_workers=int(os.environ.get("SGLANG_CPU_WORKERS", os.cpu_count())),

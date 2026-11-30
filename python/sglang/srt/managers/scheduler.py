@@ -29,6 +29,7 @@ from functools import partial
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Deque, Dict, List, Optional, Set, Tuple, Union
 
+from sglang._front_timing import front_phase
 from sglang.srt.runtime_context import (
     attention_backends,
     get_device,
@@ -277,6 +278,9 @@ from sglang.srt.mem_cache.common import (
     retraction_discard,
 )
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
+    graph_capture_gc_phase,
+)
 from sglang.srt.model_loader.utils import get_resolved_model_impl
 from sglang.srt.multiplex.multiplexing_mixin import SchedulerMultiplexMixin
 from sglang.srt.observability.metrics_collector import SchedulerMetricsCollector
@@ -513,6 +517,7 @@ class Scheduler(
 
         # Init tokenizer
         self.init_tokenizer()
+        front_phase("tokenizer_processor_done")
 
         # Init moe config and GEMM config (FP8 GEMM, etc.)
         self.init_moe_gemm_config()
@@ -1001,9 +1006,10 @@ class Scheduler(
         validate = getattr(self.draft_worker, "validate_dl_length_storage", None)
         if validate is not None:
             validate()
-        self.tp_worker.init_cuda_graphs()
-        if self.draft_worker is not None:
-            self.draft_worker.init_cuda_graphs()
+        with graph_capture_gc_phase():
+            self.tp_worker.init_cuda_graphs()
+            if self.draft_worker is not None:
+                self.draft_worker.init_cuda_graphs()
 
     def init_model_worker(self):
         # Load model weights.
@@ -5230,6 +5236,7 @@ def run_scheduler_process(
     display_dp_rank: Optional[int] = None,
     display_moe_ep_rank: Optional[int] = None,
 ):
+    front_phase("child_imports_done")
     # Load plugins so hooks can override Scheduler and its dependencies.
     load_plugins()
     # Publish before anything in this process reads configuration.
@@ -5277,6 +5284,11 @@ def run_scheduler_process(
             moe_dp_rank,
             dp_rank,
         )
+
+        # Finish loading the PLE table before reporting ready.
+        from sglang.srt.model_loader import ple_defer
+
+        ple_defer.wait_all("scheduler ready")
 
         # oea-sd: every CUDA graph of this process (target, draft, adaptive states) is captured now, so the OEA control
         # thread may read its control file (it synchronizes the device, which would break a capture).

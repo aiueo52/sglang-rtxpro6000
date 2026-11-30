@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 # Copyright 2023-2024 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -92,7 +94,9 @@ from starlette.routing import Mount
 from torch import nn
 from torch.library import Library
 from torch.utils._contextlib import _DecoratorContextManager
-from torchvision.io import decode_jpeg
+if os.getenv("SGLANG_FAST_FRONT") != "1":
+    from torchvision.io import decode_jpeg
+
 from typing_extensions import Literal
 
 from sglang.srt.environ import envs
@@ -102,7 +106,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
 )
-from sglang.srt.utils.video_decoder import _BACKEND, VideoDecoderWrapper
+from sglang.srt.utils.video_decoder import VideoDecoderWrapper, get_video_backend
 
 if TYPE_CHECKING:
     pass
@@ -1730,7 +1734,7 @@ def load_audio(
             mono=mono,
         )
 
-    if _BACKEND == "torchcodec":
+    if get_video_backend() == "torchcodec":
         from torchcodec.decoders import AudioDecoder
 
         try:
@@ -1816,6 +1820,14 @@ def is_jpeg_with_cuda(
     if image_bytes != b"":
         return image_bytes.startswith(b"\xff\xd8") and image_bytes.endswith(b"\xff\xd9")
     return False
+
+
+if os.getenv("SGLANG_FAST_FRONT") == "1":
+
+    def decode_jpeg(*args, **kwargs):
+        from torchvision.io import decode_jpeg as tv_decode_jpeg
+
+        return tv_decode_jpeg(*args, **kwargs)
 
 
 @lru_cache(maxsize=16)

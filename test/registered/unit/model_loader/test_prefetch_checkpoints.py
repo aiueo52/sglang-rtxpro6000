@@ -411,8 +411,10 @@ class TestPrefetchDispatch(CustomTestCase):
         return (
             patch.object(
                 DefaultModelLoader,
-                "_prepare_weights",
-                return_value=("/dummy", ["f.safetensors"], True),
+                "_resolve_source",
+                side_effect=lambda source: DefaultModelLoader.ResolvedSource(
+                    source, "/dummy", ("f.safetensors",), True
+                ),
             ),
             patch(
                 "sglang.srt.model_loader.loader.get_model",

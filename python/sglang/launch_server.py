@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 """Launch the inference server."""
 
 import asyncio
@@ -7,7 +9,17 @@ import warnings
 
 from sglang.srt.arg_groups.overrides import resolving_view
 from sglang.srt.plugins import load_plugins
-from sglang.srt.server_args import prepare_server_args
+
+if os.getenv("SGLANG_FAST_FRONT") == "1":
+    # Spawn re-imports this module but does not run the CLI parser.
+    def prepare_server_args(argv):
+        from sglang.srt.server_args import prepare_server_args as prepare
+
+        return prepare(argv)
+
+else:
+    from sglang.srt.server_args import prepare_server_args
+
 from sglang.srt.utils import kill_process_tree
 from sglang.srt.utils.common import suppress_noisy_warnings
 

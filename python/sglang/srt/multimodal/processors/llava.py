@@ -1,4 +1,7 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 import asyncio
+import multiprocessing as mp
 import os
 from typing import Dict, List, Optional, Union
 
@@ -9,6 +12,7 @@ from transformers.models.auto.processing_auto import (
 )
 
 import sglang.srt.managers.multimodal_processor as sgl_mm_processor_utils
+from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import (
     Modality,
     MultimodalDataItem,
@@ -42,7 +46,28 @@ class LlavaImageProcessor(BaseMultimodalProcessor):
     gpu_image_decode = False  # Llava processes loaded image as PIL image explicitly
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
+        image_processor_type = type(getattr(_processor, "image_processor", None))
+        prewarm = (
+            envs.SGLANG_MM_PREWARM_POOL.get()
+            and not mp.current_process().daemon
+            and image_processor_type.__module__.startswith("transformers.")
+        )
+        if prewarm:
+            # Only spawn with a built-in image processor that the child can import.
+            # Forking the threaded tokenizer at startup would also start all workers.
+            kwargs["cpu_worker_start_method"] = "spawn"
         super().__init__(hf_config, server_args, _processor, *args, **kwargs)
+        if prewarm:
+            # Submit without waiting so imports can overlap scheduler startup.
+            # Unpickling this task imports the same module as the image task.
+            try:
+                self.cpu_executor.submit(self._prewarm_cpu_worker)
+            except (OSError, RuntimeError):
+                logger.warning("Unable to prewarm the LLaVA CPU pool", exc_info=True)
+
+    @staticmethod
+    def _prewarm_cpu_worker() -> None:
+        """Bring up the worker and import this module."""
 
     @staticmethod
     def _preprocess_image_task(
@@ -50,15 +75,13 @@ class LlavaImageProcessor(BaseMultimodalProcessor):
         image_hash,
         image_aspect_ratio: Optional[str] = None,
         image_grid_pinpoints: Optional[str] = None,
-        processor=None,
+        image_processor=None,
     ):
         # CPU-bound decode + preprocessing. `image_input` is either the raw bytes
         # of a remote image (already fetched off the cpu pool) or a local/inline
         # input load_image can resolve without network. Either way decode happens
         # here, parallel across cpu workers, and only compact data crosses the
         # process boundary (never a decoded image).
-        image_processor = processor.image_processor
-
         try:
             image, image_size = load_image(image_input, False)
             if image_size is not None:
@@ -144,7 +167,7 @@ class LlavaImageProcessor(BaseMultimodalProcessor):
                 image_hash,
                 aspect_ratio,
                 grid_pinpoints,
-                self._processor,
+                self._processor.image_processor,
             )
             timeout = int(os.environ.get("REQUEST_TIMEOUT", "10"))
             return await asyncio.wait_for(fut, timeout=timeout)
@@ -154,7 +177,7 @@ class LlavaImageProcessor(BaseMultimodalProcessor):
                 image_hash,
                 aspect_ratio,
                 grid_pinpoints,
-                self._processor,
+                self._processor.image_processor,
             )
 
     def _process_precomputed_image_data(self, image_data: List[Dict]) -> Dict:
@@ -304,3 +327,6 @@ class LlavaMultimodalProcessor(BaseMultimodalProcessor):
 
     async def process_mm_data_async(self, *args, **kwargs):
         return await self.inner.process_mm_data_async(*args, **kwargs)
+
+    def shutdown(self) -> None:
+        self.inner.shutdown()

@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/quantization/utils/quant_utils.py
@@ -13,6 +15,7 @@ import numpy
 import torch
 
 from sglang.kernels.ops.quantization.fp8_kernel import scaled_fp8_quant
+from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -598,6 +601,15 @@ def swizzle_blockscale(scale: torch.Tensor):
     """
     Swizzle the scale tensor into a blockwise interleaved format for NVFP4 quantization.
     """
+    if scale.is_cuda and envs.SGLANG_SWIZZLE_ON_DEVICE.get():
+        # Match the legacy return device even if the input is on another GPU.
+        return _build_swizzled_blockscale(scale, build_device=scale.device).cuda()
+    return _build_swizzled_blockscale(scale)
+
+
+def _build_swizzled_blockscale(
+    scale: torch.Tensor, *, build_device: Optional[torch.device] = None
+) -> torch.Tensor:
     assert scale.dtype == torch.float8_e4m3fn
     # Pad and blockwise interleave weight_scale
     scale_ndim = scale.ndim
@@ -608,14 +620,21 @@ def swizzle_blockscale(scale: torch.Tensor):
     round_up_multiple = lambda x, m: (x + m - 1) // m * m
     M_padded = round_up_multiple(M, 128)
     K_padded = round_up_multiple(K, 4)
-    padded_scale = torch.zeros((B, M_padded, K_padded), dtype=scale.dtype)
+    if build_device is None:
+        padded_scale = torch.zeros((B, M_padded, K_padded), dtype=scale.dtype)
+    else:
+        padded_scale = torch.zeros(
+            (B, M_padded, K_padded), dtype=scale.dtype, device=build_device
+        )
     padded_scale[:B, :M, :K] = scale
     batches, rows, cols = padded_scale.shape
     assert rows % 128 == 0
     assert cols % 4 == 0
     padded_scale = padded_scale.reshape(batches, rows // 128, 4, 32, cols // 4, 4)
     swizzled_scale = padded_scale.permute((0, 1, 4, 3, 2, 5))
-    swizzled_scale = swizzled_scale.contiguous().cuda()
+    swizzled_scale = swizzled_scale.contiguous()
+    if build_device is None:
+        swizzled_scale = swizzled_scale.cuda()
     return (
         swizzled_scale.reshape(M_padded, K_padded)
         if scale_ndim == 2

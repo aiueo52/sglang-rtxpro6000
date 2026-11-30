@@ -21,7 +21,11 @@ from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.models.qwen3_5_mtp import Qwen3_5ForCausalLMMTP, _mtp_quant_config
+from sglang.srt.models.qwen3_5_mtp import (
+    Qwen3_5ForCausalLMMTP,
+    _is_mtp_checkpoint_weight,
+    _mtp_quant_config,
+)
 from sglang.srt.models.qwen4_exp import Qwen4ExpModel
 from sglang.srt.runtime_context import get_model, get_parallel, get_spec
 from sglang.srt.utils import add_prefix, is_npu, set_weight_attrs
@@ -42,11 +46,9 @@ def _embed_table_enabled() -> bool:
     return os.environ.get("SGLANG_MTP_EMBED_TABLE", "0") == "1"
 
 
-# Rows built per gather+norm batch. The projection itself is still issued one
-# row at a time (see `_fc_embedding_row`), so this only bounds the staging
-# buffer.
+# Rows built per gather+norm batch, bounding the staging buffers.
 _EMBED_TABLE_CHUNK = int(os.environ.get("SGLANG_MTP_EMBED_TABLE_CHUNK", "8192"))
-# Ids sampled after the build to prove table == live computation.
+# Ids sampled after the build to check table == live computation (-1: all ids).
 _EMBED_TABLE_CHECK = int(os.environ.get("SGLANG_MTP_EMBED_TABLE_CHECK", "256"))
 # Device memory left free after the table; below this the build is skipped and
 # the live path stays in place.
@@ -102,6 +104,17 @@ def _is_draft_vocab_weight(name: str) -> bool:
         or name.endswith("lm_head.weight")
         or "shared_head.head" in name
     )
+
+
+def mtp_draft_prefetch_filter() -> Callable[[str], bool]:
+    skip = _draft_vocab_weights_are_shared()
+
+    def accepts(name: str) -> bool:
+        return _is_mtp_checkpoint_weight(name) and not (
+            skip and _is_draft_vocab_weight(name)
+        )
+
+    return accepts
 
 
 class _Qwen4ExpDraftModel(Qwen4ExpModel):
@@ -178,6 +191,13 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         else:
             self.lm_head = build_lm_head()
         self.logits_processor = LogitsProcessor(config)
+
+    def accepts_mtp_checkpoint_weight(self, name: str) -> bool:
+        # The KV-scale mapper changes projection suffixes only. It cannot
+        # change either name check used here and in load_weights.
+        return _is_mtp_checkpoint_weight(name) and not (
+            self.skip_vocab_weights and _is_draft_vocab_weight(name)
+        )
 
     def load_weights(
         self, weights: Iterable[Tuple[str, torch.Tensor]], is_mtp: bool = False
@@ -325,8 +345,8 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         """`fc_embedding` on a single normalised row, decode's kernel exactly.
 
         bs=1 draft steps hand `fc_embedding` an M=1 matrix and cuBLAS switches
-        kernel (and therefore low-order bits) with M, so the table has to be
-        filled one row at a time to come out bit-identical to the live path.
+        kernel (and therefore low-order bits) with M, so the table must use
+        the M=1 reduction for each row to match the live path.
         """
         if (
             _MTP_FC_GEMV
@@ -391,6 +411,16 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
                 )
                 return
 
+        via = "bf16_gemv" if _MTP_FC_GEMV else "cuBLAS (M=1)"
+        batch_gemv = (
+            os.environ.get("SGLANG_MTP_EMBED_TABLE_BATCH", "0") == "1"
+            and _MTP_FC_GEMV
+            and dtype == torch.bfloat16
+            and self.fc_embedding.bias is None
+        )
+        if batch_gemv:
+            from sglang.srt.layers.quantization.w8a16_gemv import bf16_gemv_rows
+
         start_time = time.perf_counter()
         try:
             table = torch.empty((rows, hidden), dtype=dtype, device=device)
@@ -401,10 +431,14 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
                 # The norm is a per-row reduction, so it is bit-exact batched;
                 # only the projection is sensitive to M.
                 normed = self.pre_fc_norm_embedding(embed_tokens(ids))
-                for i in range(hi - lo):
-                    self._fc_embedding_row(
-                        normed[i : i + 1], out=table[lo + i : lo + i + 1]
-                    )
+                if batch_gemv and normed.dtype == torch.bfloat16:
+                    bf16_gemv_rows(normed, self.fc_embedding.weight, out=table[lo:hi])
+                    via = "bf16_gemv_rows"
+                else:
+                    for i in range(hi - lo):
+                        self._fc_embedding_row(
+                            normed[i : i + 1], out=table[lo + i : lo + i + 1]
+                        )
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
         except torch.cuda.OutOfMemoryError:
@@ -437,7 +471,7 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
             str(dtype).replace("torch.", ""),
             nbytes / (1 << 30),
             build_s,
-            "bf16_gemv" if _MTP_FC_GEMV else "cuBLAS (M=1)",
+            via,
             "n/a" if checked == 0 else f"{exact}/{checked}",
             "n/a" if max_abs is None else f"{max_abs:.3e}",
             (
@@ -451,24 +485,37 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
     def _check_fc_embed_table(
         self, table: torch.Tensor, embed_tokens: nn.Module
     ) -> Tuple[int, int, Optional[float]]:
-        """Compare a sample of table rows against the live M=1 computation.
+        """Compare sampled or all table rows against the live M=1 computation.
 
         Returns (rows checked, rows bit-identical, max abs difference).
         """
-        n = min(_EMBED_TABLE_CHECK, table.shape[0])
+        rows = table.shape[0]
+        check_all = _EMBED_TABLE_CHECK == -1
+        n = rows if check_all else min(_EMBED_TABLE_CHECK, rows)
         if n <= 0:
             return 0, 0, None
         device = table.device
-        ids = torch.randint(0, table.shape[0], (n,), device=device, dtype=torch.int64)
-        live = torch.empty((n, table.shape[1]), dtype=table.dtype, device=device)
-        for i in range(n):
-            row_ids = ids[i : i + 1]
-            normed = self.pre_fc_norm_embedding(embed_tokens(row_ids))
-            live[i] = self._fc_embedding_row(normed)[0]
-        got = table.index_select(0, ids)
-        exact = int((got == live).all(dim=1).sum().item())
-        max_abs = (got.float() - live.float()).abs().max().item()
-        return n, exact, max_abs
+        if check_all:
+            ids = torch.arange(rows, device=device, dtype=torch.int64)
+        else:
+            ids = torch.randint(0, rows, (n,), device=device, dtype=torch.int64)
+        chunk = min(n, max(1, _EMBED_TABLE_CHUNK))
+        live = torch.empty((chunk, table.shape[1]), dtype=table.dtype, device=device)
+        exact = torch.zeros((), dtype=torch.int64, device=device)
+        max_abs = torch.zeros((), dtype=torch.float32, device=device)
+        for lo in range(0, n, chunk):
+            hi = min(lo + chunk, n)
+            group_ids = ids[lo:hi]
+            for i in range(hi - lo):
+                normed = self.pre_fc_norm_embedding(embed_tokens(group_ids[i : i + 1]))
+                live[i] = self._fc_embedding_row(normed)[0]
+            got = table[lo:hi] if check_all else table.index_select(0, group_ids)
+            expected = live[: hi - lo]
+            exact += (got == expected).all(dim=1).sum()
+            max_abs = torch.maximum(
+                max_abs, (got.float() - expected.float()).abs().max()
+            )
+        return n, int(exact.item()), max_abs.item()
 
     def _table_embed_proj(
         self,

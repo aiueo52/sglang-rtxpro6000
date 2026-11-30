@@ -1,4 +1,10 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 """SGLang public API."""
+
+from sglang._front_timing import front_phase as _front_phase
+
+_front_phase("first_sglang_import")
 
 import platform as _platform
 import sys as _sys

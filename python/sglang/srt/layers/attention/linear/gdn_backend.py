@@ -413,6 +413,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
             backends.verify,
             model_runner.server_args.gdn_mtp_cache_mode,
         )
+        if (
+            os.getenv("SGLANG_WARMUP_GDN_PREFILL") == "1"
+            and backends.prefill.is_flashinfer()
+        ):
+            self.kernel_dispatcher.extend_kernel.warmup_prefill(model_runner)
         # Sized past the pool for attn_tp-padded warmup/MLP-sync batches (see helper).
         self.verify_intermediate_state_indices = (
             build_verify_intermediate_state_indices(
