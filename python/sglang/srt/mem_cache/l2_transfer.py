@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 from __future__ import annotations
 
 import logging
@@ -38,6 +40,7 @@ class L2Transfer(NamedTuple):
     device_indices: torch.Tensor
     layer_mapper: Optional[Callable[[int], Optional[int]]] = None
     is_draft: bool = False
+    is_mamba: bool = False
 
 
 class TransferCompletion(NamedTuple):
@@ -78,50 +81,57 @@ class L2TransferEngine:
         layer_num: int,
         start_event=None,
         on_layer_done=None,
+        mamba_done=None,
     ) -> TransferCompletion:
         start_event = self._start_event(start_event)
         ack_start, ack_finish, timing_enabled = make_timing_event_pair()
         primary = transfers[0] if transfers else None
+        phases = ((transfers, None),)
+        if mamba_done is not None:
+            mamba = [t for t in transfers if t.is_mamba]
+            remaining = [t for t in transfers if not t.is_mamba]
+            phases = ((mamba, mamba_done), (remaining, None))
         with device_module.stream(self.host_to_device_stream):
             start_event.wait(self.host_to_device_stream)
             ack_start.record()
-            # Slot-indexed side state (for example Qwen4 PLE short-conv and
-            # n-gram context) is consumed outside the layer-local attention
-            # load points. Restore it before releasing any per-layer event.
-            for transfer in transfers:
-                load_slot_siblings = getattr(
-                    transfer.host_pool, "load_slot_siblings_to_device", None
-                )
-                if load_slot_siblings is not None:
-                    load_slot_siblings(
-                        transfer.device_pool,
-                        transfer.host_indices,
-                        transfer.device_indices,
-                        self.io_backend,
+            for phase_transfers, phase_done in phases:
+                # Slot siblings are consumed outside the layer-local getters.
+                for transfer in phase_transfers:
+                    load_slot_siblings = getattr(
+                        transfer.host_pool, "load_slot_siblings_to_device", None
                     )
-            for layer_id in range(layer_num):
-                for transfer in transfers:
-                    local_layer_id = (
-                        transfer.layer_mapper(layer_id)
-                        if transfer.layer_mapper is not None
-                        else layer_id
-                    )
-                    if local_layer_id is None or (
-                        transfer is not primary
-                        and transfer.layer_mapper is None
-                        and layer_id >= transfer.host_pool.layer_num
-                    ):
-                        continue
-                    transfer.host_pool.load_to_device_per_layer(
-                        transfer.device_pool,
-                        transfer.host_indices,
-                        transfer.device_indices,
-                        local_layer_id,
-                        self.io_backend,
-                        is_draft=transfer.is_draft,
-                    )
-                if on_layer_done is not None:
-                    on_layer_done(layer_id)
+                    if load_slot_siblings is not None:
+                        load_slot_siblings(
+                            transfer.device_pool,
+                            transfer.host_indices,
+                            transfer.device_indices,
+                            self.io_backend,
+                        )
+                for layer_id in range(layer_num):
+                    for transfer in phase_transfers:
+                        local_layer_id = (
+                            transfer.layer_mapper(layer_id)
+                            if transfer.layer_mapper is not None
+                            else layer_id
+                        )
+                        if local_layer_id is None or (
+                            transfer is not primary
+                            and transfer.layer_mapper is None
+                            and layer_id >= transfer.host_pool.layer_num
+                        ):
+                            continue
+                        transfer.host_pool.load_to_device_per_layer(
+                            transfer.device_pool,
+                            transfer.host_indices,
+                            transfer.device_indices,
+                            local_layer_id,
+                            self.io_backend,
+                            is_draft=transfer.is_draft,
+                        )
+                    if phase_done is None and on_layer_done is not None:
+                        on_layer_done(layer_id)
+                if phase_done is not None:
+                    phase_done.record()
             ack_finish.record()
             self._record_stream(transfers, self.host_to_device_stream)
         return TransferCompletion(ack_start, ack_finish, timing_enabled)

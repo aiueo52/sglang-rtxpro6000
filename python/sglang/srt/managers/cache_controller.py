@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 from __future__ import annotations
 
 """
@@ -23,6 +25,7 @@ from typing import TYPE_CHECKING, Callable, List, NamedTuple, Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.hicache_storage import (
     STORAGE_BATCH_SIZE,
     HiCacheStorageConfig,
@@ -364,6 +367,19 @@ class HiCacheController:
         self.ack_write_queue: List[HiCacheAck] = []
 
         self.l2_transfer_engine = L2TransferEngine(io_backend)
+        self.mamba_load_wait = envs.SGLANG_HICACHE_MAMBA_LOAD_WAIT.get()
+        scope = envs.SGLANG_HICACHE_MAMBA_LOAD_WAIT_SCOPE.get()
+        if scope not in ("all", "mamba"):
+            logger.warning(
+                "Invalid SGLANG_HICACHE_MAMBA_LOAD_WAIT_SCOPE=%r, using all", scope
+            )
+            scope = "all"
+        self.mamba_load_wait_scope = scope
+        if self.mamba_load_wait:
+            if scope == "mamba":
+                logger.info("HiCache mamba load wait enabled scope=mamba")
+            else:
+                logger.info("HiCache mamba load wait enabled")
 
         # If a storage backend is provided at startup, treat it as an implicit attach,
         # so init/runtime share the same lifecycle semantics and code paths.
@@ -922,12 +938,38 @@ class HiCacheController:
         producer_event = self.layer_done_counter.events[producer_id]
         producer_event.start_event.record()
 
+        transfers = self._l2_load_transfers(host_indices, device_indices, pool_transfers)
+        mamba_done = None
+        if (
+            self.mamba_load_wait
+            and self.mamba_load_wait_scope == "mamba"
+            and any(t.is_mamba and t.host_indices.numel() for t in transfers)
+        ):
+            mamba_done = device_module.Event()
         completion = self.l2_transfer_engine.submit_host_to_device(
-            self._l2_load_transfers(host_indices, device_indices, pool_transfers),
+            transfers,
             start_event=producer_event.start_event,
             on_layer_done=producer_event.complete,
             layer_num=self.layer_num,
+            mamba_done=mamba_done,
         )
+
+        # Wait for the HiCache mamba H->D copy before this batch reads it
+        # (SGLANG_HICACHE_MAMBA_LOAD_WAIT=0 skips the wait; _SCOPE=mamba waits
+        # for the mamba copies only, _SCOPE=all for the whole load).
+        # Order batch preparation here. The overlap forward stream already
+        # waits for this scheduling stream before COW, graph replay or eager reads.
+        if mamba_done is not None:
+            device_module.current_stream().wait_event(mamba_done)
+        elif (
+            self.mamba_load_wait
+            and self.mamba_load_wait_scope == "all"
+            and any(
+                t.name == PoolName.MAMBA and t.host_indices.numel()
+                for t in pool_transfers or ()
+            )
+        ):
+            device_module.current_stream().wait_event(completion.finish_event)
 
         self.ack_load_queue.append(
             HiCacheAck(

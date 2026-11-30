@@ -235,6 +235,8 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
         )
         controller.l2_transfer_engine.submit_host_to_device.return_value = completion
         controller.layer_num = 2
+        controller.mamba_load_wait = False
+        controller.mamba_load_wait_scope = "mamba"
         controller.ack_load_queue = []
 
         self.assertEqual(HybridCacheController.start_loading(controller), 0)
