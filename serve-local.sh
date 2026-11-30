@@ -66,7 +66,10 @@ CMD=("${PYTHON:-python3}" -P -B "$REPO/server.py" serve \
   --speculative-eagle-topk 1 --speculative-num-draft-tokens 4 \
   --speculative-draft-model-quantization unquant --watchdog-timeout 1800 \
   ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
-  "$@" --admin-api-key="$ADMIN_API_KEY")
+  "$@")
+
+# Pass the key to server.py through the environment, which only the same user and root can read.
+export FLASH_NEXT_ADMIN_API_KEY="$ADMIN_API_KEY"
 
 if [ "$PRINT_ONLY" = 1 ]; then
   exec "${PYTHON:-python3}" -I -B -c '

@@ -8,6 +8,20 @@ from pathlib import Path
 import sys
 
 
+def _take_admin_key(argv, environ):
+    key = environ.pop("FLASH_NEXT_ADMIN_API_KEY", None)
+    if key is None:
+        return
+    if not key:
+        print("[server] FLASH_NEXT_ADMIN_API_KEY must not be empty", file=sys.stderr)
+        sys.exit(2)
+    argv.append("--admin-api-key=" + key)
+
+
+if __name__ == "__main__":
+    _take_admin_key(sys.argv, os.environ)
+
+
 if __name__ == "__main__" and os.environ.get("SGLANG_PLE_EARLY_READ") == "1":
     try:  # Start the PLE early reader before the sglang imports
         _pe_spec = importlib.util.spec_from_file_location(
