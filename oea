@@ -3,8 +3,8 @@
 # Copyright 2026 aiueo52 and contributors
 # Switch OEA in this tree's running Flash-Next server without a restart.
 #   oea on | off | rows 16|8|2 | status
-#     on / off   OEA with the server's own k0 (its launch value OEA_K0, 6; the caller's OEA_K0 is not
-#                read) / standard pruning only
+#     on / off   OEA with the server's own k0 (its launch value OEA_K0: 6, or 1 for hyper pro wa at CONC 4
+#                and 8; the caller's OEA_K0 is not read) / standard pruning only
 #     rows <n>   the live-row gate: OEA only in verify calls with at least n live rows (2..16;
 #                16 = G1, start default; 8 = G2; 2 = G0). Keeps on/off as it is.
 #     status     the server's current state (k0, rows) from its last acknowledgement, starting, or stopped

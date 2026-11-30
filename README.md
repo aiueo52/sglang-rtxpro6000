@@ -89,10 +89,14 @@ CONC=4 FLASH_NEXT_EDITION=normal bash serve-fast.sh wa  # FLASH_NEXT_EDITION=hyp
 | `SGLANG_TACTIC_ROWS` | `0` | tactic rows are not available in this release (no policy is shipped); any value other than `0` stops at start |
 | `ADAPTIVE_CONFIG` | `adaptive/w16_c4.json` | adaptive draft-length table, for both editions and every `CONC` unless explicitly overridden |
 | `SGLANG_QSA_RELATIVE_PREFILL` | `0` | experimental request-relative QSA prefill logits with key splitting; `1` opts in (requirements and evidence below) |
+| `SGLANG_GDN_QKVZ_NVFP4` | `1` in `wa` | **changes the output**: the GDN input projection runs through an NVFP4 GEMV in small decode batches (an FP8 copy stays for prefill; about 0.55 GB less KV pool). `0` keeps the FP8 path and the earlier output |
+| `OEA_K0` | hyper pro `wa`: `1` at `CONC=4` and `8`, otherwise `6` | **changes the output** at `1`: the OEA launch value (see “Live OEA control”). At `CONC=4` it gave c2 ×1.17 and c4 ×1.16 throughput and 118 vs 114 of 128 GSM8K on one RTX PRO 6000. `OEA_K0=6` keeps the earlier output |
 
 **`CONC=1` is not a one-request admission limit.** It leaves `serve-local.sh`'s `--max-running-requests 4` and `--chunked-prefill-size 8192` in place, defaults to 10 Mamba cache slots, and does not enable HiCache, even if `FLASH_NEXT_HICACHE_GB` is set. Send only one request at a time to reproduce a single-stream workload. This documents the measured launcher behavior; it has not been changed to enforce a limit of one.
 
 The other retained adaptive tables are explicit alternatives or test fixtures; the launcher does not automatically select them by edition or `CONC`.
+
+**Two defaults change the output.** `SGLANG_GDN_QKVZ_NVFP4=1` and, for hyper pro `wa` at `CONC=4` or `8`, `OEA_K0=1` are on because they were faster in our measurements; outputs are not token-identical to the earlier release. To keep the earlier output, launch with `SGLANG_GDN_QKVZ_NVFP4=0` and, for hyper pro, `OEA_K0=6`. The other defaults this release adds (the start-up switches, the H4 draft-loop trims 1–4 and the key-split QSA prefill, see [MODIFICATIONS.md](MODIFICATIONS.md)) are meant not to change the output; each has its off value next to it in `serve-fast.sh`.
 
 ### Experimental QSA relative prefill
 
@@ -134,7 +138,7 @@ Budget several GB per edition for compiled-kernel/build caches (a planning estim
 
 ### Live OEA control (hyperpro)
 
-After startup completes, use `./oea status`, `./oea on`, `./oea off` or `./oea rows <2..16>`. **Switch only between generations/requests, never during a generation.** `on` uses the server's launch value of `OEA_K0` (default `6`); `off` restores standard computation. `rows` changes the minimum number of live verify rows needed for OEA without changing on/off (default `16`).
+After startup completes, use `./oea status`, `./oea on`, `./oea off` or `./oea rows <2..16>`. **Switch only between generations/requests, never during a generation.** `on` uses the server's launch value of `OEA_K0` (default `6`; `1` for hyper pro `wa` at `CONC=4` and `8`); `off` restores standard computation. `rows` changes the minimum number of live verify rows needed for OEA without changing on/off (default `16`).
 
 The default control file is `~/.cache/flash-next-fast/hyperpro/oea/flash-next.ctl`; acknowledgements are in the adjacent `.status.jsonl` file. If you override `XDG_CACHE_HOME` or `SGLANG_OEA_CTL_FILE`, pass the same settings to the launcher and `oea`. The helper controls an already-running hyperpro server; it does not start one.
 
