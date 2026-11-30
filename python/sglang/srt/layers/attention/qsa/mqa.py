@@ -1,6 +1,7 @@
 # Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
 # The opt-in request-relative prefill logits and key splitting (SGLANG_QSA_RELATIVE_PREFILL,
 # default 0) are backported from jpezzulli/sglang-rtxpro6000 commit d4703ed (Apache-2.0).
+# Key-split absolute prefill (SGLANG_QSA_MQA_KSPLIT=1, bit-identical logits) added for flash-next-fast.
 
 """Weight-free TileLang MQA operators for the simple QSA indexer.
 
@@ -15,6 +16,7 @@ from typing import Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.utils.common import get_device_core_count
 
 try:
@@ -120,6 +122,33 @@ def torch_qsa_mqa_decode(
     return logits
 
 
+def _qsa_mqa_prefill_key_splits(
+    rows: int,
+    keys: int,
+    block_q: int = 32,
+    block_n: int = 64,
+    sm_count: int = 188,
+    waves: int = 4,
+) -> int:
+    """Target ``waves`` CTAs per SM using power-of-two JIT variants.
+
+    Per-row-block bounds remain device-side. Shorter row-block intervals can
+    therefore have empty splits; no host readback of Starts/Ends is needed.
+    Round the target up and the global key tile cap down to powers of two.
+    The fallback SM count is only a planning value for CPU-only callers.
+    """
+    if rows < 0 or keys < 0:
+        raise ValueError("rows and keys must be nonnegative")
+    if min(block_q, block_n, sm_count, waves) <= 0:
+        raise ValueError("tile sizes, sm_count and waves must be positive")
+    row_blocks = max(1, (rows + block_q - 1) // block_q)
+    key_blocks = max(1, (keys + block_n - 1) // block_n)
+    target = max(1, (sm_count * waves + row_blocks - 1) // row_blocks)
+    rounded_target = 1 << (target - 1).bit_length()
+    rounded_cap = 1 << (key_blocks.bit_length() - 1)
+    return min(rounded_target, rounded_cap)
+
+
 if HAS_TILELANG:
 
     @tilelang.jit(
@@ -167,6 +196,79 @@ if HAS_TILELANG:
                 for ni in T.Pipelined(
                     T.ceildiv(end_max - start_min, block_n), num_stages=num_stages
                 ):
+                    T.copy(K[start_min + ni * block_n, 0], k_shared)
+                    T.gemm(
+                        k_shared,
+                        q_shared,
+                        scores,
+                        transpose_B=True,
+                        clear_accum=True,
+                        policy=T.GemmWarpPolicy.FullCol,
+                    )
+                    for n, qi, head in T.Parallel(block_n, block_q, heads):
+                        scores_3d[n, qi, head] = T.max(scores_3d[n, qi, head], 0.0)
+                    T.reduce_sum(scores_3d, reduced, dim=-1, clear=True)
+                    for qi, n in T.Parallel(block_q, block_n):
+                        Logits[row_base + qi, start_min + ni * block_n + n] = reduced[
+                            n, qi
+                        ]
+
+        return kernel
+
+    @tilelang.jit(
+        pass_configs={
+            tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True,
+            tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: True,
+            tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
+        }
+    )
+    def _tilelang_qsa_mqa_prefill_ksplit_kernel(
+        heads: int,
+        head_dim: int,
+        key_splits: int,
+        block_n: int = 64,
+        block_q: int = 32,
+        num_stages: int = 3,
+        threads: int = 512,
+    ):
+        rows = T.dynamic("rows")
+        keys = T.dynamic("keys")
+
+        @T.prim_func
+        def kernel(
+            Q: T.Tensor([rows * heads, head_dim], T.bfloat16),  # type: ignore
+            K: T.Tensor([keys, head_dim], T.bfloat16),  # type: ignore
+            Logits: T.Tensor([rows, keys], T.float32),  # type: ignore
+            Starts: T.Tensor([rows], T.int32),  # type: ignore
+            Ends: T.Tensor([rows], T.int32),  # type: ignore
+        ):
+            with T.Kernel(
+                T.ceildiv(rows, block_q), key_splits, threads=threads
+            ) as (bx, key_split):
+                q_shared = T.alloc_shared([block_q * heads, head_dim], T.bfloat16)
+                k_shared = T.alloc_shared([block_n, head_dim], T.bfloat16)
+                scores = T.alloc_fragment([block_n, block_q * heads], T.float32)
+                scores_3d = T.reshape(scores, (block_n, block_q, heads))
+                reduced = T.alloc_fragment([block_n, block_q], T.float32)
+                row_base = bx * block_q
+                start_min = T.alloc_var(T.int32)
+                end_max = T.alloc_var(T.int32)
+                start_min = 2147483647
+                end_max = -2147483648
+                for qi in T.serial(block_q):
+                    start_min = T.min(start_min, T.min(Starts[row_base + qi], keys))
+                    end_max = T.max(end_max, T.min(Ends[row_base + qi], keys))
+
+                T.copy(Q[row_base * heads, 0], q_shared)
+                # Partition original tile ordinals, keeping the same tile origin
+                # even for unaligned start_min and a partial final tile.
+                num_blocks = T.ceildiv(end_max - start_min, block_n)
+                ni_begin = num_blocks * key_split // key_splits
+                ni_end = num_blocks * (key_split + 1) // key_splits
+                # Loop from 0 like the legacy kernel; the (start, stop)
+                # form gave wrong logits on GPU when a split owned a single tile.
+                for nj in T.Pipelined(ni_end - ni_begin, num_stages=num_stages):
+                    ni = ni_begin + nj
                     T.copy(K[start_min + ni * block_n, 0], k_shared)
                     T.gemm(
                         k_shared,
@@ -409,13 +511,32 @@ def tilelang_qsa_mqa_prefill(
         starts = torch.cat([starts, starts[-1:].expand(padding)])
         ends = torch.cat([ends, ends[-1:].expand(padding)])
 
-    _tilelang_qsa_mqa_prefill_kernel(heads=heads, head_dim=head_dim, block_q=block_q)(
-        q_padded.reshape(-1, head_dim),
-        k[:, 0].to(torch.bfloat16).contiguous(),
-        logits,
-        starts,
-        ends,
-    )
+    if envs.SGLANG_QSA_MQA_KSPLIT.get() == "1":
+        sm_count = (
+            torch.cuda.get_device_properties(q.device).multi_processor_count
+            if q.is_cuda
+            else 188
+        )
+        key_splits = _qsa_mqa_prefill_key_splits(
+            padded_rows, keys, block_q=block_q, sm_count=sm_count
+        )
+        _tilelang_qsa_mqa_prefill_ksplit_kernel(
+            heads=heads, head_dim=head_dim, block_q=block_q, key_splits=key_splits
+        )(
+            q_padded.reshape(-1, head_dim),
+            k[:, 0].to(torch.bfloat16).contiguous(),
+            logits,
+            starts,
+            ends,
+        )
+    else:
+        _tilelang_qsa_mqa_prefill_kernel(heads=heads, head_dim=head_dim, block_q=block_q)(
+            q_padded.reshape(-1, head_dim),
+            k[:, 0].to(torch.bfloat16).contiguous(),
+            logits,
+            starts,
+            ends,
+        )
     # A leading-dimension slice that retains every column is already
     # contiguous, so do not copy this large matrix again when removing padding.
     logits = logits[:rows]

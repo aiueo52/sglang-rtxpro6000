@@ -339,6 +339,8 @@ class Envs:
     # req_to_token instead of gathering every request's full K/V (~2 GiB at 1M
     # tokens); bitwise identical output.
     SGLANG_QSA_PAGED_PREFILL = EnvBool(False)
+    # Exact "1" opts into key-split MQA prefill; all other values keep legacy.
+    SGLANG_QSA_MQA_KSPLIT = EnvStr("0")
     SGLANG_PREFETCH_BLOCK_SIZE_MB = EnvInt(16)
     SGLANG_WEIGHT_READAHEAD = EnvBool(False)
     SGLANG_WEIGHT_READAHEAD_THREADS = EnvInt(8)
