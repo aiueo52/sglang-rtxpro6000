@@ -125,8 +125,10 @@ def test_c4_settings_preserved(adaptive):
     _, cfg = adaptive._load_adaptive_config(str(ROOT / "adaptive/w16_c8.json"))
     base = json.loads((ROOT / "adaptive/w16_c4.json").read_text())
     assert set(cfg) == {1, 2, 4, 5}
-    for bucket in (1, 2, 4):
+    for bucket in (1, 4):
         assert cfg[bucket] == base[str(bucket)]
+    # Table v2 retuned seat 2 for CONC 4 only (measured there); CONC 8 keeps the earlier seat 2.
+    assert cfg[2] == {**base["2"], "warmup_batches": 15, "down_margin": {"3": 0.03}}
     assert cfg[5] == {
         **base["4"], "candidate_steps": [3],
         "step_time_ms": {"3": base["4"]["step_time_ms"]["3"]},

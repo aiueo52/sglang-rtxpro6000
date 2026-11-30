@@ -291,6 +291,8 @@ if _is_npu:
 
 
 class Qwen3_5GatedDeltaNet(nn.Module):
+    _nvfp4_split = None
+
     def __init__(
         self,
         config: Qwen3_5TextConfig,
@@ -861,7 +863,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             return None
         return self.alt_stream
 
-    def _forward_input_proj_direct(self, hidden_states: torch.Tensor, ab_out):
+    def _forward_input_proj_direct(self, hidden_states: torch.Tensor, ab_out, forward_batch=None):
         """Project straight into (mixed_qkv, z, b, a); None if not applicable."""
         if not self._direct_layout_ok():
             return None
@@ -899,11 +901,16 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             )
 
         def _run_qkvz() -> bool:
+            z_flat = z.view(num_tokens, -1)
+            if self._nvfp4_split is not None and self._nvfp4_split(
+                forward_batch, self.in_proj_qkvz, hidden_states, mixed_qkv, z_flat, qkv_dim
+            ):
+                return True
             return self.in_proj_qkvz.quant_method.apply_into_split(
                 self.in_proj_qkvz,
                 hidden_states,
                 mixed_qkv,
-                z.view(num_tokens, -1),
+                z_flat,
                 qkv_dim,
             )
 
@@ -989,7 +996,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             if _GDN_AB_STASH_DIRECT:
                 ab_out = self._gdn_ab_stash_out(forward_batch, hidden_states.shape[0])
             if _GDN_PROJ_DIRECT_LAYOUT:
-                direct = self._forward_input_proj_direct(hidden_states, ab_out)
+                direct = self._forward_input_proj_direct(hidden_states, ab_out, forward_batch)
                 if direct is not None:
                     return self._forward_core(forward_batch, *direct)
 

@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 """
 Copyright 2023-2026 SGLang Team
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -53,6 +55,7 @@ from typing import List, Optional
 import torch
 
 from sglang.srt.mem_cache.allocator.mamba import MambaSlotAllocator
+from sglang.srt.mem_cache.pb_recovery_fence import _PB_TRIM5, wait_for_pending_commit
 
 logger = logging.getLogger(__name__)
 
@@ -245,6 +248,8 @@ class MambaCheckpointPool:
     def store_from_active(self, active_mamba_pool, active_slots, ckpt_slots) -> None:
         """Quantize temporal + copy conv from the active pool into checkpoint slots
         (the radix donate / cache-store)."""
+        if _PB_TRIM5:
+            wait_for_pending_commit(active_mamba_pool)
         cache = active_mamba_pool.mamba_cache
         self.temporal.store_from_pool(cache.temporal, active_slots, ckpt_slots)
         for i, c in enumerate(self.conv):
@@ -253,6 +258,8 @@ class MambaCheckpointPool:
     def load_to_active(self, active_mamba_pool, ckpt_slots, active_slots) -> None:
         """Dequantize temporal + copy conv from checkpoint slots into the active pool
         (the cache-hit copy-on-write)."""
+        if _PB_TRIM5:
+            wait_for_pending_commit(active_mamba_pool)
         cache = active_mamba_pool.mamba_cache
         self.temporal.copy_to_pool(cache.temporal, ckpt_slots, active_slots)
         for i, c in enumerate(self.conv):

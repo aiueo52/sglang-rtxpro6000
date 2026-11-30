@@ -10,6 +10,7 @@ removed. Torch implementations are kept as the only fallback and reference.
 """
 
 import math
+import os
 from typing import Optional
 
 import torch
@@ -30,6 +31,9 @@ except ImportError:
     tilelang = None
     T = None
     HAS_TILELANG = False
+
+
+_PB_TRIM2 = os.environ.get("HBMTP_PB_TRIM2", "0") == "1"
 
 
 def _validate_q(q: torch.Tensor) -> None:
@@ -297,6 +301,7 @@ if HAS_TILELANG:
         groups_per_cta: int = 1,
         num_stages: int = 3,
         threads: int = 128,
+        skip_dead: bool = False,
     ):
         # The validated MMA layout wants 64 GEMM rows; pages narrower than
         # that (full_page // ratio compressed views) are packed in sub-page
@@ -327,41 +332,44 @@ if HAS_TILELANG:
                 k_shared = T.alloc_shared([GROUP, head_dim], T.bfloat16)
                 scores = T.alloc_fragment([GROUP, heads], T.float32)
                 reduced = T.alloc_fragment([GROUP], T.float32)
-                T.copy(Q[bx, 0, :, :], q_shared)
+                if not skip_dead:
+                    T.copy(Q[bx, 0, :, :], q_shared)
                 context_len = ContextLens[bx]
-
-                for gi in T.Pipelined(groups_per_cta, num_stages=num_stages):
-                    group = group_block * groups_per_cta + gi
-                    if group * GROUP < context_len:
-                        # Python-level unroll: sub_pages is a compile-time
-                        # constant and TileLang's pipeliner rejects dynamic
-                        # inner loops around shared-memory copies.
-                        for sp in range(sub_pages):
-                            if (group * sub_pages + sp) * page_size < context_len:
-                                T.copy(
-                                    KCache[
-                                        PageTable[bx, group * sub_pages + sp],
-                                        :,
-                                        0,
-                                        :,
-                                    ],
-                                    k_shared[sp * page_size : (sp + 1) * page_size, :],
-                                )
-                        T.gemm(
-                            k_shared,
-                            q_shared,
-                            scores,
-                            transpose_B=True,
-                            clear_accum=True,
-                            policy=T.GemmWarpPolicy.FullCol,
-                        )
-                        for token, head in T.Parallel(GROUP, heads):
-                            scores[token, head] = T.max(scores[token, head], 0.0)
-                        T.reduce_sum(scores, reduced, dim=1, clear=True)
-                        for token in T.Parallel(GROUP):
-                            position = group * GROUP + token
-                            if position < context_len:
-                                Logits[bx, position] = reduced[token] / Scale
+                if not skip_dead or group_block * groups_per_cta * GROUP < context_len:
+                    if skip_dead:
+                        T.copy(Q[bx, 0, :, :], q_shared)
+                    for gi in T.Pipelined(groups_per_cta, num_stages=num_stages):
+                        group = group_block * groups_per_cta + gi
+                        if group * GROUP < context_len:
+                            # Python-level unroll: sub_pages is a compile-time
+                            # constant and TileLang's pipeliner rejects dynamic
+                            # inner loops around shared-memory copies.
+                            for sp in range(sub_pages):
+                                if (group * sub_pages + sp) * page_size < context_len:
+                                    T.copy(
+                                        KCache[
+                                            PageTable[bx, group * sub_pages + sp],
+                                            :,
+                                            0,
+                                            :,
+                                        ],
+                                        k_shared[sp * page_size : (sp + 1) * page_size, :],
+                                    )
+                            T.gemm(
+                                k_shared,
+                                q_shared,
+                                scores,
+                                transpose_B=True,
+                                clear_accum=True,
+                                policy=T.GemmWarpPolicy.FullCol,
+                            )
+                            for token, head in T.Parallel(GROUP, heads):
+                                scores[token, head] = T.max(scores[token, head], 0.0)
+                            T.reduce_sum(scores, reduced, dim=1, clear=True)
+                            for token in T.Parallel(GROUP):
+                                position = group * GROUP + token
+                                if position < context_len:
+                                    Logits[bx, position] = reduced[token] / Scale
 
         return kernel
 
@@ -587,7 +595,8 @@ def tilelang_qsa_mqa_decode(
             dim=1,
         )
     _tilelang_qsa_mqa_decode_kernel(
-        heads=kernel_heads, head_dim=head_dim, page_size=page_size
+        heads=kernel_heads, head_dim=head_dim, page_size=page_size,
+        skip_dead=_PB_TRIM2,
     )(
         q_kernel.unsqueeze(1).contiguous(),
         k_cache.to(torch.bfloat16).contiguous(),

@@ -160,6 +160,7 @@ _is_xpu = is_xpu()
 
 
 logger = logging.getLogger(__name__)
+_PB_TRIM1 = os.environ.get("HBMTP_PB_TRIM1", "0") == "1"
 
 #: N1 stage A -- serve the draft's hot-vocab lm_head as NVFP4 instead of the FP8 row
 #: slice of the target head. Off by default; see _install_nvfp4_draft_head.
@@ -171,6 +172,9 @@ _MTP_LMHEAD_NVFP4 = os.environ.get("SGLANG_MTP_LMHEAD_NVFP4", "0").lower() in (
 _LMHEAD_NVFP4 = os.environ.get("SGLANG_LMHEAD_NVFP4", "0").lower() in (
     "1", "true", "yes", "on"
 )
+
+
+_PB_TRIM4 = os.environ.get("HBMTP_PB_TRIM4", "0") == "1"
 
 
 def _qsa_index_share_requested(hf_config) -> bool:
@@ -1292,6 +1296,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             return self._draft_forward_idle(forward_batch, spec_info)
 
         dl_enabled = self._dl_enabled and forward_batch.batch_size == 1
+        pb_fused = (dl_enabled and _PB_TRIM4 and self.sparse_rs and self._draft_step_fused_conf
+                    and self._dl_product.numel() == 1)
         out_cache_loc = forward_batch.out_cache_loc
         topk_p, topk_index, hidden_states = (
             spec_info.topk_p,
@@ -1338,8 +1344,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             draft_support_tokens = torch.empty(
                 (bs, self.speculative_num_steps, support_size), dtype=torch.int64, device=topk_index.device,
             )
-            draft_support_probs[:, 0].copy_(spec_info.draft_support_probs)
-            draft_support_tokens[:, 0].copy_(spec_info.draft_support_tokens)
+            if not pb_fused:
+                draft_support_probs[:, 0].copy_(spec_info.draft_support_probs)
+                draft_support_tokens[:, 0].copy_(spec_info.draft_support_tokens)
             uniforms = torch.rand((bs, self.speculative_num_steps - 1), device=topk_index.device)
         elif get_spec().speculative_use_rejection_sampling:
             draft_probs = torch.zeros(
@@ -1371,13 +1378,15 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 dtype=topk_index.dtype,
                 device=topk_index.device,
             )
-            draft_tokens_topk1[:, :1].copy_(topk_index)
+            if not pb_fused:
+                draft_tokens_topk1[:, :1].copy_(topk_index)
 
         if self.sparse_rs and draft_tokens_topk1 is None:
             draft_tokens_topk1 = torch.empty(
                 (topk_index.shape[0], self.speculative_num_steps), dtype=topk_index.dtype, device=topk_index.device,
             )
-            draft_tokens_topk1[:, :1].copy_(topk_index)
+            if not pb_fused:
+                draft_tokens_topk1[:, :1].copy_(topk_index)
             if not topk1_chain_fits:
                 raise ValueError("RS2 batch exceeds the topk1 chain preallocations")
 
@@ -1408,7 +1417,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 self._hostw_position0[forward_batch.req_pool_indices.to(torch.int64)]
                 if self._hostw_position0 is not None else self._vt_position0[:bs]
             )
-            vt_conf_buf[:bs, 0].copy_(p0)
+            if not pb_fused:
+                vt_conf_buf[:bs, 0].copy_(p0)
         topk1_conf_buf = vt_conf_buf if vt_conf_buf is not None else chain_conf_buf
 
         if dl_enabled:
@@ -1422,19 +1432,28 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 raise ValueError("DL requires materialized topk=1 chains")
             # Reset every replay, including after a longer adaptive-width stage.
             # Zero is an in-range token ID, not a semantic padding token.
-            draft_tokens_topk1[:, 1:].zero_()
-            vt_conf_buf[:, 1:].zero_()
-            if chain_conf_buf is not None:
-                chain_conf_buf[:, 1:].zero_()
-            if draft_support_probs is not None:
-                draft_support_probs[:, 1:].zero_()
-                draft_support_tokens[:, 1:].zero_()
-            self._dl_product.fill_(1.0)
-            self._dl_lengths.zero_()
-            self._dl_forwards.zero_()
-            advance(vt_conf_buf[:bs], self._dl_product, self._dl_lengths,
-                    self._dl_predicate, self._dl_forwards, 0,
-                    self.speculative_num_steps, dl_threshold)
+            if pb_fused:
+                from sglang.kernels.ops.speculative.pb_dl import reset_chain
+
+                pb_state = (self._dl_product, self._dl_lengths, self._dl_predicate,
+                            self._dl_forwards, self.speculative_num_steps, dl_threshold)
+                reset_chain(topk_index, p0, spec_info.draft_support_probs, spec_info.draft_support_tokens,
+                            draft_tokens_topk1, vt_conf_buf, chain_conf_buf, draft_support_probs,
+                            draft_support_tokens, pb_state)
+            else:
+                draft_tokens_topk1[:, 1:].zero_()
+                vt_conf_buf[:, 1:].zero_()
+                if chain_conf_buf is not None:
+                    chain_conf_buf[:, 1:].zero_()
+                if draft_support_probs is not None:
+                    draft_support_probs[:, 1:].zero_()
+                    draft_support_tokens[:, 1:].zero_()
+                self._dl_product.fill_(1.0)
+                self._dl_lengths.zero_()
+                self._dl_forwards.zero_()
+                advance(vt_conf_buf[:bs], self._dl_product, self._dl_lengths,
+                        self._dl_predicate, self._dl_forwards, 0,
+                        self.speculative_num_steps, dl_threshold)
 
         # Forward multiple steps
         scores = None
@@ -1442,7 +1461,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             forward_batch,
             enabled=self.index_share_for_mtp_iteration,
             keep_carry_seed=self.seed_dsa_topk_from_draft_extend,
-        ):
+        ), contextlib.ExitStack() as tail:
             for i in range(self.speculative_num_steps):
                 if draft_tokens_topk1 is not None:
                     input_ids = topk_index.flatten()
@@ -1457,6 +1476,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 if i == self.speculative_num_steps - 1:
                     break
 
+                if dl_enabled and _PB_TRIM1 and i == 3 and self.speculative_num_steps > 5:
+                    # Only leaf IFs may enlist the shared QSA stream during this tail capture.
+                    tail.enter_context(conditional_if(self._dl_predicate))
                 with (
                     conditional_if(self._dl_predicate)
                     if dl_enabled else contextlib.nullcontext()
@@ -1523,6 +1545,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                             # The same raw-logit top-1 mass from this pass (as p0 with
                             # SGLANG_OPT_RS_EXTEND_FUSED_CONF), not torch top1_prob.
                             **({"conf_out": step_conf} if fused_step_conf else {}),
+                            **({"pb_state": pb_state} if pb_fused else {}),
                         )
                     elif get_spec().speculative_use_rejection_sampling:
                         _, topk_p, topk_index = self._rs_draft_proposal(
@@ -1585,7 +1608,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     if decode_token_map is not None and draft_tokens_topk1 is None:
                         topk_index = decode_token_map[topk_index]
                     hidden_states = logits_output.hidden_states
-                    if dl_enabled:
+                    if dl_enabled and not pb_fused:
                         advance(vt_conf_buf[:bs], self._dl_product, self._dl_lengths,
                                 self._dl_predicate, self._dl_forwards, i + 1,
                                 self.speculative_num_steps, dl_threshold)

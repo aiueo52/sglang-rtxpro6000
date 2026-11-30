@@ -11,6 +11,7 @@ import numpy as np
 import torch
 
 from sglang.srt.mem_cache.memory_pool import MambaPool
+from sglang.srt.mem_cache.pb_recovery_fence import _PB_TRIM5, wait_for_pending_commit
 from sglang.srt.mem_cache.pool_host.base import (
     HostKVCache,
     host_memory_budget_bytes,
@@ -565,6 +566,9 @@ class MambaPoolHost(HostKVCache):
         self, device_pool, host_indices, device_indices, io_backend="kernel"
     ) -> None:
         """Restore slot-indexed PLE state before any layer is released."""
+        # L2 calls this once before its layer loop, including conv-only pools.
+        if _PB_TRIM5:
+            wait_for_pending_commit(device_pool)
         if not self.slot_sibling_specs:
             return
         host_slots = host_indices.to("cpu").tolist()
@@ -585,6 +589,8 @@ class MambaPoolHost(HostKVCache):
     def backup_from_device_all_layer(
         self, device_pool, host_indices, device_indices, io_backend="kernel"
     ):
+        if _PB_TRIM5:
+            wait_for_pending_commit(device_pool)
         if self.layout in ["page_first", "page_first_direct"]:
             # no ssm state on conv-only models: a 0-size batched memcpy errors
             if self.temporal_state_elem_size > 0:

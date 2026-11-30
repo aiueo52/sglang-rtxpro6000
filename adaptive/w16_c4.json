@@ -34,7 +34,7 @@
       3,
       7
     ],
-    "warmup_batches": 15,
+    "warmup_batches": 100,
     "min_bucket_samples": 20,
     "buckets": [
       0.8,
@@ -52,7 +52,7 @@
     "update_interval": 10,
     "grace_backoff": 2.0,
     "down_margin": {
-      "3": 0.03
+      "3": 0.15
     },
     "max_grace_batches": 80,
     "adjacent_only_promotion": true,

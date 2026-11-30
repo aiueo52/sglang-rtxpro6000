@@ -9,6 +9,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.speculative.pb_dl import dl_decision
+
 _DRAFT_BLOCK = 2048
 _DRAFT_CTX_VOCAB = int(os.environ.get("SGLANG_RND_DRAFT_CTX_VOCAB", "0")) > 0
 
@@ -91,6 +93,8 @@ def _draft_finalize_kernel(
     HAS_TEMP_SCALE: tl.constexpr, HAS_ONEHOT: tl.constexpr, GREEDY_FAST: tl.constexpr,
     WRITE_POSITION: tl.constexpr, WRITE_CHAIN: tl.constexpr, BLOCK: tl.constexpr,
     Conf, PartialMax, PartialSum,
+    Product, Lengths, Predicate, Forwards, DL: tl.constexpr,
+    DL_COL: tl.constexpr, DL_STEPS: tl.constexpr, DL_TAU: tl.constexpr,
     WRITE_PROB: tl.constexpr, SPLITS: tl.constexpr, SPLIT_BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -99,7 +103,15 @@ def _draft_finalize_kernel(
         soffs = tl.arange(start=0, end=SPLIT_BLOCK)
         pmax = tl.load(pointer=PartialMax + row * SPLITS + soffs, mask=soffs < SPLITS, other=-float("inf"))
         psum = tl.load(pointer=PartialSum + row * SPLITS + soffs, mask=soffs < SPLITS, other=0.0)
-        tl.store(pointer=Conf + row, value=1.0 / tl.sum(psum * tl.exp(pmax - tl.max(pmax, axis=0)), axis=0))
+        confidence = 1.0 / tl.sum(psum * tl.exp(pmax - tl.max(pmax, axis=0)), axis=0)
+        tl.store(pointer=Conf + row, value=confidence)
+        if DL:
+            keep, product = dl_decision(confidence, tl.load(Product), DL_TAU)
+            tl.store(Product, product)
+            if keep:
+                tl.store(Lengths, DL_COL + 1)
+            tl.store(Predicate, keep & (DL_COL + 1 < DL_STEPS))
+            tl.store(Forwards, tl.load(Forwards) + 1)
     offs = tl.arange(start=0, end=BLOCK)
     keys = tl.load(pointer=Keys + row * CANDIDATES + offs, mask=offs < CANDIDATES,
                    other=-9223372036854775807 - 1)
@@ -152,7 +164,7 @@ def _draft_finalize_kernel(
     tl.store(pointer=Tokens + row * stride_t + ranks, value=tokens, mask=ranks < K)
     tl.store(pointer=TopkP + row, value=tl.sum(tl.where(condition=ranks == pick, x=probs, y=0.0), axis=0))
     tl.store(pointer=TopkIndex + row, value=target_token if WRITE_CHAIN else draft_token)
-    if WRITE_CHAIN:
+    if WRITE_CHAIN and not DL:
         tl.store(pointer=DraftTokens + row * stride_chain + column, value=target_token)
     if WRITE_POSITION:
         tl.store(pointer=Positions + row, value=tl.load(Positions + row) + 1)
@@ -205,7 +217,7 @@ def _rs_proposal_sparse(
     *, next_token_logits, temperatures, top_ks, top_ps, uniforms, k, min_ps, hot_token_id,
     positions, draft_tokens, draft_token_column, draft_support_probs, draft_support_tokens,
     topk_impl, temp_scale, onehot_above, greedy_fast, accept_lens, num_tokens_per_req,
-    hidden_states, write_rows, write_prob,
+    hidden_states, write_rows, write_prob, pb_state=None, pb_conf=None,
 ):
     assert temp_scale > 0 and 0 <= onehot_above <= 1
     assert next_token_logits.ndim == 2 and next_token_logits.stride(1) == 1
@@ -239,7 +251,12 @@ def _rs_proposal_sparse(
         assert draft_tokens.dtype == torch.int64
         assert 0 <= draft_token_column < draft_tokens.shape[1]
     topk_p = torch.empty(size=(n, 1), dtype=torch.float32, device=device)
-    topk_index = torch.empty(size=(n, 1), dtype=torch.int64, device=device)
+    if pb_state is None:
+        topk_index = torch.empty(size=(n, 1), dtype=torch.int64, device=device)
+    else:
+        assert n == 1 and write_prob and pb_conf.numel() == 1 and draft_tokens is not None
+        # The next IF consumes the finalizer's chain column as its [1,1] input.
+        topk_index = draft_tokens[:, draft_token_column:draft_token_column + 1]
     row_args = None
     hidden_out = rows_out = conf = None
     partial_max = partial_sum = topk_p
@@ -277,9 +294,9 @@ def _rs_proposal_sparse(
     else:
         assert hidden_states is None and not write_rows
         if write_prob:
-            # H35a: the draft step's confidence from this pass, as the extend path does for p0.
+            # Write scalar DL confidence directly to the caller's VT column.
             _, splits = _proposal_split(vocab=vocab, k_block=k_block)
-            conf = torch.empty(size=(n,), dtype=torch.float32, device=device)
+            conf = pb_conf if pb_state is not None else torch.empty(size=(n,), dtype=torch.float32, device=device)
             partial_max = torch.empty(size=(n, splits), dtype=torch.float32, device=device)
             partial_sum = torch.empty(size=(n, splits), dtype=torch.float32, device=device)
             row_args = dict(_plain_row_args(dummy=next_token_logits), PartialMax=partial_max,
@@ -306,6 +323,10 @@ def _rs_proposal_sparse(
         WRITE_POSITION=positions is not None, WRITE_CHAIN=draft_tokens is not None,
         BLOCK=triton.next_power_of_2(keys.shape[1]),
         Conf=conf if conf is not None else topk_p, PartialMax=partial_max, PartialSum=partial_sum,
+        Product=pb_state[0] if pb_state else topk_p, Lengths=pb_state[1] if pb_state else topk_p,
+        Predicate=pb_state[2] if pb_state else topk_p, Forwards=pb_state[3] if pb_state else topk_p,
+        DL=pb_state is not None, DL_COL=draft_token_column if pb_state else 0,
+        DL_STEPS=pb_state[4] if pb_state else 0, DL_TAU=pb_state[5] if pb_state else 0.,
         WRITE_PROB=conf is not None, SPLITS=splits, SPLIT_BLOCK=triton.next_power_of_2(splits),
         num_warps=4,
     )
@@ -320,7 +341,7 @@ def rs_draft_proposal_sparse(
     draft_token_column: int = 0, draft_support_probs: torch.Tensor | None = None,
     draft_support_tokens: torch.Tensor | None = None, topk_impl: str = "triton",
     temp_scale: float = 1.0, onehot_above: float = 0.0, greedy_fast: bool = False,
-    conf_out: torch.Tensor | None = None,
+    conf_out: torch.Tensor | None = None, pb_state=None,
 ):
     """``conf_out[n]`` (may be strided, e.g. a column of the VT buffer) receives each row's
     softmax max of the raw logits from this pass; fp32 order differs from torch top1_prob."""
@@ -331,9 +352,9 @@ def rs_draft_proposal_sparse(
         draft_support_probs=draft_support_probs, draft_support_tokens=draft_support_tokens,
         topk_impl=topk_impl, temp_scale=temp_scale, onehot_above=onehot_above,
         greedy_fast=greedy_fast, accept_lens=None, num_tokens_per_req=0, hidden_states=None,
-        write_rows=False, write_prob=conf_out is not None,
+        write_rows=False, write_prob=conf_out is not None, pb_state=pb_state, pb_conf=conf_out,
     )
-    if conf_out is not None and conf is not None:
+    if conf_out is not None and conf is not None and pb_state is None:
         conf_out.copy_(conf)
     return probs, tokens, topk_p, topk_index
 

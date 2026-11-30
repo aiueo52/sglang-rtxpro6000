@@ -34,6 +34,7 @@ from sglang.srt.layers.attention.mamba.mamba2_metadata import (
 )
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
+from sglang.srt.mem_cache.pb_recovery_fence import _PB_TRIM5, register_recovery_event
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.runtime_context import (
@@ -998,6 +999,13 @@ class HybridLinearAttnBackend(AttentionBackend):
         self._commit_glue_fused = (
             self._recover_ssm and envs.SGLANG_OPT_COMMIT_GLUE_FUSED.get()
         )
+        if _PB_TRIM5:
+            self._pb_separate_plan = (
+                self._commit_glue_fused and envs.SGLANG_ENABLE_OVERLAP_PLAN_STREAM.get()
+            )
+            self._pb_plan_commit_pending = False
+            if self._commit_glue_fused:
+                self._pb_commit_pool = linear_attn_backend.req_to_token_pool.mamba_pool
         if self._commit_glue_fused:
             logger.info("SGLANG_OPT_COMMIT_GLUE_FUSED on: RecoverSSM commit glue fused")
         # gdn_mtp_cache_mode=none recovery overlap: run the (eager) SSM-state
@@ -1073,6 +1081,12 @@ class HybridLinearAttnBackend(AttentionBackend):
             return
         self._recovery_stream = torch.cuda.Stream()
         self._recovery_event = torch.cuda.Event()
+        if _PB_TRIM5:
+            # Metadata is allocated, consumed and evicted on this stream only.
+            self._pb_commit_meta_cache = {}
+            pool = getattr(self, "_pb_commit_pool", None)
+            if pool is not None:
+                register_recovery_event(pool, self, self._recovery_event)
         self._recovery_join_event = torch.cuda.Event()
         self._recovery_stream_ctx = torch.cuda.stream(self._recovery_stream)
 
@@ -1107,6 +1121,22 @@ class HybridLinearAttnBackend(AttentionBackend):
             )
             return
         if not in_capture:
+            if (
+                _PB_TRIM5
+                and not self._recovery_event_pending
+                and self._pb_separate_plan
+                and self._pb_plan_commit_pending
+                and (
+                    forward_batch.forward_mode.is_target_verify()
+                    or forward_batch.forward_mode.is_idle()
+                )
+            ):
+                # The plan rewrites the fixed physical slot indices lent to scatter.
+                # A width drain or prefill may already have joined on forward.
+                # Ordinary replay takes only the existing target wait below.
+                if not self._recovery_event.query():
+                    self._recovery_event.wait()
+                self._pb_plan_commit_pending = False
             self._wait_recovery_if_pending()
         for attn_backend in self.attn_backend_list:
             attn_backend.init_forward_metadata_out_graph(
@@ -2089,14 +2119,38 @@ class HybridLinearAttnBackend(AttentionBackend):
             return False
         # Accept and track slots are disjoint pool slots, as the existing
         # fused_conv_window_scatter_multi (one launch for both sets) relies on.
-        fused_commit_glue_scatter(
-            conv_pairs=conv_pairs,
-            flat_pairs=flat_pairs,
-            dst_indices_raw=state_indices_tensor,
-            step_indices_raw=last_correct_step_indices,
-            dst_indices2_raw=mamba_track_indices,
-            step_indices2_raw=mamba_steps_to_track,
-        )
+        side = (_PB_TRIM5 and self._recovery_event_pending and mamba_track_indices is None
+                and not torch.cuda.is_current_stream_capturing())
+        if side:
+            # The recovery producer fork in _no_cache_mtp_recompute follows
+            # all four verify inputs. Track slots can be consumed by radix
+            # outside target metadata; keep that case on the caller's stream.
+            self._recovery_join_event.record()
+            self._recovery_stream.wait_event(self._recovery_join_event)
+            with self._recovery_stream_ctx:
+                for tensor in (state_indices_tensor, last_correct_step_indices):
+                    tensor.record_stream(self._recovery_stream)
+                for dst, src in conv_pairs + flat_pairs:
+                    dst.record_stream(self._recovery_stream)
+                    src.record_stream(self._recovery_stream)
+                try:
+                    fused_commit_glue_scatter(
+                        conv_pairs=conv_pairs, flat_pairs=flat_pairs,
+                        dst_indices_raw=state_indices_tensor, step_indices_raw=last_correct_step_indices,
+                        meta_cache=self._pb_commit_meta_cache,
+                    )
+                finally:
+                    self._recovery_event.record(self._recovery_stream)
+                    self._pb_plan_commit_pending = True
+        else:
+            fused_commit_glue_scatter(
+                conv_pairs=conv_pairs,
+                flat_pairs=flat_pairs,
+                dst_indices_raw=state_indices_tensor,
+                step_indices_raw=last_correct_step_indices,
+                dst_indices2_raw=mamba_track_indices,
+                step_indices2_raw=mamba_steps_to_track,
+            )
         return True
 
 

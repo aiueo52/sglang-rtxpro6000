@@ -31,6 +31,7 @@ from sglang.srt.runtime_context import get_model, get_parallel, get_spec
 from sglang.srt.utils import add_prefix, is_npu, set_weight_attrs
 
 logger = logging.getLogger(__name__)
+_PB_TRIM3 = os.environ.get("HBMTP_PB_TRIM3", "0") == "1"
 
 # Route the MTP entry projections through the tuned skinny BF16 GEMV at
 # decode sizes (SGLANG_MTP_FC_GEMV=1).
@@ -617,39 +618,50 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         input_embeds: Optional[torch.Tensor] = None,
         **kwargs,
     ):
-        with self._npu_quant_context():
-            embed_proj = self._table_embed_proj(input_ids, forward_batch, input_embeds)
-            if embed_proj is None:
-                input_embeds = self._prepare_input_embeds(
-                    input_ids, forward_batch, input_embeds
-                )
-            hidden_states = forward_batch.spec_info.hidden_states
-            if not forward_batch.forward_mode.is_idle():
-                hidden_states = self._mtp_input_fusion(
-                    input_embeds, hidden_states, embed_proj
-                )
+        deferred_copies = None
+        if _PB_TRIM3 and forward_batch.forward_mode.is_draft_extend_v2():
+            deferred_copies = {}
+            forward_batch._pb_qsa_copies = deferred_copies
+        try:
+            with self._npu_quant_context():
+                embed_proj = self._table_embed_proj(input_ids, forward_batch, input_embeds)
+                if embed_proj is None:
+                    input_embeds = self._prepare_input_embeds(
+                        input_ids, forward_batch, input_embeds
+                    )
+                hidden_states = forward_batch.spec_info.hidden_states
+                if not forward_batch.forward_mode.is_idle():
+                    hidden_states = self._mtp_input_fusion(
+                        input_embeds, hidden_states, embed_proj
+                    )
 
-            with get_global_expert_distribution_recorder().disable_this_region():
-                model_output = self.model(
-                    input_ids,
-                    positions,
-                    forward_batch,
-                    hidden_states,
-                )
+                with get_global_expert_distribution_recorder().disable_this_region():
+                    model_output = self.model(
+                        input_ids,
+                        positions,
+                        forward_batch,
+                        hidden_states,
+                    )
 
-            hc_hidden_states = None
-            if isinstance(model_output, tuple):
-                hidden_states, hc_hidden_states = model_output
-            else:
-                hidden_states = model_output
+                hc_hidden_states = None
+                if isinstance(model_output, tuple):
+                    hidden_states, hc_hidden_states = model_output
+                else:
+                    hidden_states = model_output
 
-        logits_output = self.logits_processor(
-            input_ids, hidden_states, self.lm_head, forward_batch
-        )
-        self._set_hc_logits_hidden_states(
-            logits_output, hc_hidden_states, forward_batch
-        )
-        return logits_output
+            logits_output = self.logits_processor(
+                input_ids, hidden_states, self.lm_head, forward_batch
+            )
+            self._set_hc_logits_hidden_states(
+                logits_output, hc_hidden_states, forward_batch
+            )
+            return logits_output
+        finally:
+            if deferred_copies is not None:
+                # Join each participating stream once, including partial forwards.
+                del forward_batch._pb_qsa_copies
+                for stream in deferred_copies:
+                    torch.cuda.current_stream().wait_stream(stream)
 
 
 EntryClass = [Qwen4ExpForCausalLMMTP]

@@ -2161,6 +2161,7 @@ class Qwen4ExpAttentionDecoderLayer(
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
+        deferred_copies=None,
     ) -> torch.Tensor:
         from sglang.srt.layers.attention.qsa.glue import (
             get_qsa_indexer_metadata,
@@ -2189,6 +2190,16 @@ class Qwen4ExpAttentionDecoderLayer(
             sparse_backend, "should_capture_mtp_sparse_indices", None
         )
         if should_capture is not None and should_capture(forward_batch):
+            if deferred_copies is not None:
+                side = torch.cuda.current_stream()
+                # Record after the indexer but before the anchor/copy kernels.
+                deferred_copies[side] = side.record_event()
+                spec = forward_batch.spec_info
+                _rnd_record_stream((forward_batch.req_pool_indices,
+                                    getattr(forward_batch, "extend_seq_lens", None),
+                                    getattr(spec, "extend_seq_lens_tensor", None),
+                                    getattr(spec, "num_accept_tokens", None),
+                                    indexer_metadata.sequence_lengths, indexer_metadata.token_to_batch_idx), side)
             sparse_backend.capture_mtp_sparse_indices(
                 topk_indices, forward_batch, self.layer_id, metadata=indexer_metadata
             )
@@ -2212,10 +2223,14 @@ class Qwen4ExpAttentionDecoderLayer(
             # QSA-private pool buffers, so it runs concurrently with the main
             # qkv projection + norm/rope chain.
             current_stream = torch.cuda.current_stream()
+            pending = getattr(forward_batch, "_pb_qsa_copies", None)
             self.alt_stream.wait_stream(current_stream)
+            if pending is not None:
+                pending[self.alt_stream] = None
+                _rnd_record_stream((hidden_states, positions), self.alt_stream)
             with torch.cuda.stream(self.alt_stream):
                 topk_indices = self._compute_qsa_topk_indices(
-                    hidden_states, positions, forward_batch
+                    hidden_states, positions, forward_batch, pending
                 )
 
         q, k, v, gate = self._prepare_qkv_gate(
@@ -2225,7 +2240,11 @@ class Qwen4ExpAttentionDecoderLayer(
         )
 
         if overlap_indexer:
-            current_stream.wait_stream(self.alt_stream)
+            ready = pending[self.alt_stream] if pending is not None else None
+            if ready is not None:
+                current_stream.wait_event(ready)
+            else:
+                current_stream.wait_stream(self.alt_stream)
             # Allocated on alt_stream, consumed by attention on the current
             # stream; tell the caching allocator before alt_stream is reused.
             topk_indices.record_stream(current_stream)

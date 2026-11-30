@@ -1059,6 +1059,7 @@ def fused_commit_glue_scatter(
     step_indices_raw: torch.Tensor,
     dst_indices2_raw: torch.Tensor | None = None,
     step_indices2_raw: torch.Tensor | None = None,
+    *, meta_cache=None,
 ) -> None:
     """Bit-exact single launch of the per-pair conv-window and flat scatters for
     both index sets. Needs ``commit_glue_eligible`` and disjoint accept/track
@@ -1081,11 +1082,13 @@ def fused_commit_glue_scatter(
         + tuple(dst.shape)
         for dst, src in list(conv_pairs) + list(flat_pairs)
     ) + (len(conv_pairs),)
-    cached = _commit_glue_meta_cache.get(key)
+    if meta_cache is None:
+        meta_cache = _commit_glue_meta_cache
+    cached = meta_cache.get(key)
     if cached is None:
         cached = _commit_glue_build_meta(conv_pairs, flat_pairs, BLOCK_SIZE)
-        _commit_glue_meta_cache.clear()
-        _commit_glue_meta_cache[key] = cached
+        meta_cache.clear()
+        meta_cache[key] = cached
     meta, total_blocks = cached
 
     idx1 = (

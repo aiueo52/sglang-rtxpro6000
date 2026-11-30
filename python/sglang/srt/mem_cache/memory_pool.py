@@ -68,6 +68,7 @@ from sglang.srt.mem_cache.layout.page_major import (
     mamba_entry_bytes,
     mha_entry_bytes,
 )
+from sglang.srt.mem_cache.pb_recovery_fence import _PB_TRIM5, wait_for_pending_commit
 from sglang.srt.mem_cache.utils import (
     get_mla_kv_buffer_triton,
     maybe_init_custom_mem_pool,
@@ -968,6 +969,8 @@ class MambaPool:
 
     def clear_slots(self, indices: torch.Tensor):
         """Zero out mamba state at the given pool indices. Must run on forward stream."""
+        if _PB_TRIM5:
+            wait_for_pending_commit(self)
         for sibling in self._slot_siblings:
             sibling.reset_slots(indices)
         if self._should_fuse_slot_ops():
@@ -1009,6 +1012,8 @@ class MambaPool:
         caps the donate to the last flush boundary. The dst cursor is reset to 0
         (the copied checkpoint has no pending ring entries).
         """
+        if _PB_TRIM5:
+            wait_for_pending_commit(self)
         if self.replayssm_write_pos is not None and self.debug_memory_pool:
             # Debug-only (syncs): catch any copy of an active, un-flushed slot.
             src_wp = self.replayssm_write_pos[src_indices]
@@ -1694,6 +1699,8 @@ class HybridReqToTokenPool(ReqToTokenPool):
             req.mamba_last_track_idx = None
 
     def clear(self):
+        if _PB_TRIM5:
+            wait_for_pending_commit(self.mamba_pool)
         logger.info("Reset HybridReqToTokenPool")
         super().clear()
         self.mamba_allocator.clear()

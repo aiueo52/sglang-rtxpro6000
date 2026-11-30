@@ -909,6 +909,13 @@ class ModelRunner:
         if memory_pool_config is not None:
             self.memory_pool_config = memory_pool_config
 
+        if not self.is_draft_worker and (
+            envs.SGLANG_GDN_QKVZ_NVFP4.get() or envs.SGLANG_GDN_QKVZ_NVFP4_CHECK.get()
+        ):
+            from sglang.srt.layers.quantization.gdn_qkvz_nvfp4 import prepare
+
+            prepare(self, envs.SGLANG_GDN_QKVZ_NVFP4.get(), envs.SGLANG_GDN_QKVZ_NVFP4_CHECK.get())
+
         self.init_kv_cache_configurator()
         result = self.kv_cache_configurator.configure(
             pre_model_load_memory=self.pre_model_load_memory

@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 # Copyright 2023-2026 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -38,6 +40,7 @@ from sglang.srt.mem_cache.allocator.paged import (
     alloc_extend_kernel,
 )
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
+from sglang.srt.mem_cache.pb_recovery_fence import _PB_TRIM5, wait_for_pending_commit
 from sglang.srt.mem_cache.unified_memory_pool import (
     UnifiedKVPool,
     UnifiedMLATokenToKVPool,
@@ -268,6 +271,8 @@ class MultiEndedAllocator(BaseTokenToKVPoolAllocator):
 
     def clear(self) -> None:
         """Reset to initial state. Pages in `[0, min_page_index)` are reserved."""
+        if _PB_TRIM5 and self.sub_pool_name == "mamba":
+            wait_for_pending_commit(self._kvcache)
         if self.grow_direction == "up":
             self.watermark_physical = self.min_page_index
         else:
@@ -983,6 +988,9 @@ class MultiEndedAllocator(BaseTokenToKVPoolAllocator):
             if not self.is_not_in_free_group:
                 self.free_group.append(self._copy_for_free_group(free_index))
                 return
+            # Even a boundary free without a move can hand these bytes to KV.
+            if _PB_TRIM5 and self.sub_pool_name == "mamba":
+                wait_for_pending_commit(self._kvcache)
             if self.lazy_compaction:
                 self._free_lazy(free_index)
                 return
