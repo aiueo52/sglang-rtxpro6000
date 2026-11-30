@@ -45,7 +45,7 @@ fi
 unset FLASH_NEXT_ADMIN_API_KEY
 export -n ADMIN_API_KEY
 
-CMD=("${PYTHON:-python3}" -P -B "$REPO/server.py" serve \
+CMD=("${PYTHON:-python3}" -P "$REPO/server.py" serve \
   --model-path "$TARGET_MODEL" \
   --load-format safetensors \
   --served-model-name flash-next \
