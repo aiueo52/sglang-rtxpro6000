@@ -89,6 +89,8 @@ CONC=4 FLASH_NEXT_EDITION=normal bash serve-fast.sh wa  # FLASH_NEXT_EDITION=hyp
 | `SGLANG_TACTIC_ROWS` | `0` | tactic rows are not available in this release (no policy is shipped); any value other than `0` stops at start |
 | `ADAPTIVE_CONFIG` | `adaptive/w16_c4.json` | adaptive draft-length table, for both editions and every `CONC` unless explicitly overridden |
 | `SGLANG_QSA_RELATIVE_PREFILL` | `0` | experimental request-relative QSA prefill logits with key splitting; `1` opts in (requirements and evidence below) |
+| `SGLANG_GDN_PREFILL_WARM` | `1` | warm both fused FlashInfer GDN prefill variants on SM12x at start-up, with and without state checkpoints. `0` disables the fused warm-up |
+| `SGLANG_GDN_AOT` | `1` in `serve-fast.sh` | reuse on-disk CuTe DSL objects for the GDN MTP launchers and GDN prefill kernels when `CUTE_DSL_CACHE_DIR` is set. `0` disables object caching |
 | `SGLANG_GDN_QKVZ_NVFP4` | `1` in `wa` | **changes the output**: the GDN input projection runs through an NVFP4 GEMV in small decode batches (an FP8 copy stays for prefill; about 0.55 GB less KV pool). `0` keeps the FP8 path and the earlier output |
 | `OEA_K0` | hyper pro `wa`: `1` at `CONC=4` and `8`, otherwise `6` | **changes the output** at `1`: the OEA launch value (see “Live OEA control”). At `CONC=4` it gave c2 ×1.17 and c4 ×1.16 throughput and 118 vs 114 of 128 GSM8K on one RTX PRO 6000. `OEA_K0=6` keeps the earlier output |
 

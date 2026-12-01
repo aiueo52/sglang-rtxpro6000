@@ -55,7 +55,7 @@ its historical change; the update column records subsequent differences, not new
 | `python/sglang/srt/environ.py` | 0019, 0042, 0054, 0056, 0059, 0075, 0082, 0107, 0108, 0109, 0112, 0113, 0114, 0115, 0116, 0117, 0118, 0119, 0121 | yes | expert tier, start-up path, HiCache load order, decode path, key-split prefill |
 | `python/sglang/srt/layers/attention/hybrid_linear_attn_backend.py` | 0012 | yes | decode path |
 | `python/sglang/srt/layers/attention/linear/gdn_backend.py` | 0048 | yes | start-up path |
-| `python/sglang/srt/layers/attention/linear/kernels/gdn_flashinfer.py` | 0018 | yes | start-up path |
+| `python/sglang/srt/layers/attention/linear/kernels/gdn_flashinfer.py` | 0018 | yes | start-up path, GDN prefill warm-up |
 | `python/sglang/srt/layers/attention/qsa/graph_metadata.py` | 0005, 0043 | yes | – |
 | `python/sglang/srt/layers/attention/qsa/metadata.py` | 0005 | yes | – |
 | `python/sglang/srt/layers/attention/qsa/mqa.py` | – | – | relative prefill, decode path, key-split prefill |
@@ -227,7 +227,7 @@ notice at `third_party_licenses/flash-next-fast/NOTICE.flashinfer`.
 | `flashinfer-overlays/vt/flashinfer/data/csrc/nv_internal/tensorrt_llm/kernels/cutlass_kernels/include/moe_kernels.h` | Fuses the MoE routing prologue into grouped-GEMM setup and uses a cheaper expert sort for small batches. |
 | `flashinfer-overlays/vt/flashinfer/fused_moe/core.py` | Passes `vt_lens` through and adds the optional tactic-rows hook. |
 | `flashinfer-overlays/vt/flashinfer/fused_moe/tactic_rows_policy.py` | Added: loads and checks the optional tactic-rows policy; vt only. The update changes its accepted approval label to `trial` and its error text from private to local cache and workspace; no policy is shipped. |
-| `flashinfer-overlays/vt/flashinfer/gdn_kernels/delta_rule_dsl/custom_compile_cache.py` | With `SGLANG_GDN_DSL_PERSIST=1`, lets the GDN CuTe DSL kernels use the on-disk compile cache in `CUTE_DSL_CACHE_DIR` and keeps a stamp per kernel whose PTX check passed, so later starts do not repeat it; start-up path; identical in both variants. |
+| `flashinfer-overlays/vt/flashinfer/gdn_kernels/delta_rule_dsl/custom_compile_cache.py` | With `SGLANG_GDN_DSL_PERSIST=1`, keeps stamps in `CUTE_DSL_CACHE_DIR` for kernels whose PTX check passed. With `SGLANG_GDN_AOT=1`, also caches plain CuTe DSL kernel objects there. Identical in both variants. |
 | `flashinfer-overlays/vt/flashinfer/gdn_kernels/gdn_aot_cache.py` | Added: optional on-disk object cache for the GDN MTP launchers (`SGLANG_GDN_AOT=1`); start-up path; identical in both variants. |
 | `flashinfer-overlays/vt/flashinfer/gdn_kernels/gdn_decode_bf16_state.py` | Compiles the GDN MTP launchers through `gdn_aot_cache.py`, so with `SGLANG_GDN_AOT=1` they load from disk instead of compiling at start-up; start-up path; identical in both variants. |
 | `flashinfer-overlays/vt/flashinfer/gdn_kernels/gdn_decode_bf16_wy_output_only.py` | Reads strided q/k/v for the 16-token verify shape; identical in both variants. |
@@ -239,7 +239,7 @@ notice at `third_party_licenses/flash-next-fast/NOTICE.flashinfer`.
 | `flashinfer-overlays/vtoea/flashinfer/data/csrc/nv_internal/tensorrt_llm/kernels/cutlass_kernels/include/moe_kernels.h` | Fuses the MoE routing prologue into grouped-GEMM setup and uses a cheaper expert sort for small batches. |
 | `flashinfer-overlays/vtoea/flashinfer/decode.py` | Allocates the pinned planning workspace through `_pinned_workspace.py`; start-up path; vtoea only. |
 | `flashinfer-overlays/vtoea/flashinfer/fused_moe/core.py` | Passes `vt_lens` through on the OEA MoE path, without tactic rows. |
-| `flashinfer-overlays/vtoea/flashinfer/gdn_kernels/delta_rule_dsl/custom_compile_cache.py` | With `SGLANG_GDN_DSL_PERSIST=1`, lets the GDN CuTe DSL kernels use the on-disk compile cache in `CUTE_DSL_CACHE_DIR` and keeps a stamp per kernel whose PTX check passed, so later starts do not repeat it; start-up path; identical in both variants. |
+| `flashinfer-overlays/vtoea/flashinfer/gdn_kernels/delta_rule_dsl/custom_compile_cache.py` | With `SGLANG_GDN_DSL_PERSIST=1`, keeps stamps in `CUTE_DSL_CACHE_DIR` for kernels whose PTX check passed. With `SGLANG_GDN_AOT=1`, also caches plain CuTe DSL kernel objects there. Identical in both variants. |
 | `flashinfer-overlays/vtoea/flashinfer/gdn_kernels/gdn_aot_cache.py` | Added: optional on-disk object cache for the GDN MTP launchers (`SGLANG_GDN_AOT=1`); start-up path; identical in both variants. |
 | `flashinfer-overlays/vtoea/flashinfer/gdn_kernels/gdn_decode_bf16_state.py` | Compiles the GDN MTP launchers through `gdn_aot_cache.py`, so with `SGLANG_GDN_AOT=1` they load from disk instead of compiling at start-up; start-up path; identical in both variants. |
 | `flashinfer-overlays/vtoea/flashinfer/gdn_kernels/gdn_decode_bf16_wy_output_only.py` | Reads strided q/k/v for the 16-token verify shape; identical in both variants. |
@@ -280,6 +280,8 @@ README-only commits change the README text and are not listed separately.
 | start-up defaults | `serve-fast.sh` turns the start-up switches on, pins the HiCache host pool before the weights load for both editions, turns the H4 trims 1–4 on and sets two **output-changing** defaults: `SGLANG_GDN_QKVZ_NVFP4=1` in the `wa` profile (off: `SGLANG_GDN_QKVZ_NVFP4=0`) and `OEA_K0=1` for hyper pro `wa` at CONC 4 and 8 (off: `OEA_K0=6`). `test/test_hicache_prepin_launcher.py` covers both editions. README.md lists both output-changing defaults and their off values; the `oea` helper comment names the new launch value. |
 | key-split prefill | `SGLANG_QSA_MQA_KSPLIT` (exact `1` opts in; off in code, on in `serve-fast.sh`): a key-split variant of the absolute QSA MQA prefill kernel; logits are bit-identical to the single-pass kernel. The request-relative path is unchanged. Modifies `environ.py` and `layers/attention/qsa/mqa.py` under `python/sglang/srt/`, and `serve-fast.sh`. |
 | admin key handoff | `serve-local.sh` and `server.py` keep the launcher-provided admin key out of process command lines while preserving key generation, validation and precedence. `test/registered/unit/test_argv_redaction.py` verifies the handoff and diagnostic redaction. |
+| GDN prefill warm-up | `SGLANG_GDN_PREFILL_WARM` (default `1`) primes both fused FlashInfer prefill variants on SM12x, with and without state checkpoints. Modifies `python/sglang/srt/layers/attention/linear/kernels/gdn_flashinfer.py`. `test/test_gdn_prefill_warm.py` covers dispatch and serving argument dtypes. |
+| GDN DSL object cache | With `SGLANG_GDN_AOT=1` and `CUTE_DSL_CACHE_DIR` set, the FlashInfer overlays reuse plain CuTe DSL objects for GDN kernels compiled through `cached_compile`, including CP and fused prefill. Updates both `custom_compile_cache.py` overlays and `flashinfer-overlays/MANIFEST.json`. `test/test_gdn_dsl_object_cache.py` covers hits, invalidation and fallback. |
 
 Added source files from these changes:
 

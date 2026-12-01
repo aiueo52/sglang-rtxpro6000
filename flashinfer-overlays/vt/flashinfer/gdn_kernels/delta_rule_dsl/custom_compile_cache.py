@@ -18,6 +18,7 @@ from cutlass.base_dsl.compiler import DumpDir
 
 
 _in_mem_compile_cache: dict = {}
+_loaded_dsl_modules: dict = {}
 
 
 @lru_cache(maxsize=8)
@@ -221,11 +222,120 @@ def _write_ptx_check_stamp(path):
     return True
 
 
+def _dsl_argument_signature(arg):
+    arg_type = type(arg)
+    signature = (arg_type.__module__, arg_type.__qualname__)
+    try:
+        element_type = arg.element_type
+    except AttributeError:
+        return signature
+
+    rank = None
+    with suppress(Exception):
+        rank = len(arg.shape)
+    if rank is None:
+        with suppress(Exception):
+            candidate = arg.rank
+            if type(candidate) is int:
+                rank = candidate
+    return (*signature, str(element_type), rank)
+
+
+def _dsl_object_digest(func, cache_key, args, kwargs):
+    key_parts = tuple(repr(part) for part in cache_key)
+    if any(" at 0x" in part for part in key_parts):
+        raise ValueError("unstable in-memory cache key")
+
+    from .. import gdn_aot_cache
+
+    func_type = type(func)
+    fields = (
+        "gdn-dslobj-v1",
+        func_type.__module__,
+        func_type.__qualname__,
+        key_parts,
+        gdn_aot_cache._environment_fingerprint(),
+        gdn_aot_cache._cuda_fingerprint(
+            torch.device("cuda", torch.cuda.current_device())
+        ),
+        tuple(_dsl_argument_signature(arg) for arg in args),
+        tuple((name, _dsl_argument_signature(kwargs[name])) for name in sorted(kwargs)),
+    )
+    return hashlib.sha256(repr(fields).encode("utf-8")).hexdigest()
+
+
+def _log_dsl_object(message, error=None):
+    if error is not None:
+        reason = type(error).__name__
+        with suppress(Exception):
+            reason = " ".join(str(error).splitlines()) or reason
+        message = f"{message} ({reason})"
+    with suppress(Exception):
+        print(f"[gdn-aot] {message}", file=sys.stderr, flush=True)
+
+
+def _load_dsl_object(path, prefix):
+    from cutlass.runtime import load_module
+
+    module = load_module(path, enable_tvm_ffi=False)
+    return module, getattr(module, prefix)
+
+
+def _store_dsl_object(path, prefix, compiled):
+    data = compiled.dump_to_object(prefix)
+    directory = os.path.dirname(path)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    fd, temp_path = tempfile.mkstemp(dir=directory, suffix=".o")
+    try:
+        with os.fdopen(fd, "wb") as output:
+            output.write(data)
+        _load_dsl_object(temp_path, prefix)
+        os.replace(temp_path, path)
+    finally:
+        with suppress(OSError):
+            os.unlink(temp_path)
+
+
 def cached_compile(func, *args, compile_options=None, **kwargs):
     cache_key = (func._get_compile_key(), _compile_options_key(compile_options))
     compiled_fn = _in_mem_compile_cache.get(cache_key)
 
     if compiled_fn is None:
+        object_path = None
+        if os.environ.get("SGLANG_GDN_AOT") == "1" and (
+            object_root := os.environ.get("CUTE_DSL_CACHE_DIR")
+        ):
+            from time import perf_counter
+
+            class_name = type(func).__name__
+            try:
+                digest = _dsl_object_digest(func, cache_key, args, kwargs)
+                object_path = os.path.join(object_root, "gdn_aot", f"dsl-{digest}.o")
+            except Exception as error:
+                _log_dsl_object(f"{class_name}: fallback", error)
+            else:
+                prefix = "gdn_dsl_" + digest[:24]
+                label = f"{class_name} {digest[:12]}"
+                load_start = perf_counter()
+                try:
+                    try:
+                        info = os.lstat(object_path)
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        if not stat.S_ISREG(info.st_mode):
+                            raise ValueError("cached object is not a regular file")
+                        module, compiled_fn = _load_dsl_object(object_path, prefix)
+                        _loaded_dsl_modules[digest] = module
+                        _in_mem_compile_cache[cache_key] = compiled_fn
+                        _log_dsl_object(
+                            f"{label}: hit (load {perf_counter() - load_start:.3f}s)"
+                        )
+                        return compiled_fn
+                except Exception as error:
+                    _log_dsl_object(f"{class_name}: fallback", error)
+                compile_start = perf_counter()
+
         _needs_ptx_check = _needs_sm12x_ptx_check(compile_options)
         if not _needs_ptx_check:
             compiled_fn = cute.compile[compile_options](func, *args, **kwargs)
@@ -279,5 +389,16 @@ def cached_compile(func, *args, compile_options=None, **kwargs):
                         )
 
         _in_mem_compile_cache[cache_key] = compiled_fn
+        if object_path is not None:
+            export_start = perf_counter()
+            try:
+                _store_dsl_object(object_path, prefix, compiled_fn)
+            except Exception as error:
+                _log_dsl_object(f"{label}: miss, not stored", error)
+            else:
+                _log_dsl_object(
+                    f"{label}: miss, stored (compile {export_start - compile_start:.3f}s, "
+                    f"export {perf_counter() - export_start:.3f}s)"
+                )
 
     return compiled_fn
