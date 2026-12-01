@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import os
+from time import perf_counter
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -324,7 +325,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
 
     @torch.inference_mode()
     def warmup_prefill(self, model_runner: ModelRunner) -> None:
-        """Prime the four SM12x context-parallel prefill kernels on this rank."""
+        """Prime the SM12x context-parallel and fused prefill kernels on this rank."""
         if not self._prefill_needs_fp32_state or self._prefill_fn is None:
             return
         if model_runner.dtype not in (torch.float16, torch.bfloat16):
@@ -335,9 +336,11 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 
         should_use_cp = getattr(gdn_prefill, "should_use_cp_host", None)
-        if should_use_cp is None or not getattr(
+        can_warm_cp = should_use_cp is not None and getattr(
             gdn_prefill, "cp_delta_rule_dsl_sm120", None
-        ):
+        )
+        warm_fused = os.environ.get("SGLANG_GDN_PREFILL_WARM", "1") == "1"
+        if not can_warm_cp and not warm_fused:
             return
 
         device = torch.device(model_runner.device)
@@ -346,14 +349,17 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
             return
 
         warmed = set()
+        fused_heads = {}
         for layer in model_runner.model.modules():
             if not isinstance(layer, RadixLinearAttention):
                 continue
             if (layer.head_q_dim, layer.head_k_dim, layer.head_v_dim) != (128, 128, 128):
                 continue
             heads = (layer.num_q_heads, layer.num_k_heads, layer.num_v_heads)
+            if warm_fused:
+                fused_heads[heads] = None
             state_heads = max(heads[0], heads[2])
-            if heads in warmed or not should_use_cp(
+            if not can_warm_cp or heads in warmed or not should_use_cp(
                 state_heads, props.multi_processor_count, props.name
             ):
                 continue
@@ -361,26 +367,8 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
             # One tile with normal serving I/O (including an initial state).
             # CP's compile keys are shape-dynamic in sequence length. A real
             # HTTP warmup can skip CP dispatch or be disabled altogether.
-            tokens = 64
-            q, k, v = (
-                torch.zeros((tokens, h, 128), dtype=model_runner.dtype, device=device)
-                for h in heads
-            )
-            gates = torch.ones((tokens, state_heads), dtype=torch.float32, device=device)
-            state = torch.zeros(
-                (1, state_heads, 128, 128), dtype=torch.float32, device=device
-            )
             self._prefill_fn(
-                q=q,
-                k=k,
-                v=v,
-                g=gates,
-                beta=gates,
-                initial_state=state,
-                output_final_state=True,
-                output_state=torch.empty_like(state),
-                cu_seqlens=torch.tensor([0, tokens], dtype=torch.int64, device=device),
-                use_qk_l2norm_in_kernel=False,
+                **self._prefill_warm_inputs(heads, 64, model_runner.dtype, device),
                 use_cp=True,
             )
             warmed.add(heads)
@@ -388,6 +376,86 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         if warmed:
             torch.cuda.current_stream(device).synchronize()
             logger.info("Warmed FlashInfer SM12x GDN context-parallel prefill kernels")
+
+        if fused_heads:
+            self._warmup_fused_prefill(fused_heads, model_runner.dtype, device)
+
+    @staticmethod
+    def _prefill_warm_inputs(heads, tokens, dtype, device):
+        q, k, v = (
+            torch.zeros((tokens, h, 128), dtype=dtype, device=device) for h in heads
+        )
+        state_heads = max(heads[0], heads[2])
+        gates = torch.ones((tokens, state_heads), dtype=torch.float32, device=device)
+        state = torch.zeros(
+            (1, state_heads, 128, 128), dtype=torch.float32, device=device
+        )
+        return dict(
+            q=q,
+            k=k,
+            v=v,
+            g=gates,
+            beta=gates,
+            initial_state=state,
+            output_final_state=True,
+            output_state=torch.empty_like(state),
+            cu_seqlens=torch.tensor([0, tokens], dtype=torch.int64, device=device),
+            use_qk_l2norm_in_kernel=False,
+        )
+
+    def _warmup_fused_prefill(self, head_tuples, dtype, device):
+        try:
+            start = perf_counter()
+            variants = [(64, 0)]
+            try:
+                chunk_size = mamba_cache_chunk_size()
+                if type(chunk_size) is not int or chunk_size <= 0:
+                    raise ValueError(f"expected a positive integer, got {chunk_size!r}")
+            except Exception as error:
+                logger.warning(
+                    "Skipping FlashInfer SM12x GDN checkpoint warm-up: %s", error
+                )
+            else:
+                variants.append((2 * chunk_size, chunk_size))
+
+            for heads in head_tuples:
+                for tokens, interval in variants:
+                    inputs = self._prefill_warm_inputs(heads, tokens, dtype, device)
+                    checkpoints = checkpoint_starts = None
+                    if interval:
+                        count = tokens // interval
+                        state = inputs["initial_state"]
+                        checkpoints = state.new_empty((count, *state.shape[1:]))
+                        checkpoint_starts = torch.tensor(
+                            [0, count], dtype=torch.int64, device=device
+                        )
+                    # Match extend()'s dtypes and optional arguments. FlashInfer's
+                    # in-memory key does not distinguish argument dtypes.
+                    self._prefill_fn(
+                        **inputs,
+                        scale=None,
+                        state_checkpoints=checkpoints,
+                        checkpoint_cu_starts=checkpoint_starts,
+                        checkpoint_every_n_tokens=interval,
+                        use_cp=False,
+                    )
+            torch.cuda.current_stream(device).synchronize()
+            mode = (
+                "with and without checkpoints"
+                if len(variants) == 2
+                else "without checkpoints"
+            )
+            logger.info(
+                "Warmed FlashInfer SM12x GDN fused prefill (%s) for %d head "
+                "configurations in %.3fs",
+                mode,
+                len(head_tuples),
+                perf_counter() - start,
+            )
+        except Exception:
+            logger.warning(
+                "FlashInfer SM12x GDN fused prefill warm-up failed", exc_info=True
+            )
 
     # ---- extend (prefill) ----
 
