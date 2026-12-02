@@ -45,8 +45,16 @@ if [ "$PRINT_ONLY" = 0 ]; then
 fi
 export FLASH_NEXT_EDITION="${FLASH_NEXT_EDITION:-normal}"
 case "$FLASH_NEXT_EDITION" in
-  normal) EDITION_OEA=0 ;;
-  hyperpro) EDITION_OEA=1 ;;
+  normal)
+    EDITION_OEA=0
+    EDITION_PRUNE_TAU=0
+    EDITION_GDN_QKVZ_NVFP4=0
+    ;;
+  hyperpro)
+    EDITION_OEA=1
+    EDITION_PRUNE_TAU=0.08
+    EDITION_GDN_QKVZ_NVFP4=1
+    ;;
   *) echo "[serve-fast] FLASH_NEXT_EDITION must be normal or hyperpro" >&2; exit 2 ;;
 esac
 export CONC="${CONC:-4}"
@@ -173,8 +181,9 @@ if [ "$PROFILE" = wa ] && [ "$CONC" != 1 ]; then
   export SGLANG_FP8_W8A16_GEMV_MAX_M="${SGLANG_FP8_W8A16_GEMV_MAX_M:-32}"
   export SGLANG_NVFP4_GEMV_MAX_M="${SGLANG_NVFP4_GEMV_MAX_M:-32}"
   # OUTPUT-CHANGING: target GDN in_proj_qkvz through the NVFP4 GEMV for small decode batches (an FP8 copy stays for
-  # prefill). Costs about 0.55 GB of KV pool; falls back to FP8 by itself on a shape mismatch or OOM. Off: SGLANG_GDN_QKVZ_NVFP4=0
-  export SGLANG_GDN_QKVZ_NVFP4="${SGLANG_GDN_QKVZ_NVFP4:-1}"
+  # prefill). Costs about 0.55 GB of KV pool; falls back to FP8 by itself on a shape mismatch or OOM.
+  # Off by default in normal (strict non-degrading FP8 baseline); on by default in hyperpro. Override: SGLANG_GDN_QKVZ_NVFP4=0|1
+  export SGLANG_GDN_QKVZ_NVFP4="${SGLANG_GDN_QKVZ_NVFP4:-$EDITION_GDN_QKVZ_NVFP4}"
   export SGLANG_OPT_MAMBA_NONE_MODE_SIZING="${SGLANG_OPT_MAMBA_NONE_MODE_SIZING:-1}"
 fi
 if [ "$CONC" != 1 ]; then
@@ -261,7 +270,9 @@ if [ "${E_DRAFT:-1}" = 1 ] && [ "$PROFILE" != ngram ]; then
   export SGLANG_RND_DRAFT_CTX_TOPK=${SGLANG_RND_DRAFT_CTX_TOPK:-0}
 fi
 export SGLANG_MTP_LMHEAD_NVFP4=${SGLANG_MTP_LMHEAD_NVFP4:-0}
-export SGLANG_MOE_PRUNE_SINGLETON_TAU=${SGLANG_MOE_PRUNE_SINGLETON_TAU:-${PRUNE_TAU:-0.08}}
+# OUTPUT-CHANGING: singleton-route pruning in FlashInfer's fused routing prologue.
+# Off by default in normal (strict non-degrading FP8 baseline); 0.08 in hyperpro. Override: PRUNE_TAU=0.08 or =0
+export SGLANG_MOE_PRUNE_SINGLETON_TAU=${SGLANG_MOE_PRUNE_SINGLETON_TAU:-${PRUNE_TAU:-$EDITION_PRUNE_TAU}}
 export SGLANG_MOE_PRUNE_IN_PROLOGUE=${SGLANG_MOE_PRUNE_IN_PROLOGUE:-1}
 export SGLANG_LMHEAD_NVFP4=${SGLANG_LMHEAD_NVFP4:-0}
 export FLASHINFER_MOE_PACK_GROUPS=${FLASHINFER_MOE_PACK_GROUPS:-1}
