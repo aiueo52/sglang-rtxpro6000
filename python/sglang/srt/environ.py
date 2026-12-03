@@ -341,6 +341,10 @@ class Envs:
     SGLANG_QSA_PAGED_PREFILL = EnvBool(False)
     # Exact "1" opts into key-split MQA prefill; all other values keep legacy.
     SGLANG_QSA_MQA_KSPLIT = EnvStr("0")
+    SGLANG_QSA_FAKEQUANT_K = EnvStr("")
+    SGLANG_QSA_FAKEQUANT_V = EnvStr("")
+    SGLANG_QSA_FAKEQUANT_K_SKIP_ROPE = EnvBool(False)
+    SGLANG_QSA_PACKED_MXFP4 = EnvBool(False)
     SGLANG_PREFETCH_BLOCK_SIZE_MB = EnvInt(16)
     SGLANG_WEIGHT_READAHEAD = EnvBool(False)
     SGLANG_WEIGHT_READAHEAD_THREADS = EnvInt(8)

@@ -325,27 +325,31 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             return main_pool_bytes + indexer_bytes
         else:
             n = model_config.get_num_kv_heads(tp_size, dcp_size)
-            cell_size = (
-                n
-                * (model_config.head_dim + model_config.v_head_dim)
-                * effective_num_layers
-                * kv_size
-            )
-
-            if is_float4_e2m1fn_x2(kv_cache_dtype):
-                # kv_scale_buffer
-                scale_block_size = 16
-                k = model_config.head_dim
-                cell_size = (cell_size // 2) + (
-                    (n * k * effective_num_layers * 2 * kv_size) // scale_block_size
+            if envs.SGLANG_QSA_PACKED_MXFP4.get():
+                # Packed RHT-256 + OCP MXFP4: 136 bytes per head (128B E2M1 + 8B E8M0) for K and V
+                cell_size = n * (136 + 136) * effective_num_layers
+            else:
+                cell_size = (
+                    n
+                    * (model_config.head_dim + model_config.v_head_dim)
+                    * effective_num_layers
+                    * kv_size
                 )
-                # FP4 prefill uses one shared FP8 dequant workspace across layers.
-                cell_size += n * k * 2 * kv_size
-            elif self.kv_cache_dtype_str == "mxfp8":
-                scale_block_size = 32
-                cell_size += (
-                    n * (model_config.head_dim + model_config.v_head_dim) * num_layers
-                ) // scale_block_size
+
+                if is_float4_e2m1fn_x2(kv_cache_dtype):
+                    # kv_scale_buffer
+                    scale_block_size = 16
+                    k = model_config.head_dim
+                    cell_size = (cell_size // 2) + (
+                        (n * k * effective_num_layers * 2 * kv_size) // scale_block_size
+                    )
+                    # FP4 prefill uses one shared FP8 dequant workspace across layers.
+                    cell_size += n * k * 2 * kv_size
+                elif self.kv_cache_dtype_str == "mxfp8":
+                    scale_block_size = 32
+                    cell_size += (
+                        n * (model_config.head_dim + model_config.v_head_dim) * num_layers
+                    ) // scale_block_size
 
         cell_size += self._compute_qsa_cell_size(
             hf_config=model_config.hf_text_config, num_layers=num_layers

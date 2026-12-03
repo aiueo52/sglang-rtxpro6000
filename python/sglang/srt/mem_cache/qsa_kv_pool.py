@@ -92,6 +92,44 @@ class QSATokenToKVPool(HybridLinearKVPool):
         quant_method=None,
         post_capture_active: bool = False,
     ):
+        from sglang.srt.environ import envs
+        from sglang.srt.layers.attention.qsa.fakequant import (
+            QSAFakeQuantState,
+            fakequant_config,
+        )
+
+        fq_k, fq_v, fq_skip_rope = fakequant_config(dtype)
+        self._fakequant = QSAFakeQuantState(
+            mode_k=fq_k,
+            mode_v=fq_v,
+            skip_rope=fq_skip_rope,
+            head_dim=head_dim,
+            layer_ids=full_attention_layer_ids,
+            device=device,
+        )
+        self._fakequant_active = self._fakequant.active
+        self._packed_mxfp4_active = bool(envs.SGLANG_QSA_PACKED_MXFP4.get())
+        self._packed_mxfp4 = None
+        self.logical_head_dim = int(head_dim)
+        if self._packed_mxfp4_active:
+            if self._fakequant_active:
+                raise ValueError("Cannot enable both SGLANG_QSA_FAKEQUANT and SGLANG_QSA_PACKED_MXFP4")
+            if head_dim != 256:
+                raise ValueError(f"SGLANG_QSA_PACKED_MXFP4 requires head_dim=256, got {head_dim}")
+            from sglang.srt.layers.attention.qsa.packed_mxfp4 import (
+                PACKED_HEAD_BYTES,
+                QSAPackedMXFP4State,
+            )
+
+            self._packed_mxfp4 = QSAPackedMXFP4State(
+                layer_ids=full_attention_layer_ids, device=device
+            )
+            dtype = torch.uint8
+            head_dim = PACKED_HEAD_BYTES
+            logger.info(
+                "QSATokenToKVPool: REAL PACKED RHT-256 + OCP MXFP4 enabled "
+                "(136 B/head = -46.9% KV storage vs FP8)"
+            )
         if page_size <= 1 or page_size % qsa_compress_ratio != 0:
             raise ValueError(
                 "compressed QSA requires a paged full-KV cache with the page "
@@ -214,6 +252,50 @@ class QSATokenToKVPool(HybridLinearKVPool):
         ]
         k_size, v_size = self.get_kv_size_bytes()
         self.mem_usage = (k_size + v_size) / GB
+
+    def set_kv_buffer(
+        self,
+        layer,
+        loc,
+        cache_k,
+        cache_v,
+        k_scale=1.0,
+        v_scale=1.0,
+        dcp_kv_mask=None,
+    ):
+        if self._packed_mxfp4_active:
+            from sglang.srt.layers.attention.qsa.packed_mxfp4 import (
+                pack_mxfp4_kv_scatter,
+            )
+            from sglang.srt.mem_cache.memory_pool import unwrap_write_loc
+
+            lid = layer.layer_id if hasattr(layer, "layer_id") else int(layer)
+            loc_t, _, full_loc = unwrap_write_loc(loc)
+            write_loc = full_loc if full_loc is not None else loc_t
+            k_bf = cache_k.to(torch.bfloat16).reshape(-1, self.head_num, self.logical_head_dim)
+            v_bf = cache_v.to(torch.bfloat16).reshape(-1, self.head_num, self.logical_head_dim)
+            kr = self._packed_mxfp4.rotate_k(lid, k_bf)
+            vr = self._packed_mxfp4.rotate_v(lid, v_bf)
+            pack_mxfp4_kv_scatter(
+                kr,
+                vr,
+                self.get_key_buffer(lid),
+                self.get_value_buffer(lid),
+                write_loc,
+            )
+            return
+        if self._fakequant_active:
+            lid = layer.layer_id if hasattr(layer, "layer_id") else int(layer)
+            cache_k, cache_v = self._fakequant.quantize_kv(lid, cache_k, cache_v)
+        return super().set_kv_buffer(
+            layer,
+            loc,
+            cache_k,
+            cache_v,
+            k_scale,
+            v_scale,
+            dcp_kv_mask=dcp_kv_mask,
+        )
 
     def get_qsa_key_state_buffer(self, layer_id: int) -> torch.Tensor:
         return self.qsa_key_state_buffer_pool[

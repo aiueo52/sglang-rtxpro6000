@@ -1604,6 +1604,36 @@ class QwenSparseAttnBackend(AttentionBackend):
             (1, 0),
         ).contiguous()
         if not any(prefix_lens):
+            pool = self.token_to_kv_pool
+            if save_kv_cache and getattr(pool, "_packed_mxfp4_active", False):
+                from sglang.srt.layers.attention.qsa.packed_mxfp4 import unpack_mxfp4_flat
+                from sglang.srt.mem_cache.memory_pool import unwrap_write_loc
+
+                loc, _, full_loc = unwrap_write_loc(forward_batch.out_cache_loc)
+                loc = full_loc if full_loc is not None else loc
+                kp = pool.get_key_buffer(layer.layer_id).index_select(0, loc[:num_valid_rows].long())
+                vp = pool.get_value_buffer(layer.layer_id).index_select(0, loc[:num_valid_rows].long())
+                ku = unpack_mxfp4_flat(kp, q.dtype)
+                vu = unpack_mxfp4_flat(vp, q.dtype)
+                q_rot = pool._packed_mxfp4.rotate_q(layer.layer_id, q)
+                output_rot = sparse_gqa_fwd_interface_triton(
+                    q_rot.contiguous(),
+                    ku.contiguous(),
+                    vu.contiguous(),
+                    max(sequence_lens, default=1),
+                    topk_indices,
+                    cu_seqlens_q,
+                    layer.scaling,
+                )
+                output = pool._packed_mxfp4.unrotate_o(layer.layer_id, output_rot)
+                return self._pad_extend_output(output, num_output_rows)
+            if save_kv_cache and getattr(pool, "_fakequant_active", False):
+                from sglang.srt.mem_cache.memory_pool import unwrap_write_loc
+
+                loc, _, full_loc = unwrap_write_loc(forward_batch.out_cache_loc)
+                loc = full_loc if full_loc is not None else loc
+                k = pool.get_key_buffer(layer.layer_id).index_select(0, loc.long())
+                v = pool.get_value_buffer(layer.layer_id).index_select(0, loc.long())
             output = sparse_gqa_fwd_interface_triton(
                 q.contiguous(),
                 k[:num_valid_rows].contiguous(),
@@ -1658,6 +1688,24 @@ class QwenSparseAttnBackend(AttentionBackend):
             sequence_lens, dtype=torch.int32, device=q.device
         )
         cu_seqlens_k = F.pad(sequence_lens_tensor.cumsum(0), (1, 0)).contiguous()
+        if getattr(pool, "_packed_mxfp4_active", False):
+            from sglang.srt.layers.attention.qsa.packed_mxfp4 import unpack_mxfp4_flat
+
+            ku = unpack_mxfp4_flat(torch.cat(k_parts), q.dtype)
+            vu = unpack_mxfp4_flat(torch.cat(v_parts), q.dtype)
+            q_rot = pool._packed_mxfp4.rotate_q(layer.layer_id, q)
+            output_rot = sparse_gqa_fwd_interface_triton_ck(
+                q_rot.contiguous(),
+                ku,
+                vu,
+                topk_indices,
+                cu_seqlens_q,
+                cu_seqlens_k,
+                sequence_lens_tensor,
+                layer.scaling,
+            )
+            output = pool._packed_mxfp4.unrotate_o(layer.layer_id, output_rot)
+            return self._pad_extend_output(output, num_output_rows)
         output = sparse_gqa_fwd_interface_triton_ck(
             q.contiguous(),
             torch.cat(k_parts),
@@ -1886,6 +1934,41 @@ class QwenSparseAttnBackend(AttentionBackend):
 
         metadata = self._resolve_metadata(forward_batch)
         topk_indices = topk_indices.to(torch.int32).contiguous()
+        if getattr(pool, "_packed_mxfp4_active", False):
+            from sglang.srt.layers.attention.qsa.packed_mxfp4 import (
+                qsa_decode_attention_mxfp4,
+            )
+
+            if self._decode_attn_workspace is None:
+                if torch.cuda.is_current_stream_capturing():
+                    raise RuntimeError("QSA decode attention workspace not allocated")
+                self._decode_attn_workspace = QSADecodeAttnWorkspace(
+                    num_kv_heads=k_buffer.shape[1],
+                    head_dim=q.shape[2],
+                    device=q.device,
+                )
+            q_rot = pool._packed_mxfp4.rotate_q(layer.layer_id, q)
+            out_rot = qsa_decode_attention_mxfp4(
+                q_rot=q_rot,
+                k_buffer=k_buffer,
+                v_buffer=v_buffer,
+                req_to_token=self.req_to_token_pool.req_to_token,
+                row_req_pool_indices=(
+                    metadata.row_req_pool_indices
+                    if metadata.row_req_pool_indices is not None
+                    else forward_batch.req_pool_indices
+                ),
+                topk_indices=topk_indices,
+                seq_lens=metadata.sequence_lengths,
+                sm_scale=layer.scaling,
+                workspace=self._decode_attn_workspace,
+                prefix_valid=(
+                    not self.should_reuse_mtp_sparse_indices(forward_batch)
+                    or self._mtp_shared_sparse_indices.shared_tail_prefix
+                ),
+            )
+            out = pool._packed_mxfp4.unrotate_o(layer.layer_id, out_rot)
+            return out.reshape(q.shape[0], -1)
         if self._triton_decode_attn:
             if qsa_decode_attention_supported(
                 q=q, k_buffer=k_buffer, v_buffer=v_buffer, topk_indices=topk_indices

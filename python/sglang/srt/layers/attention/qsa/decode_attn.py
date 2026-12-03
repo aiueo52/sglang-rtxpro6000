@@ -191,6 +191,7 @@ def _qsa_decode_attn_kernel(
     USE_PDL: tl.constexpr,
     V_ASM: tl.constexpr,
     F32_DOT: tl.constexpr,
+    IS_BF16: tl.constexpr,
 ):
     sid = tl.program_id(0)
     kvh = tl.program_id(1)
@@ -204,7 +205,9 @@ def _qsa_decode_attn_kernel(
     hd_off = kvh * D + offs_d
 
     pdl_wait(USE_PDL)
-    q = tl.load(q_ptr + qo_off, mask=hmask[:, None], other=0.0).to(tl.float16)
+    q = tl.load(q_ptr + qo_off, mask=hmask[:, None], other=0.0)
+    if not IS_BF16:
+        q = q.to(tl.float16)
     length = tl.load(seq_lens_ptr + row)
     req = tl.load(row_req_ptr + row).to(tl.int64)
     # Indexer rows and tail-after-prefix shared rows keep every valid column in front,
@@ -227,12 +230,16 @@ def _qsa_decode_attn_kernel(
         # Invalid columns gather the pool's padding slot 0 and are masked in
         # the scores, so the K/V loads stay unmasked 16-byte cp.async.
         kv_off = slot.to(tl.int64)[:, None] * (HKV * D) + hd_off[None, :]
-        k = tl.load(k_ptr + kv_off).to(tl.float16)
-        v = tl.load(v_ptr + kv_off)
-        if V_ASM:
-            v = _e4m3_to_f16(v)
+        if IS_BF16:
+            k = tl.load(k_ptr + kv_off).to(tl.bfloat16)
+            v = tl.load(v_ptr + kv_off).to(tl.bfloat16)
         else:
-            v = v.to(tl.float16)
+            k = tl.load(k_ptr + kv_off).to(tl.float16)
+            v = tl.load(v_ptr + kv_off)
+            if V_ASM:
+                v = _e4m3_to_f16(v)
+            else:
+                v = v.to(tl.float16)
         if F32_DOT:
             s = tl.dot(q.to(tl.float32), tl.trans(k.to(tl.float32)), input_precision="ieee")
         else:
@@ -245,6 +252,8 @@ def _qsa_decode_attn_kernel(
         acc = acc * alpha[:, None]
         if F32_DOT:
             acc += tl.dot(p, v.to(tl.float32), input_precision="ieee")
+        elif IS_BF16:
+            acc += tl.dot(p.to(tl.bfloat16), v)
         else:
             acc += tl.dot(p.to(tl.float16), v)
         m_i = m_new
@@ -313,7 +322,7 @@ def qsa_decode_attention_supported(
     num_kv_heads = k_buffer.shape[1]
     return (
         q.dtype == torch.bfloat16
-        and k_buffer.dtype == torch.float8_e4m3fn
+        and k_buffer.dtype in (torch.float8_e4m3fn, torch.bfloat16)
         and v_buffer.dtype == k_buffer.dtype
         and v_buffer.shape == k_buffer.shape
         and head_dim == _HEAD_DIM
@@ -340,7 +349,7 @@ def qsa_decode_attention(
     prefix_valid: bool,
 ) -> torch.Tensor:
     """Attention of q [rows, q heads, D] bf16 over the KV pool [slots, kv heads, D]
-    fp8 at the top-k logical indices [rows, C] int32 of each row's request.
+    fp8 or bf16 at the top-k logical indices [rows, C] int32 of each row's request.
 
     prefix_valid: valid columns come first, all below seq_lens (indexer rows, and
     index-shared rows with the drafted tail after the valid prefix), so columns at
@@ -348,7 +357,12 @@ def qsa_decode_attention(
     """
     rows, num_q_heads, head_dim = q.shape
     num_kv_heads = k_buffer.shape[1]
+    is_bf16 = k_buffer.dtype == torch.bfloat16
     num_splits, block_n, num_warps, kv_stages, v_asm = _launch_config(rows)
+    if is_bf16:
+        block_n = min(block_n, 32)
+        kv_stages = min(kv_stages, 2)
+        v_asm = False
     if num_splits > 1 and rows * num_kv_heads * num_splits > workspace.max_parts:
         raise ValueError(
             f"QSA decode attention workspace too small: rows={rows}, splits={num_splits}"
@@ -381,6 +395,7 @@ def qsa_decode_attention(
         USE_PDL=PDL,
         V_ASM=v_asm and not _INTERPRET,
         F32_DOT=_INTERPRET,
+        IS_BF16=is_bf16,
         num_warps=num_warps,
         # The pipeliner splits num_stages over the topk -> slot -> K/V chain;
         # 3 * kv_stages - 2 leaves kv_stages buffers for the K/V tiles.
