@@ -141,7 +141,11 @@ The MUSA fused-add-RMSNorm kernel and the Hunyuan3D rasterizer/mesh extensions a
 
 Unless a file states otherwise, the additions and modifications by aiueo52 and contributors are licensed under Apache-2.0 (see LICENSE), except the four public token-map data files below. Copyright 2026 aiueo52 and contributors.
 
-Model weights are not included. The normal stock checkpoint and hyperpro ThinkingCap/original-head weight overlay are user-supplied assets with their own applicable terms. Qwen3.8-Flash-Next is under the Qwen Community License 1.0, not Apache-2.0. A checkpoint with a trained head written back is a derivative of the model: include its license and notices when sharing it and check the license conditions.
+Model weights are not included. The normal stock checkpoint, hyperpro ThinkingCap/original-head weight overlay, and hyperloop recurrent-depth adapter weights ([aiueo52/Qwen3.8-Flash-Next-HyperLoop](https://huggingface.co/aiueo52/Qwen3.8-Flash-Next-HyperLoop)) are user-supplied assets with their own applicable terms. Qwen3.8-Flash-Next and derivative adapters are under the Qwen Community License 1.0, not Apache-2.0. A checkpoint with a trained head or adapter written back is a derivative of the model: include its license and notices when sharing it and check the license conditions.
+
+### Looped Transformer runtime inspiration (`jasontitus/loopedqwen`, MIT)
+
+The recurrent-depth adapter math and checkpoint layout in `S/srt/models/qwen4_exp_looped.py` are adapted from [jasontitus/loopedqwen](https://github.com/jasontitus/loopedqwen) (MIT License; `third_party_licenses/flash-next-fast/LICENSE.loopedqwen` retains `Copyright (c) 2026 Jason Titus`). The SGLang runtime implementation (`S/srt/models/qwen4_exp_looped.py` and the real-packed RHT-256 + OCP MXFP4 KV kernels in `S/srt/layers/attention/qsa/packed_mxfp4.py`) is authored by aiueo52 and contributors under Apache-2.0.
 
 ### Public token-map data (CC BY-SA 4.0)
 

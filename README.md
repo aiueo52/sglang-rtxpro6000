@@ -6,12 +6,13 @@ This branch contains jpezzulli/sglang-rtxpro6000 at 16e5682 plus the flash-next-
 
 The method, measurement notes and history are in the companion repository [aiueo52/hyperburst-rtxpro6000](https://github.com/aiueo52/hyperburst-rtxpro6000).
 
-It adds support for four concurrent requests with long context while retaining the single-request optimizations. Performance comparisons apply only to the measured configurations below. It ships in two editions:
+It adds support for four concurrent requests with long context while retaining the single-request optimizations. Performance comparisons apply only to the measured configurations below. It ships in three editions:
 
 | edition | weights | what is different |
 |---|---|---|
-| `normal` (default) | Qwen3.8-Flash-Next NVFP4 | — |
+| `normal` (default) | Qwen3.8-Flash-Next NVFP4 | Strict non-degrading FP8 baseline (`OEA=0`, `PRUNE_TAU=0`, `SGLANG_GDN_QKVZ_NVFP4=0`) |
 | `hyperpro` | ThinkingCap (Qwen3.8-Flash-Next NVFP4) | OEA on (an approximate MoE path; outputs change slightly, quality checked below) |
+| `hyperloop` | Qwen3.8-Flash-Next NVFP4 + [HyperLoop adapters](https://huggingface.co/aiueo52/Qwen3.8-Flash-Next-HyperLoop) | Non-pro standard base + OEA + real-packed RHT-256 MXFP4 KV (`-29%` KV at `T=2` vs FP8 `T=1`) + Looped Transformer (`T=2`/`T=3`, cuts coding `<think>` tokens by 58–72% while improving coding pass rate) |
 
 ## What you get
 
@@ -63,6 +64,13 @@ Run with the venv active, so that `ninja` is on `PATH`:
 ```bash
 export TARGET_MODEL=/path/to/Qwen3.8-Flash-Next-NVFP4   # hyper pro: the model-overlay-orig directory
 CONC=4 FLASH_NEXT_EDITION=normal bash serve-fast.sh wa  # FLASH_NEXT_EDITION=hyperpro for hyper pro
+
+# hyperloop (non-pro standard RadixArk base + Looped Transformer + packed MXFP4 KV):
+hf download aiueo52/Qwen3.8-Flash-Next-HyperLoop --local-dir ./hyperloop-adapters
+export LOOP_ADAPTER_DIR=./hyperloop-adapters
+CONC=4 FLASH_NEXT_EDITION=hyperloop bash serve-fast.sh wa                   # default LOOP_PRESET=synth (T=2, fastest / -72% think)
+CONC=4 FLASH_NEXT_EDITION=hyperloop LOOP_PRESET=rlvr2 bash serve-fast.sh wa # T=3 all-around best (0 wrong code, 99/100 GSM8K)
+CONC=4 FLASH_NEXT_EDITION=hyperloop LOOP_PRESET=s1b2k bash serve-fast.sh wa # T=3 8x48K long-context 104/104 (VT 1.000)
 ```
 
 - The server binds to **127.0.0.1** on `PORT` (default `8001`) and serves the OpenAI-compatible API under `/v1` with the model name `flash-next`.

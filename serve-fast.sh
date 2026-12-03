@@ -49,14 +49,69 @@ case "$FLASH_NEXT_EDITION" in
     EDITION_OEA=0
     EDITION_PRUNE_TAU=0
     EDITION_GDN_QKVZ_NVFP4=0
+    EDITION_PACKED_MXFP4=0
+    EDITION_LOOPED=0
     ;;
   hyperpro)
     EDITION_OEA=1
     EDITION_PRUNE_TAU=0.08
     EDITION_GDN_QKVZ_NVFP4=1
+    EDITION_PACKED_MXFP4=0
+    EDITION_LOOPED=0
     ;;
-  *) echo "[serve-fast] FLASH_NEXT_EDITION must be normal or hyperpro" >&2; exit 2 ;;
+  hyperloop)
+    # Non-pro (standard RadixArk Qwen3.8-Flash-Next NVFP4 base, no ThinkingCap):
+    # OEA + singleton-prune + Real Packed RHT-256 OCP MXFP4 KV (-29% KV at T=2 vs FP8 T=1)
+    # + Looped Transformer recurrent-depth adapter (aiueo52/Qwen3.8-Flash-Next-HyperLoop).
+    EDITION_OEA=1
+    EDITION_PRUNE_TAU=0.08
+    EDITION_GDN_QKVZ_NVFP4=0
+    EDITION_PACKED_MXFP4=1
+    EDITION_LOOPED=1
+    ;;
+  *) echo "[serve-fast] FLASH_NEXT_EDITION must be normal, hyperpro or hyperloop" >&2; exit 2 ;;
 esac
+if [ "$EDITION_PACKED_MXFP4" = 1 ] || [ "${SGLANG_QSA_PACKED_MXFP4+x}" = x ]; then
+  export SGLANG_QSA_PACKED_MXFP4="${SGLANG_QSA_PACKED_MXFP4:-$EDITION_PACKED_MXFP4}"
+fi
+if [ "$EDITION_LOOPED" = 1 ]; then
+  LOOP_PRESET="${LOOP_PRESET:-synth}"
+  case "$LOOP_PRESET" in
+    synth)  LOOP_PRESET_PASSES=2 ;;
+    rlvr2)  LOOP_PRESET_PASSES=3 ;;
+    s1b2k)  LOOP_PRESET_PASSES=3 ;;
+    none)   LOOP_PRESET_PASSES=1 ;;
+    *) echo "[serve-fast] LOOP_PRESET must be synth, rlvr2, s1b2k or none" >&2; exit 2 ;;
+  esac
+  if [ -z "${SGLANG_LOOPED_CKPT:-}" ]; then
+    if [ "$LOOP_PRESET" = none ]; then
+      export SGLANG_LOOPED_CKPT=none
+    elif [ -n "${LOOP_ADAPTER_DIR:-}" ]; then
+      export SGLANG_LOOPED_CKPT="${LOOP_ADAPTER_DIR%/}/${LOOP_PRESET}/adapter.safetensors"
+    elif [ "$PRINT_ONLY" = 0 ]; then
+      echo "[serve-fast] hyperloop requires LOOP_ADAPTER_DIR (from: hf download aiueo52/Qwen3.8-Flash-Next-HyperLoop) or SGLANG_LOOPED_CKPT" >&2
+      exit 2
+    else
+      export SGLANG_LOOPED_CKPT="<unset:${LOOP_PRESET}/adapter.safetensors>"
+    fi
+  fi
+  if [ "$PRINT_ONLY" = 0 ] && [ "$SGLANG_LOOPED_CKPT" != none ] && [ ! -f "$SGLANG_LOOPED_CKPT" ]; then
+    echo "[serve-fast] Looped adapter checkpoint not found: $SGLANG_LOOPED_CKPT" >&2
+    exit 2
+  fi
+  export SGLANG_LOOPED_NUM_PASSES="${SGLANG_LOOPED_NUM_PASSES:-$LOOP_PRESET_PASSES}"
+  export SGLANG_LOOPED_CD_OMEGA="${SGLANG_LOOPED_CD_OMEGA:-0.0}"
+  export SGLANG_LOOPED_ADAPTIVE_TUNE="${SGLANG_LOOPED_ADAPTIVE_TUNE:-1}"
+  if [ "$SGLANG_LOOPED_ADAPTIVE_TUNE" = 1 ] && [ "$SGLANG_LOOPED_NUM_PASSES" -ge 2 ]; then
+    if [ -z "${SGLANG_ADAPTIVE_STEP_A:-}" ]; then
+      if [ "$SGLANG_LOOPED_NUM_PASSES" -eq 2 ]; then
+        export SGLANG_ADAPTIVE_STEP_A="10.59"
+      else
+        export SGLANG_ADAPTIVE_STEP_A="13.24"
+      fi
+    fi
+  fi
+fi
 export CONC="${CONC:-4}"
 export DISPLAY_RESERVE_GB="${DISPLAY_RESERVE_GB:-7}" GPU_MEMORY_GB="${GPU_MEMORY_GB:-95.6}"
 export WA_MEM_FRACTION="${WA_MEM_FRACTION:-0.96}" FLASH_NEXT_HICACHE_GB="${FLASH_NEXT_HICACHE_GB:-32}"
@@ -80,7 +135,17 @@ export TMP="${TMP:-$TMPDIR}" TEMP="${TEMP:-$TMPDIR}"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-$CACHE_BASE/runtime}" SGLANG_OEA_CTL_FILE="${SGLANG_OEA_CTL_FILE:-$CACHE_BASE/oea/flash-next.ctl}"
 export FLASHINFER_WORKSPACE_BASE="${FLASHINFER_WORKSPACE_BASE:-$CACHE_BASE/workspace}"
 if [ "$CONC" = 8 ]; then
-  export ADAPTIVE_CONFIG="${ADAPTIVE_CONFIG:-$REPO/adaptive/w16_c8.json}"
+  if [ "$EDITION_LOOPED" = 1 ] && [ "${SGLANG_LOOPED_ADAPTIVE_TUNE:-1}" = 1 ] && [ "${SGLANG_LOOPED_NUM_PASSES:-1}" -ge 2 ]; then
+    if [ "$SGLANG_LOOPED_NUM_PASSES" -eq 2 ] && [ -f "$REPO/adaptive/w16_c8_loop_t2.json" ]; then
+      export ADAPTIVE_CONFIG="${ADAPTIVE_CONFIG:-$REPO/adaptive/w16_c8_loop_t2.json}"
+    elif [ "$SGLANG_LOOPED_NUM_PASSES" -ge 3 ] && [ -f "$REPO/adaptive/w16_c8_loop_t3.json" ]; then
+      export ADAPTIVE_CONFIG="${ADAPTIVE_CONFIG:-$REPO/adaptive/w16_c8_loop_t3.json}"
+    else
+      export ADAPTIVE_CONFIG="${ADAPTIVE_CONFIG:-$REPO/adaptive/w16_c8.json}"
+    fi
+  else
+    export ADAPTIVE_CONFIG="${ADAPTIVE_CONFIG:-$REPO/adaptive/w16_c8.json}"
+  fi
 else
   export ADAPTIVE_CONFIG="${ADAPTIVE_CONFIG:-$REPO/adaptive/w16_c4.json}"
 fi
@@ -372,9 +437,9 @@ case "$OEA:${OEA_STATS:-0}" in
   [01]:[01]) ;;
   *) echo "[serve-fast] OEA and OEA_STATS must be 0 or 1" >&2; exit 2 ;;
 esac
-# OUTPUT-CHANGING: hyper pro wa at CONC 4 or 8 starts with OEA_K0=1 (CONC 4 A/B: c2 x1.17, c4 x1.16, gsm8k 118 vs 114 of
+# OUTPUT-CHANGING: hyperpro / hyperloop wa at CONC 4 or 8 starts with OEA_K0=1 (CONC 4 A/B: c2 x1.17, c4 x1.16, gsm8k 118 vs 114 of
 # 128). Other forms keep 6. Off: OEA_K0=6.
-if [ "$PROFILE" = wa ] && { [ "$CONC" = 4 ] || [ "$CONC" = 8 ]; } && [ "$FLASH_NEXT_EDITION" = hyperpro ] && [ -z "${OEA_K0+x}" ]; then OEA_K0=1; fi
+if [ "$PROFILE" = wa ] && { [ "$CONC" = 4 ] || [ "$CONC" = 8 ]; } && { [ "$FLASH_NEXT_EDITION" = hyperpro ] || [ "$FLASH_NEXT_EDITION" = hyperloop ]; } && [ -z "${OEA_K0+x}" ]; then OEA_K0=1; fi
 case "${OEA_K0:-6}" in [1-9]) ;; *) echo "[serve-fast] OEA_K0 must be 1..9" >&2; exit 2 ;; esac
 case "${OEA_MIN_ROWS:-16}" in
   [2-9]|1[0-6]) ;;

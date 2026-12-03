@@ -86,7 +86,8 @@ allowed = {
 }
 prefixes = ("SGLANG_", "FLASHINFER_", "FLASH_NEXT_", "CUDA_", "TORCH", "TRITON_", "XDG_")
 sensitive = re.compile("TOKEN|KEY|SECRET|PASS|AUTH|CRED", re.IGNORECASE)
-env = {key: "<redacted>" if sensitive.search(key) else value
+_NONSECRET_ENV_KEYS = frozenset({"SGLANG_LOOPED_NUM_PASSES"})
+env = {key: "<redacted>" if (sensitive.search(key) and key not in _NONSECRET_ENV_KEYS) else value
        for key, value in os.environ.items()
        if key in allowed or key.startswith(prefixes)}
 argv = sys.argv[1:]

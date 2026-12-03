@@ -1,0 +1,128 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 aiueo52 and contributors
+"""CPU unit tests for the hyperloop edition launcher, packed MXFP4 KV config, and Looped runtime."""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[1]
+SERVE_FAST = REPO / "serve-fast.sh"
+
+
+def _run_print(extra_env: dict[str, str], profile: str = "wa") -> dict:
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME", "/tmp"),
+        "TARGET_MODEL": "/tmp/fake-model",
+        "PYTHON": sys.executable,
+    }
+    env.update(extra_env)
+    proc = subprocess.run(
+        ["bash", str(SERVE_FAST), profile, "--print"],
+        cwd=str(REPO),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(proc.stdout)
+
+
+def test_normal_edition_leaves_loop_and_mxfp4_off():
+    out = _run_print({"FLASH_NEXT_EDITION": "normal", "CONC": "4"})
+    env = out["env"]
+    assert env["FLASH_NEXT_EDITION"] == "normal"
+    assert env["SGLANG_OEA_K0"] == "0"
+    assert env["SGLANG_GDN_QKVZ_NVFP4"] == "0"
+    assert env["SGLANG_MOE_PRUNE_SINGLETON_TAU"] == "0"
+    assert "SGLANG_QSA_PACKED_MXFP4" not in env
+    assert "SGLANG_LOOPED_NUM_PASSES" not in env
+    assert "SGLANG_LOOPED_CKPT" not in env
+
+
+def test_hyperloop_default_synth_preset(tmp_path):
+    out = _run_print(
+        {
+            "FLASH_NEXT_EDITION": "hyperloop",
+            "CONC": "4",
+            "LOOP_ADAPTER_DIR": str(tmp_path),
+        }
+    )
+    env = out["env"]
+    assert env["FLASH_NEXT_EDITION"] == "hyperloop"
+    assert env["SGLANG_QSA_PACKED_MXFP4"] == "1"
+    assert env["SGLANG_GDN_QKVZ_NVFP4"] == "0"
+    assert env["SGLANG_OEA_K0"] == "1"
+    assert env["SGLANG_MOE_PRUNE_SINGLETON_TAU"] == "0.08"
+    assert env["SGLANG_LOOPED_NUM_PASSES"] == "2"
+    assert env["SGLANG_LOOPED_CD_OMEGA"] == "0.0"
+    assert env["SGLANG_ADAPTIVE_STEP_A"] == "10.59"
+    assert env["SGLANG_LOOPED_CKPT"] == str(tmp_path / "synth" / "adapter.safetensors")
+    assert env["PYTHONPATH"].startswith(str(REPO / "flashinfer-vtoea"))
+
+
+@pytest.mark.parametrize(
+    "preset,expected_passes,expected_step_a",
+    [
+        ("synth", "2", "10.59"),
+        ("rlvr2", "3", "13.24"),
+        ("s1b2k", "3", "13.24"),
+    ],
+)
+def test_hyperloop_presets_and_c8_adaptive_tables(
+    tmp_path, preset, expected_passes, expected_step_a
+):
+    out = _run_print(
+        {
+            "FLASH_NEXT_EDITION": "hyperloop",
+            "CONC": "8",
+            "LOOP_PRESET": preset,
+            "LOOP_ADAPTER_DIR": str(tmp_path),
+        }
+    )
+    env = out["env"]
+    assert env["SGLANG_LOOPED_NUM_PASSES"] == expected_passes
+    assert env["SGLANG_ADAPTIVE_STEP_A"] == expected_step_a
+    assert env["SGLANG_LOOPED_CKPT"] == str(tmp_path / preset / "adapter.safetensors")
+    expected_cfg = f"w16_c8_loop_t{expected_passes}.json"
+    assert env["ADAPTIVE_CONFIG"].endswith(expected_cfg)
+
+
+def test_looped_module_layer_expansion_and_rht_guard():
+    sys.path.insert(0, str(REPO / "python"))
+    import torch
+    from sglang.srt.models.qwen4_exp_looped import (
+        SlicedLoRALinear,
+        expand_layers_block_type,
+    )
+
+    base_types = ["linear_attention" if i % 4 != 3 else "attention" for i in range(48)]
+    old = os.environ.get("SGLANG_LOOPED_NUM_PASSES")
+    try:
+        os.environ["SGLANG_LOOPED_NUM_PASSES"] = "2"
+        exp2 = expand_layers_block_type(base_types)
+        assert len(exp2) == 64
+        assert sum(1 for x in exp2 if x == "attention") == 16
+        os.environ["SGLANG_LOOPED_NUM_PASSES"] = "3"
+        exp3 = expand_layers_block_type(base_types)
+        assert len(exp3) == 80
+        assert sum(1 for x in exp3 if x == "attention") == 20
+    finally:
+        if old is None:
+            os.environ.pop("SGLANG_LOOPED_NUM_PASSES", None)
+        else:
+            os.environ["SGLANG_LOOPED_NUM_PASSES"] = old
+
+    base = torch.nn.Linear(16, 16, bias=False)
+    base._rht_signs_256 = torch.ones(16)
+    base.quant_method = object()
+    wrapped = SlicedLoRALinear(base, [(0, 16, torch.zeros(16, 4), torch.zeros(4, 16))])
+    assert getattr(wrapped, "_rht_signs_256", None) is None
+    assert getattr(wrapped, "quant_method", None) is None
+    assert getattr(wrapped, "_has_loop_lora", False) is True
