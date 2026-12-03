@@ -745,8 +745,9 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         return self._early_gate_value
 
     def _forward_router_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        weight = getattr(self.gate, "weight", None)
-        bias = getattr(self.gate, "bias", None)
+        gate_base = getattr(self.gate, "base", self.gate)
+        weight = getattr(gate_base, "weight", None)
+        bias = getattr(gate_base, "bias", None)
         if (
             self._router_gemv_enabled
             and weight is not None
@@ -769,10 +770,14 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             if bias is None:
                 from sglang.srt.layers.quantization.w8a16_gemv import bf16_gemv
 
-                return bf16_gemv(hidden_states, weight)
-            from sglang.srt.layers.moe.router_gemv import router_gemv
+                out = bf16_gemv(hidden_states, weight)
+            else:
+                from sglang.srt.layers.moe.router_gemv import router_gemv
 
-            return router_gemv(hidden_states, weight, bias)
+                out = router_gemv(hidden_states, weight, bias)
+            if getattr(self.gate, "_has_loop_lora", False):
+                self.gate.apply_lora_inplace_(hidden_states, out)
+            return out
         router_logits, _ = self.gate(hidden_states)
         return router_logits
 

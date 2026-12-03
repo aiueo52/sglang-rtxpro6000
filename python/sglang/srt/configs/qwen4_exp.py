@@ -78,13 +78,20 @@ class Qwen4ExpTextConfig(Qwen3NextConfig):
         self.index_share_for_mtp_iteration = index_share_for_mtp_iteration
 
     @property
-    def layers_block_type(self):
+    def physical_layers_block_type(self):
         if self.layer_types is not None:
             return [
                 "attention" if layer_type == "full_attention" else layer_type
                 for layer_type in self.layer_types
             ]
         return super().layers_block_type
+
+    @property
+    def layers_block_type(self):
+        base = self.physical_layers_block_type
+        from sglang.srt.models.qwen4_exp_looped import expand_layers_block_type
+
+        return expand_layers_block_type(base)
 
     @property
     def short_conv_layer_ids(self):

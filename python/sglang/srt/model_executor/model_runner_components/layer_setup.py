@@ -137,6 +137,26 @@ def resolve_layer_indices(
     if loop_num > 1:
         num_effective_layers = num_effective_layers * loop_num
 
+    # For Looped Qwen4-Exp (SGLANG_LOOPED_NUM_PASSES > 1), virtual cache layer IDs
+    # expand `layers_block_type` in execution order (`48 + 16*(T-1)`) while physical
+    # weights remain 48 layers (single-GPU / PP=1 only; draft MTP stays 1 layer).
+    hf_text_cfg = getattr(model_config, "hf_text_config", None)
+    if (
+        not is_draft_worker
+        and hf_text_cfg is not None
+        and getattr(hf_text_cfg, "model_type", None) == "qwen4_exp_text"
+    ):
+        expanded_len = len(hf_text_cfg.layers_block_type)
+        phys_layers = int(model_config.num_hidden_layers)
+        if expanded_len > phys_layers:
+            if pp_range.start_layer != 0 or pp_range.end_layer != phys_layers:
+                raise ValueError(
+                    "Looped Qwen4-Exp requires pipeline_parallel_size == 1"
+                )
+            model_num_layers = expanded_len
+            pp_range = _PPLayerRange(start_layer=0, end_layer=expanded_len)
+            num_effective_layers = expanded_len
+
     _assert_pp_mtp_compat(
         model_has_mtp_layers=model_has_mtp_layers,
         spec_algorithm=spec_algorithm,

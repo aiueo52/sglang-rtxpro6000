@@ -1107,6 +1107,11 @@ class ModelConfig:
         if "IQuestLoopCoderForCausalLM" in self.hf_config.architectures:
             loop_num = getattr(self.hf_text_config, "loop_num", 1)
             self.num_attention_layers = int(self.num_hidden_layers * int(loop_num))
+        if (
+            "Qwen4ExpForConditionalGeneration" in self.hf_config.architectures
+            and hasattr(self.hf_text_config, "layers_block_type")
+        ):
+            self.num_attention_layers = len(self.hf_text_config.layers_block_type)
         if "WhisperForConditionalGeneration" in self.hf_config.architectures:
             # Whisper has unique layer ID scheme:
             # - Encoder self-attention: 0 to encoder_layers-1 (no KV cache)

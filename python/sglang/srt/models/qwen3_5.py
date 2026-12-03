@@ -719,17 +719,21 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         # in_proj_ba is a [2*num_v_heads, hidden] (tiny-N) BF16 GEMM; cuBLAS picks a
         # ~40us kernel for it at decode/verify widths. Route it through the Triton
         # skinny GEMV when SGLANG_GDN_BA_TRITON_GEMV=1 (same BF16 math).
+        ba_base = getattr(self.in_proj_ba, "base", self.in_proj_ba)
         if (
             _GDN_BA_TRITON_GEMV
             and hidden_states.dim() == 2
             and hidden_states.shape[0] <= 16
             and hidden_states.dtype == torch.bfloat16
-            and self.in_proj_ba.weight.dtype == torch.bfloat16
-            and getattr(self.in_proj_ba, "bias", None) is None
+            and ba_base.weight.dtype == torch.bfloat16
+            and getattr(ba_base, "bias", None) is None
         ):
             from sglang.srt.layers.quantization.w8a16_gemv import bf16_gemv
 
-            return bf16_gemv(hidden_states, self.in_proj_ba.weight)
+            out = bf16_gemv(hidden_states, ba_base.weight)
+            if getattr(self.in_proj_ba, "_has_loop_lora", False):
+                self.in_proj_ba.apply_lora_inplace_(hidden_states, out)
+            return out
         projected_states_ba, _ = self.in_proj_ba(hidden_states)
         return projected_states_ba
 
@@ -786,6 +790,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         ok = getattr(self, "_direct_layout_ok_cached", None)
         if ok is not None:
             return ok
+        qkvz_base = getattr(self.in_proj_qkvz, "base", self.in_proj_qkvz)
+        ba_base = getattr(self.in_proj_ba, "base", self.in_proj_ba)
         ok = (
             _is_cuda
             and not _is_npu
@@ -799,14 +805,18 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             and self.attn_tp_size == 1
             # b/a: the Triton skinny BF16 GEMV, which takes out=/out2=.
             and _GDN_BA_TRITON_GEMV
-            and self.in_proj_ba.weight.dtype == torch.bfloat16
-            and getattr(self.in_proj_ba, "bias", None) is None
-            and self.in_proj_ba.weight.shape[0] == 2 * self.num_v_heads
+            and ba_base.weight.dtype == torch.bfloat16
+            and getattr(ba_base, "bias", None) is None
+            and ba_base.weight.shape[0] == 2 * self.num_v_heads
             # q/k/v/z: the W8A16 Triton GEMV behind Fp8LinearMethod.
-            and getattr(self.in_proj_qkvz.quant_method, "apply_into_split", None)
+            and getattr(qkvz_base.quant_method, "apply_into_split", None)
             is not None
-            and getattr(self.in_proj_qkvz, "bias", None) is None
-            and self.in_proj_qkvz.weight.shape[-1]
+            and getattr(qkvz_base, "bias", None) is None
+            and (
+                qkvz_base.weight.shape[0]
+                if getattr(qkvz_base, "nvfp4_wq", None) is not None
+                else qkvz_base.weight.shape[-1]
+            )
             == 2 * self.key_dim + 2 * self.value_dim
         )
         self._direct_layout_ok_cached = ok
@@ -891,28 +901,46 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         # stream is the long pole, exactly as in `_forward_input_proj`.
         from sglang.srt.layers.quantization.w8a16_gemv import bf16_gemv
 
+        qkvz_base = getattr(self.in_proj_qkvz, "base", self.in_proj_qkvz)
+        ba_base = getattr(self.in_proj_ba, "base", self.in_proj_ba)
+        qkvz_has_lora = getattr(self.in_proj_qkvz, "_has_loop_lora", False)
+        ba_has_lora = getattr(self.in_proj_ba, "_has_loop_lora", False)
+
         def _run_ba():
             bf16_gemv(
                 hidden_states,
-                self.in_proj_ba.weight,
+                ba_base.weight,
                 out=b,
                 out2=a,
                 split_n=self.num_v_heads,
             )
+            if ba_has_lora:
+                self.in_proj_ba.apply_lora_split_inplace_(
+                    hidden_states, b, a, self.num_v_heads
+                )
 
         def _run_qkvz() -> bool:
             z_flat = z.view(num_tokens, -1)
             if self._nvfp4_split is not None and self._nvfp4_split(
-                forward_batch, self.in_proj_qkvz, hidden_states, mixed_qkv, z_flat, qkv_dim
+                forward_batch, qkvz_base, hidden_states, mixed_qkv, z_flat, qkv_dim
             ):
+                if qkvz_has_lora:
+                    self.in_proj_qkvz.apply_lora_split_inplace_(
+                        hidden_states, mixed_qkv, z_flat, qkv_dim
+                    )
                 return True
-            return self.in_proj_qkvz.quant_method.apply_into_split(
-                self.in_proj_qkvz,
+            ok_w = qkvz_base.quant_method.apply_into_split(
+                qkvz_base,
                 hidden_states,
                 mixed_qkv,
                 z_flat,
                 qkv_dim,
             )
+            if ok_w and qkvz_has_lora:
+                self.in_proj_qkvz.apply_lora_split_inplace_(
+                    hidden_states, mixed_qkv, z_flat, qkv_dim
+                )
+            return ok_w
 
         if self._direct_use_alt(num_tokens) and _GDN_FRONT_OVERLAP:
             # Measured: b/a's 3 CTAs on the alt stream start ~26 us late, behind the
@@ -1095,7 +1123,11 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         and contiguous, that is the same bytes, and each contiguous
         `head_v_dim` slice of a GEMV row is exactly one norm group.
         """
-        if not (_NORM_INTO_GEMV and _is_cuda) or len(z_shape_og) != 3:
+        if (
+            not (_NORM_INTO_GEMV and _is_cuda)
+            or len(z_shape_og) != 3
+            or getattr(self.out_proj, "_has_loop_lora", False)
+        ):
             return None
         apply_norm = getattr(self.out_proj.quant_method, "apply_norm_gated", None)
         if apply_norm is None:
@@ -1839,8 +1871,12 @@ class Qwen3_5ForCausalLM(nn.Module):
         self.embed_tokens = self._build_embed_tokens(config)
 
         # Decoder layers
+        phys_block_types = getattr(
+            config, "physical_layers_block_type", config.layers_block_type
+        )
+
         def get_layer(idx: int, prefix: str):
-            layer_type = config.layers_block_type[idx]
+            layer_type = phys_block_types[idx]
             layer_class = self.decoder_layer_types[layer_type]
             if layer_type == "attention":
                 prefix = add_prefix("self_attn", prefix)

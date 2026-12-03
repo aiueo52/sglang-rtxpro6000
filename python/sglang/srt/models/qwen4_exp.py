@@ -2375,8 +2375,16 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         # PLE side-stream: the PLE layer that may run its token-only work on its own
         # prefetch stream (a 1-tuple so nn.Module does not register it twice).
         self._rnd_ple_side = (self._rnd_find_ple_side_layer(),)
+        self._loop_runtime = None
         if not is_nextn:
             self._rnd_ple_side_log()
+
+    def init_looped_adapters(self):
+        from sglang.srt.models.qwen4_exp_looped import (
+            attach_looped_adapters_to_qwen4_model,
+        )
+
+        return attach_looped_adapters_to_qwen4_model(self)
 
     def _rnd_ple_side_status(self):
         """(layer, index, reason): the single PLE layer right after start_layer
@@ -2460,6 +2468,14 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         forward_batch: ForwardBatch,
         inputs_embeds: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if self._loop_runtime is not None:
+            return self._loop_runtime.run_forward(
+                self,
+                input_ids,
+                positions,
+                forward_batch,
+                inputs_embeds=inputs_embeds,
+            )
         from sglang.srt.model_executor.forward_context import forward_batch_context
 
         with forward_batch_context(forward_batch):
@@ -2598,6 +2614,9 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         self.deepstack_visual_indexes = (
             self.visual.deepstack_visual_indexes if self.visual is not None else []
         )
+
+    def init_looped_adapters(self):
+        return self.model.init_looped_adapters()
 
     @torch.no_grad()
     def forward(self, *args, **kwargs):

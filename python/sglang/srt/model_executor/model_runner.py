@@ -839,6 +839,8 @@ class ModelRunner:
         supports_torch_tp = getattr(self.model, "supports_torch_tp", False)
         if self.ps.tp_size > 1 and supports_torch_tp:
             self.apply_torch_tp()
+        if not self.is_draft_worker and hasattr(self.model, "init_looped_adapters"):
+            self.model.init_looped_adapters()
 
     def maybe_init_lora_manager(self):
         # Adapters apply to the target model only; the draft runs unadapted.
