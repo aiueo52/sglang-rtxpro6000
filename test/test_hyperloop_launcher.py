@@ -41,9 +41,42 @@ def test_normal_edition_leaves_loop_and_mxfp4_off():
     assert env["SGLANG_OEA_K0"] == "0"
     assert env["SGLANG_GDN_QKVZ_NVFP4"] == "0"
     assert env["SGLANG_MOE_PRUNE_SINGLETON_TAU"] == "0"
+    assert env["SGLANG_HC_PREFILL_FUSED"] == "bf16"
+    assert env["SGLANG_SM120_LOWM_MOE"] == "0"
+    assert env["HB_1K_RHT_CUDA"] == "0"
+    assert "SGLANG_LOEA_PRESET" not in env
     assert "SGLANG_QSA_PACKED_MXFP4" not in env
     assert "SGLANG_LOOPED_NUM_PASSES" not in env
     assert "SGLANG_LOOPED_CKPT" not in env
+
+
+def test_hyperpro_v3_edition_defaults():
+    out = _run_print({"FLASH_NEXT_EDITION": "hyperpro", "CONC": "4"})
+    env = out["env"]
+    assert env["FLASH_NEXT_EDITION"] == "hyperpro"
+    assert env["SGLANG_DENSE_NVFP4"] == "d4_rht"
+    assert env["SGLANG_LMHEAD_H22"] == "nvfp4"
+    assert env["SGLANG_LOEA_PRESET"] == "L4_guard_k6_k3_cons"
+    assert env["SGLANG_LOEA_BATCH_PRESET"] == "L4_guard_k6_k3_cons"
+    assert env["SGLANG_OEA_K0"] == "0"
+    assert env["SGLANG_SM120_LOWM_MOE"] == "1"
+    assert env["HB_1K_RHT_CUDA"] == "1"
+    assert env["HB_1K_MTP_FC_MODE"] == "fp8"
+    assert env["HB_1K_HC_MODE"] == "k1_nvfp4_k2_fp8"
+    assert env["SGLANG_ADAPTIVE_STEP_A"] == "6.2"
+    assert env["SGLANG_ADAPTIVE_STEP_B"] == "0.33"
+
+
+def test_minigun32_profile_defaults():
+    out = _run_print({}, profile="minigun32")
+    env = out["env"]
+    assert env["CONC"] == "32"
+    assert env["SGLANG_EXPERT_TIER_K"] == "368"
+    assert env["SGLANG_EXPERT_TIER_SOURCE"] == "pinned"
+    assert env["SGLANG_EXPERT_TIER_BULK"] == "1"
+    assert env["SGLANG_QSA_PACKED_MXFP4"] == "1"
+    idx = out["argv"].index("--max-total-tokens")
+    assert out["argv"][idx + 1] == "1703936"
 
 
 def test_hyperloop_default_synth_preset(tmp_path):
@@ -58,11 +91,17 @@ def test_hyperloop_default_synth_preset(tmp_path):
     assert env["FLASH_NEXT_EDITION"] == "hyperloop"
     assert env["SGLANG_QSA_PACKED_MXFP4"] == "1"
     assert env["SGLANG_GDN_QKVZ_NVFP4"] == "0"
-    assert env["SGLANG_OEA_K0"] == "1"
+    assert env["SGLANG_OEA_K0"] == "0"
+    assert env["SGLANG_LOEA_PRESET"] == "L4_guard_k6_k3_cons"
+    assert env["SGLANG_DENSE_NVFP4"] == "d4_rht"
+    assert env["SGLANG_LMHEAD_H22"] == "nvfp4"
+    assert env["SGLANG_SM120_LOWM_MOE"] == "1"
+    assert env["HB_1K_RHT_CUDA"] == "1"
     assert env["SGLANG_MOE_PRUNE_SINGLETON_TAU"] == "0.08"
     assert env["SGLANG_LOOPED_NUM_PASSES"] == "2"
     assert env["SGLANG_LOOPED_CD_OMEGA"] == "0.0"
-    assert env["SGLANG_ADAPTIVE_STEP_A"] == "10.59"
+    assert env["SGLANG_ADAPTIVE_STEP_A"] == "8.5"
+    assert env["SGLANG_ADAPTIVE_STEP_B"] == "0.33"
     assert env["SGLANG_LOOPED_CKPT"] == str(tmp_path / "synth" / "adapter.safetensors")
     assert env["PYTHONPATH"].startswith(str(REPO / "flashinfer-vtoea"))
 
@@ -70,9 +109,9 @@ def test_hyperloop_default_synth_preset(tmp_path):
 @pytest.mark.parametrize(
     "preset,expected_passes,expected_step_a",
     [
-        ("synth", "2", "10.59"),
-        ("rlvr2", "3", "13.24"),
-        ("s1b2k", "3", "13.24"),
+        ("synth", "2", "8.5"),
+        ("rlvr2", "3", "10.6"),
+        ("s1b2k", "3", "10.6"),
     ],
 )
 def test_hyperloop_presets_and_c8_adaptive_tables(

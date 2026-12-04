@@ -89,7 +89,10 @@ class Recorder:
         indices = torch.arange(start, end, device=self.count.device).remainder(self.cap)
         data = {name: tensor.index_select(0, indices).cpu().numpy() for name, tensor in self.ring.items()}
         states = [layers[l] for l in range(48)]
-        data['k_table'] = np.asarray([state.k for state in states], dtype=np.int32)
+        data['k_table'] = np.asarray(
+            [getattr(state, 'k', int(state.expert_of.numel())) for state in states],
+            dtype=np.int32,
+        )
         for name in STATE:
             values = [getattr(state, name) for state in states]
             if name in ('slot_of', 'expert_of', 'key'):

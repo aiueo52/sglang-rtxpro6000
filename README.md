@@ -6,13 +6,15 @@ This branch contains jpezzulli/sglang-rtxpro6000 at 16e5682 plus the flash-next-
 
 The method, measurement notes and history are in the companion repository [aiueo52/hyperburst-rtxpro6000](https://github.com/aiueo52/hyperburst-rtxpro6000).
 
-It adds support for four concurrent requests with long context while retaining the single-request optimizations. Performance comparisons apply only to the measured configurations below. It ships in three editions:
+It adds support for concurrent requests with long context while retaining the single-request optimizations. Performance comparisons apply only to the measured configurations below. It ships in five editions plus high-concurrency `minigun` / `minigun32` profiles:
 
-| edition | weights | what is different |
+| edition / profile | weights | what is different |
 |---|---|---|
-| `normal` (default) | Qwen3.8-Flash-Next NVFP4 | Strict non-degrading FP8 baseline (`OEA=0`, `PRUNE_TAU=0`, `SGLANG_GDN_QKVZ_NVFP4=0`) |
-| `hyperpro` | ThinkingCap (Qwen3.8-Flash-Next NVFP4) | OEA on (an approximate MoE path; outputs change slightly, quality checked below) |
-| `hyperloop` | Qwen3.8-Flash-Next NVFP4 + [HyperLoop adapters](https://huggingface.co/aiueo52/Qwen3.8-Flash-Next-HyperLoop) | Non-pro standard base + OEA + real-packed RHT-256 MXFP4 KV (`-29%` KV at `T=2` vs FP8 `T=1`) + Looped Transformer (`T=2`/`T=3`, cuts coding `<think>` tokens by 58–72% while improving coding pass rate) |
+| `normal` (default) | Qwen3.8-Flash-Next NVFP4 | Strict non-degrading FP8 baseline (`OEA=0`, `PRUNE_TAU=0`, `SGLANG_GDN_QKVZ_NVFP4=0`, lossless BF16 HC prefill, exact SM120 speedups only) |
+| `super` | Qwen3.8-Flash-Next NVFP4 | Practical speedups without OEA (`PRUNE_TAU=0.08`, RHT-256 MSE 4-bit dense `d4_rht`, H22 hybrid `lm_head`, FP8 HC prefill) |
+| `hyper` / `hyperpro` | Standard NVFP4 (`hyper`) / ThinkingCap overlay (`hyperpro`) | Full SM120 throughput stack: `d4_rht` + H22 49K dual-stream `lm_head` + unified 32K+256 4-in-1 draft head + SM120 low-M NVFP4 Fused MoE (`SGLANG_SM120_LOWM_MOE=1`) + in-prologue Q14 batch-consensus L-OEA (`L4_guard_k6_k3_cons`) + fused RHT-256/QSA/HC kernels (`HB_1K_*`) |
+| `hyperloop` | Qwen3.8-Flash-Next NVFP4 + [HyperLoop adapters](https://huggingface.co/aiueo52/Qwen3.8-Flash-Next-HyperLoop) | Non-pro standard base + full `hyper` v3 kernel stack + real-packed RHT-256 MXFP4 KV (`-29%` KV at `T=2` vs FP8 `T=1`) + Looped Transformer (`T=2`/`T=3`, cuts coding `<think>` tokens by 58–72% while improving coding pass rate) |
+| `minigun` / `minigun32` *(experimental)* | Qwen3.8-Flash-Next NVFP4 | High-concurrency 16/32-stream profiles (`EXPERT_TIER_K=416/368`, pinned `ExpertTierBulkLoader`, sparse high-BS graphs, real-packed MXFP4 KV up to ~1.7M KV tokens) |
 
 ## What you get
 
@@ -65,13 +67,18 @@ Run with the venv active, so that `ninja` is on `PATH`:
 export TARGET_MODEL=/path/to/Qwen3.8-Flash-Next-NVFP4   # hyper pro: the model-overlay-orig directory
 CONC=4 FLASH_NEXT_EDITION=normal bash serve-fast.sh wa  # FLASH_NEXT_EDITION=hyperpro for hyper pro
 
-# hyperloop (non-pro standard RadixArk base + Looped Transformer + packed MXFP4 KV):
+# hyperloop (non-pro standard RadixArk base + Looped Transformer + packed MXFP4 KV + v3 kernels):
 hf download aiueo52/Qwen3.8-Flash-Next-HyperLoop --local-dir ./hyperloop-adapters
 export LOOP_ADAPTER_DIR=./hyperloop-adapters
 CONC=4 FLASH_NEXT_EDITION=hyperloop bash serve-fast.sh wa                   # default LOOP_PRESET=synth (T=2, fastest / -72% think)
 CONC=4 FLASH_NEXT_EDITION=hyperloop LOOP_PRESET=rlvr2 bash serve-fast.sh wa # T=3 all-around best (0 wrong code, 99/100 GSM8K)
 CONC=4 FLASH_NEXT_EDITION=hyperloop LOOP_PRESET=s1b2k bash serve-fast.sh wa # T=3 8x48K long-context 104/104 (VT 1.000)
+
+# minigun32 (experimental 32-stream high-concurrency profile, pinned expert tier + packed MXFP4 KV):
+bash serve-fast.sh minigun32
 ```
+
+- **SM120 low-M Fused MoE (`SGLANG_SM120_LOWM_MOE=1`, on by default in `hyper`/`hyperpro`/`hyperloop`):** automatically JIT-compiles `python/sglang/srt/layers/moe/csrc/sm120_lowm_moe.cu` into `$SGLANG_JIT_CACHE_DIR` on first run (or pre-build once via `python3 python/sglang/srt/layers/moe/csrc/build_sm120_lowm_moe.py`). Set `SGLANG_SM120_LOWM_MOE=0` to disable.
 
 - The server binds to **127.0.0.1** on `PORT` (default `8001`) and serves the OpenAI-compatible API under `/v1` with the model name `flash-next`.
 - The launcher configures the inherited admin and management routes, including weight updates and tensor-based LoRA loading, to require an admin key by default. It generates a random per-start key unless you set `FLASH_NEXT_ADMIN_API_KEY`. Tools calling admin routes (for example `/flush_cache`) need `FLASH_NEXT_ADMIN_API_KEY` set before launch and must send that value in an `Authorization: Bearer <key>` header. The shipped `serve-*` helpers and `oea` do not call admin routes; `oea` uses the control file.
@@ -86,8 +93,8 @@ CONC=4 FLASH_NEXT_EDITION=hyperloop LOOP_PRESET=s1b2k bash serve-fast.sh wa # T=
 
 | env | default | meaning |
 |---|---|---|
-| `FLASH_NEXT_EDITION` | `normal` | `normal` or `hyperpro` |
-| `CONC` | `4` | `wa` launch preset: `4` or single-stream preset `1` (see below); `6` is unvalidated and its long-context ladder does not fit in KV |
+| `FLASH_NEXT_EDITION` | `normal` | `normal`, `super`, `hyper`, `hyperpro`, or `hyperloop` |
+| `CONC` | `4` | `wa` launch preset: `1`, `4`, `6`, `8`, `16`, or `32` (`minigun`/`minigun32` select `16`/`32`) |
 | `DISPLAY_RESERVE_GB` | `7` | VRAM kept free for the desktop |
 | `FLASH_NEXT_HICACHE_GB` | `32` | host-RAM prefix cache at `CONC=4`; `0` turns it off |
 | `FLASH_NEXT_CHUNK` | `8192` | normal edition, `CONC>1`: prefill chunk size; `4096`, `8192`, `16384` or `32768` |

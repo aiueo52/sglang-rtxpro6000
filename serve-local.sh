@@ -84,7 +84,7 @@ allowed = {
     "TEMP", "TMP", "TMPDIR", "TRANSFORMERS_CACHE", "TRANSFORMERS_OFFLINE",
     "WA_MEM_FRACTION",
 }
-prefixes = ("SGLANG_", "FLASHINFER_", "FLASH_NEXT_", "CUDA_", "TORCH", "TRITON_", "XDG_")
+prefixes = ("SGLANG_", "FLASHINFER_", "FLASH_NEXT_", "HB_1K_", "CUDA_", "TORCH", "TRITON_", "XDG_")
 sensitive = re.compile("TOKEN|KEY|SECRET|PASS|AUTH|CRED", re.IGNORECASE)
 _NONSECRET_ENV_KEYS = frozenset({"SGLANG_LOOPED_NUM_PASSES"})
 env = {key: "<redacted>" if (sensitive.search(key) and key not in _NONSECRET_ENV_KEYS) else value

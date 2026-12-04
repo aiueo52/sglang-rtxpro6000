@@ -54,7 +54,30 @@ if __name__ in ("__main__", "__mp_main__") and os.environ.get("SGLANG_TACTIC_ROW
         "_flash_next_tr_compat", Path(__file__).resolve().with_name("tr_compat.py"))
     _compat = importlib.util.module_from_spec(_spec)
     _spec.loader.exec_module(_compat)
-    _compat.install()
+    if os.environ.get("SGLANG_FAST_FRONT") == "1" and hasattr(_compat, "install_lazy"):
+        _compat.install_lazy()
+    else:
+        _compat.install()
+
+if __name__ in ("__main__", "__mp_main__") and os.environ.get("SGLANG_SM120_LOWM_MOE", "0").lower() in ("1", "true", "yes", "on"):
+    _lmspec = importlib.util.spec_from_file_location(
+        "_flash_next_lowm_moe_compat", Path(__file__).resolve().with_name("lowm_moe_compat.py"))
+    _lmcompat = importlib.util.module_from_spec(_lmspec)
+    _lmspec.loader.exec_module(_lmcompat)
+    if os.environ.get("SGLANG_FAST_FRONT") == "1":
+        _lmcompat.install_lazy()
+    else:
+        _lmcompat.install()
+
+if __name__ in ("__main__", "__mp_main__") and os.environ.get("SGLANG_LOEA_PRESET", "").strip():
+    _lspec = importlib.util.spec_from_file_location(
+        "_flash_next_loea_compat", Path(__file__).resolve().with_name("loea_compat.py"))
+    _lcompat = importlib.util.module_from_spec(_lspec)
+    _lspec.loader.exec_module(_lcompat)
+    if os.environ.get("SGLANG_FAST_FRONT") == "1":
+        _lcompat.install_lazy()
+    else:
+        _lcompat.install()
 
 if __name__ == "__main__":
     from sglang.cli.main import main

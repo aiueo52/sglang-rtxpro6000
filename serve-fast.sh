@@ -20,10 +20,157 @@ fi
 PROFILE="${1:-wa}"; shift || true
 export FLASH_NEXT_PRINT_ONLY="$PRINT_ONLY"
 : "${TARGET_MODEL:?Set TARGET_MODEL to the model directory for the selected edition}"
-TOKEN_MAP="${TOKEN_MAP:-tokenmaps/public_49152.pt}"
-# Use the 32768-row public map for the recurrent head when present.
-if [ "${FLASH_NEXT_RECUR_HEAD+x}" != x ] && [ -f "$REPO/tokenmaps/public_32768.pt" ]; then
-  FLASH_NEXT_RECUR_HEAD=tokenmaps/public_32768.pt
+if [ "$PROFILE" = minigun ]; then
+  PROFILE=wa
+  export FLASH_NEXT_EDITION="${FLASH_NEXT_EDITION:-super}"
+  export CONC="${CONC:-16}"
+  export EXPERT_TIER_K="${EXPERT_TIER_K:-416}"
+  export EXPERT_TIER_SOURCE="${EXPERT_TIER_SOURCE:-pinned}"
+  export EXPERT_TIER_KEEP="${EXPERT_TIER_KEEP:-0}"
+  export FLASH_NEXT_HICACHE_GB="${FLASH_NEXT_HICACHE_GB:-0}"
+  export CONTEXT_LENGTH="${CONTEXT_LENGTH:-262144}"
+  export MAX_TOTAL_TOKENS="${MAX_TOTAL_TOKENS:-851968}"
+  export SGLANG_EXPERT_TIER_PIN_RATIO="${SGLANG_EXPERT_TIER_PIN_RATIO:-0.05}"
+  export SGLANG_EXPERT_TIER_COPY_DIRECT="${SGLANG_EXPERT_TIER_COPY_DIRECT:-1}"
+  export SGLANG_EXPERT_TIER_COPY_THREADS="${SGLANG_EXPERT_TIER_COPY_THREADS:-4}"
+  export SGLANG_EXPERT_TIER_GATHER_CHUNK="${SGLANG_EXPERT_TIER_GATHER_CHUNK:-16384}"
+  export SGLANG_EXPERT_TIER_DYN_FAST="${SGLANG_EXPERT_TIER_DYN_FAST:-1}"
+  export SGLANG_FP8_W8A16_GEMV_MAX_M="${SGLANG_FP8_W8A16_GEMV_MAX_M:-64}"
+  export SGLANG_DENSE_NVFP4="${SGLANG_DENSE_NVFP4:-d4}"
+  export SGLANG_DENSE_NVFP4_MSE="${SGLANG_DENSE_NVFP4_MSE:-0}"
+  export SGLANG_DENSE_RHT="${SGLANG_DENSE_RHT:-0}"
+  export SGLANG_LMHEAD_H22="${SGLANG_LMHEAD_H22-}"
+  export SGLANG_GDN_QKVZ_NVFP4="${SGLANG_GDN_QKVZ_NVFP4:-0}"
+elif [ "$PROFILE" = minigun32 ]; then
+  PROFILE=wa
+  export FLASH_NEXT_EDITION="${FLASH_NEXT_EDITION:-super}"
+  export CONC="${CONC:-32}"
+  export EXPERT_TIER_K="${EXPERT_TIER_K:-368}"
+  export EXPERT_TIER_SOURCE="${EXPERT_TIER_SOURCE:-pinned}"
+  export EXPERT_TIER_KEEP="${EXPERT_TIER_KEEP:-0}"
+  export FLASH_NEXT_HICACHE_GB="${FLASH_NEXT_HICACHE_GB:-0}"
+  export CONTEXT_LENGTH="${CONTEXT_LENGTH:-262144}"
+  export MAX_TOTAL_TOKENS="${MAX_TOTAL_TOKENS:-1703936}"
+  export SGLANG_EXPERT_TIER_PIN_CHUNK_MB="${SGLANG_EXPERT_TIER_PIN_CHUNK_MB:-256}"
+  export SGLANG_EXPERT_TIER_PIN_RATIO="${SGLANG_EXPERT_TIER_PIN_RATIO:-0.05}"
+  export SGLANG_EXPERT_TIER_COPY_DIRECT="${SGLANG_EXPERT_TIER_COPY_DIRECT:-1}"
+  export SGLANG_EXPERT_TIER_COPY_THREADS="${SGLANG_EXPERT_TIER_COPY_THREADS:-4}"
+  export SGLANG_EXPERT_TIER_GATHER_CHUNK="${SGLANG_EXPERT_TIER_GATHER_CHUNK:-16384}"
+  export SGLANG_EXPERT_TIER_PRETOUCH="${SGLANG_EXPERT_TIER_PRETOUCH:-0}"
+  export SGLANG_EXPERT_TIER_DYN_FAST="${SGLANG_EXPERT_TIER_DYN_FAST:-1}"
+  export SGLANG_EXPERT_TIER_DYN_MAX_NUMEL="${SGLANG_EXPERT_TIER_DYN_MAX_NUMEL:-1024}"
+  export SGLANG_FP8_W8A16_GEMV_MAX_M="${SGLANG_FP8_W8A16_GEMV_MAX_M:-64}"
+  export SGLANG_NVFP4_GEMV_MAX_M="${SGLANG_NVFP4_GEMV_MAX_M:-64}"
+  export SGLANG_GDN_QKVZ_NVFP4="${SGLANG_GDN_QKVZ_NVFP4:-0}"
+  export SGLANG_QSA_PACKED_MXFP4="${SGLANG_QSA_PACKED_MXFP4:-1}"
+fi
+export FLASH_NEXT_EDITION="${FLASH_NEXT_EDITION:-normal}"
+case "$FLASH_NEXT_EDITION" in
+  normal)
+    EDITION_OEA=0
+    EDITION_PRUNE_TAU=0
+    EDITION_GDN_QKVZ_NVFP4=0
+    EDITION_PACKED_MXFP4=0
+    EDITION_LOOPED=0
+    EDITION_DENSE_NVFP4=""
+    EDITION_DENSE_NVFP4_MSE=0
+    EDITION_DENSE_RHT=0
+    EDITION_DENSE_RHT_GDN_MODE=""
+    EDITION_LMHEAD_H22=""
+    EDITION_LMHEAD_H22_HOT_MAP=""
+    EDITION_LOEA_PRESET=""
+    EDITION_TOKEN_MAP="tokenmaps/public_49152.pt"
+    EDITION_RECUR_HEAD="tokenmaps/public_32768.pt"
+    EDITION_ADAPTIVE_STEP_A="7.943"
+    EDITION_ADAPTIVE_STEP_B="0.5554"
+    EDITION_HB_1K=0
+    EDITION_HB_1K_MTP_FC=""
+    EDITION_HB_1K_HC=""
+    EDITION_SM120_LOWM_MOE=0
+    EDITION_HC_PREFILL_FUSED="bf16"
+    ;;
+  super)
+    EDITION_OEA=0
+    EDITION_PRUNE_TAU=0.08
+    EDITION_GDN_QKVZ_NVFP4=0
+    EDITION_PACKED_MXFP4=0
+    EDITION_LOOPED=0
+    EDITION_DENSE_NVFP4="d4_rht"
+    EDITION_DENSE_NVFP4_MSE=1
+    EDITION_DENSE_RHT=1
+    EDITION_DENSE_RHT_GDN_MODE="2k_256"
+    EDITION_LMHEAD_H22="nvfp4"
+    EDITION_LMHEAD_H22_HOT_MAP=""
+    EDITION_LOEA_PRESET=""
+    EDITION_TOKEN_MAP="tokenmaps/public_49152.pt"
+    EDITION_RECUR_HEAD="tokenmaps/public_32768.pt"
+    EDITION_ADAPTIVE_STEP_A="7.943"
+    EDITION_ADAPTIVE_STEP_B="0.5554"
+    EDITION_HB_1K=0
+    EDITION_HB_1K_MTP_FC=""
+    EDITION_HB_1K_HC=""
+    EDITION_SM120_LOWM_MOE=0
+    EDITION_HC_PREFILL_FUSED="fp8"
+    ;;
+  hyper|hyperpro)
+    EDITION_OEA=1
+    EDITION_PRUNE_TAU=0.08
+    EDITION_GDN_QKVZ_NVFP4=0
+    EDITION_PACKED_MXFP4=0
+    EDITION_LOOPED=0
+    EDITION_DENSE_NVFP4="d4_rht"
+    EDITION_DENSE_NVFP4_MSE=1
+    EDITION_DENSE_RHT=1
+    EDITION_DENSE_RHT_GDN_MODE="2k_256"
+    EDITION_LMHEAD_H22="nvfp4"
+    EDITION_LMHEAD_H22_HOT_MAP="$REPO/tokenmaps/public_49152.pt"
+    EDITION_LOEA_PRESET="L4_guard_k6_k3_cons"
+    EDITION_TOKEN_MAP="tokenmaps/public_32768.pt"
+    EDITION_RECUR_HEAD=""
+    EDITION_ADAPTIVE_STEP_A="6.2"
+    EDITION_ADAPTIVE_STEP_B="0.33"
+    EDITION_HB_1K=1
+    EDITION_HB_1K_MTP_FC="fp8"
+    EDITION_HB_1K_HC="k1_nvfp4_k2_fp8"
+    EDITION_SM120_LOWM_MOE=1
+    EDITION_HC_PREFILL_FUSED="fp8"
+    ;;
+  hyperloop)
+    # Non-pro (standard RadixArk Qwen3.8-Flash-Next NVFP4 base, no ThinkingCap):
+    # Full v3 hyper kernel stack + Real Packed RHT-256 OCP MXFP4 KV (-29% KV at T=2 vs FP8 T=1)
+    # + Looped Transformer recurrent-depth adapter (aiueo52/Qwen3.8-Flash-Next-HyperLoop).
+    EDITION_OEA=1
+    EDITION_PRUNE_TAU=0.08
+    EDITION_GDN_QKVZ_NVFP4=0
+    EDITION_PACKED_MXFP4=1
+    EDITION_LOOPED=1
+    EDITION_DENSE_NVFP4="d4_rht"
+    EDITION_DENSE_NVFP4_MSE=1
+    EDITION_DENSE_RHT=1
+    EDITION_DENSE_RHT_GDN_MODE="2k_256"
+    EDITION_LMHEAD_H22="nvfp4"
+    EDITION_LMHEAD_H22_HOT_MAP="$REPO/tokenmaps/public_49152.pt"
+    EDITION_LOEA_PRESET="L4_guard_k6_k3_cons"
+    EDITION_TOKEN_MAP="tokenmaps/public_32768.pt"
+    EDITION_RECUR_HEAD=""
+    EDITION_ADAPTIVE_STEP_A="8.5"
+    EDITION_ADAPTIVE_STEP_B="0.33"
+    EDITION_HB_1K=1
+    EDITION_HB_1K_MTP_FC="fp8"
+    EDITION_HB_1K_HC="k1_nvfp4_k2_fp8"
+    EDITION_SM120_LOWM_MOE=1
+    EDITION_HC_PREFILL_FUSED="fp8"
+    ;;
+  *) echo "[serve-fast] FLASH_NEXT_EDITION must be normal, super, hyper, hyperpro or hyperloop" >&2; exit 2 ;;
+esac
+TOKEN_MAP="${TOKEN_MAP:-$EDITION_TOKEN_MAP}"
+# Use the 32768-row public map for the recurrent head when configured and present.
+if [ "${FLASH_NEXT_RECUR_HEAD+x}" != x ]; then
+  if [ -n "$EDITION_RECUR_HEAD" ] && [ -f "$REPO/$EDITION_RECUR_HEAD" ]; then
+    FLASH_NEXT_RECUR_HEAD="$EDITION_RECUR_HEAD"
+  else
+    FLASH_NEXT_RECUR_HEAD=""
+  fi
 fi
 if [ -n "${FLASH_NEXT_RECUR_HEAD:-}" ]; then
   export SGLANG_RND_MTP_RECUR_HEAD="$FLASH_NEXT_RECUR_HEAD"
@@ -43,34 +190,6 @@ if [ "$PRINT_ONLY" = 0 ]; then
     [ -f "$file" ] || { echo "[serve-fast] required asset not found: $asset" >&2; exit 2; }
   done
 fi
-export FLASH_NEXT_EDITION="${FLASH_NEXT_EDITION:-normal}"
-case "$FLASH_NEXT_EDITION" in
-  normal)
-    EDITION_OEA=0
-    EDITION_PRUNE_TAU=0
-    EDITION_GDN_QKVZ_NVFP4=0
-    EDITION_PACKED_MXFP4=0
-    EDITION_LOOPED=0
-    ;;
-  hyperpro)
-    EDITION_OEA=1
-    EDITION_PRUNE_TAU=0.08
-    EDITION_GDN_QKVZ_NVFP4=1
-    EDITION_PACKED_MXFP4=0
-    EDITION_LOOPED=0
-    ;;
-  hyperloop)
-    # Non-pro (standard RadixArk Qwen3.8-Flash-Next NVFP4 base, no ThinkingCap):
-    # OEA + singleton-prune + Real Packed RHT-256 OCP MXFP4 KV (-29% KV at T=2 vs FP8 T=1)
-    # + Looped Transformer recurrent-depth adapter (aiueo52/Qwen3.8-Flash-Next-HyperLoop).
-    EDITION_OEA=1
-    EDITION_PRUNE_TAU=0.08
-    EDITION_GDN_QKVZ_NVFP4=0
-    EDITION_PACKED_MXFP4=1
-    EDITION_LOOPED=1
-    ;;
-  *) echo "[serve-fast] FLASH_NEXT_EDITION must be normal, hyperpro or hyperloop" >&2; exit 2 ;;
-esac
 if [ "$EDITION_PACKED_MXFP4" = 1 ] || [ "${SGLANG_QSA_PACKED_MXFP4+x}" = x ]; then
   export SGLANG_QSA_PACKED_MXFP4="${SGLANG_QSA_PACKED_MXFP4:-$EDITION_PACKED_MXFP4}"
 fi
@@ -105,13 +224,30 @@ if [ "$EDITION_LOOPED" = 1 ]; then
   if [ "$SGLANG_LOOPED_ADAPTIVE_TUNE" = 1 ] && [ "$SGLANG_LOOPED_NUM_PASSES" -ge 2 ]; then
     if [ -z "${SGLANG_ADAPTIVE_STEP_A:-}" ]; then
       if [ "$SGLANG_LOOPED_NUM_PASSES" -eq 2 ]; then
-        export SGLANG_ADAPTIVE_STEP_A="10.59"
+        export SGLANG_ADAPTIVE_STEP_A="8.5"
       else
-        export SGLANG_ADAPTIVE_STEP_A="13.24"
+        export SGLANG_ADAPTIVE_STEP_A="10.6"
       fi
     fi
   fi
 fi
+# 0-byte bit-exact speedups active across all editions (kill switches: =0).
+export SGLANG_NVFP4_GEMV_PTX="${SGLANG_NVFP4_GEMV_PTX:-1}"
+export SGLANG_HC_SIDE_GATE_ALL="${SGLANG_HC_SIDE_GATE_ALL:-1}"
+export SGLANG_HC_PREFILL_FUSED="${SGLANG_HC_PREFILL_FUSED-$EDITION_HC_PREFILL_FUSED}"
+export SGLANG_RND_VT_DENSE="${SGLANG_RND_VT_DENSE:-1}"
+export SGLANG_RND_VT_DENSE_MIN_ROWS="${SGLANG_RND_VT_DENSE_MIN_ROWS:-16}"
+# SM120 step-time kernel fusions & low-M NVFP4 Fused MoE (hyper / hyperpro / hyperloop).
+export HB_1K_RHT_CUDA="${HB_1K_RHT_CUDA:-$EDITION_HB_1K}"
+export HB_1K_H22_OPT="${HB_1K_H22_OPT:-$EDITION_HB_1K}"
+export HB_1K_DRAFT_HEAD_FUSED="${HB_1K_DRAFT_HEAD_FUSED:-$EDITION_HB_1K}"
+export HB_1K_DRAFT_MISC_FUSED="${HB_1K_DRAFT_MISC_FUSED:-$EDITION_HB_1K}"
+export HB_1K_QSA_OPT="${HB_1K_QSA_OPT:-$EDITION_HB_1K}"
+export HB_1K_MTP_FC_MODE="${HB_1K_MTP_FC_MODE-$EDITION_HB_1K_MTP_FC}"
+export HB_1K_HC_MODE="${HB_1K_HC_MODE-$EDITION_HB_1K_HC}"
+export SGLANG_SM120_LOWM_MOE="${SGLANG_SM120_LOWM_MOE:-$EDITION_SM120_LOWM_MOE}"
+export SGLANG_SM120_LOWM_MOE_MAX_M="${SGLANG_SM120_LOWM_MOE_MAX_M:-32}"
+export SGLANG_SM120_LOWM_MOE_VARIANT="${SGLANG_SM120_LOWM_MOE_VARIANT:-0}"
 export CONC="${CONC:-4}"
 export DISPLAY_RESERVE_GB="${DISPLAY_RESERVE_GB:-7}" GPU_MEMORY_GB="${GPU_MEMORY_GB:-95.6}"
 export WA_MEM_FRACTION="${WA_MEM_FRACTION:-0.96}" FLASH_NEXT_HICACHE_GB="${FLASH_NEXT_HICACHE_GB:-32}"
@@ -134,6 +270,26 @@ export TMPDIR="${TMPDIR:-$CACHE_BASE/tmp}"
 export TMP="${TMP:-$TMPDIR}" TEMP="${TEMP:-$TMPDIR}"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-$CACHE_BASE/runtime}" SGLANG_OEA_CTL_FILE="${SGLANG_OEA_CTL_FILE:-$CACHE_BASE/oea/flash-next.ctl}"
 export FLASHINFER_WORKSPACE_BASE="${FLASHINFER_WORKSPACE_BASE:-$CACHE_BASE/workspace}"
+# Edition-scoped dense NVFP4 quantization (d4_rht) & H22 hybrid lm_head.
+export SGLANG_DENSE_NVFP4="${SGLANG_DENSE_NVFP4-$EDITION_DENSE_NVFP4}"
+export SGLANG_DENSE_NVFP4_MSE="${SGLANG_DENSE_NVFP4_MSE:-$EDITION_DENSE_NVFP4_MSE}"
+export SGLANG_DENSE_RHT="${SGLANG_DENSE_RHT:-$EDITION_DENSE_RHT}"
+export SGLANG_DENSE_RHT_GDN_MODE="${SGLANG_DENSE_RHT_GDN_MODE-$EDITION_DENSE_RHT_GDN_MODE}"
+if [ -n "$SGLANG_DENSE_NVFP4" ]; then
+  export SGLANG_DENSE_NVFP4_CACHE="${SGLANG_DENSE_NVFP4_CACHE:-1}"
+  export SGLANG_DENSE_NVFP4_CACHE_DIR="${SGLANG_DENSE_NVFP4_CACHE_DIR:-$CACHE_BASE/d4_rht}"
+  export SGLANG_NVFP4_EXTEND_OPT="${SGLANG_NVFP4_EXTEND_OPT:-1}"
+  export SGLANG_NVFP4_OUTPROJ_USE_TABLE="${SGLANG_NVFP4_OUTPROJ_USE_TABLE:-1}"
+fi
+export SGLANG_LMHEAD_H22="${SGLANG_LMHEAD_H22-$EDITION_LMHEAD_H22}"
+if [ -n "$SGLANG_LMHEAD_H22" ]; then
+  export SGLANG_LMHEAD_H22_CACHE_DIR="${SGLANG_LMHEAD_H22_CACHE_DIR:-$CACHE_BASE/h22}"
+  if [ -n "${SGLANG_LMHEAD_H22_HOT_MAP-$EDITION_LMHEAD_H22_HOT_MAP}" ]; then
+    export SGLANG_LMHEAD_H22_HOT_MAP="${SGLANG_LMHEAD_H22_HOT_MAP-$EDITION_LMHEAD_H22_HOT_MAP}"
+  else
+    unset SGLANG_LMHEAD_H22_HOT_MAP
+  fi
+fi
 if [ "$CONC" = 8 ]; then
   if [ "$EDITION_LOOPED" = 1 ] && [ "${SGLANG_LOOPED_ADAPTIVE_TUNE:-1}" = 1 ] && [ "${SGLANG_LOOPED_NUM_PASSES:-1}" -ge 2 ]; then
     if [ "$SGLANG_LOOPED_NUM_PASSES" -eq 2 ] && [ -f "$REPO/adaptive/w16_c8_loop_t2.json" ]; then
@@ -146,6 +302,8 @@ if [ "$CONC" = 8 ]; then
   else
     export ADAPTIVE_CONFIG="${ADAPTIVE_CONFIG:-$REPO/adaptive/w16_c8.json}"
   fi
+elif [ "$CONC" = 16 ] || [ "$CONC" = 32 ]; then
+  export ADAPTIVE_CONFIG="${ADAPTIVE_CONFIG:-$REPO/adaptive/w16_c$CONC.json}"
 else
   export ADAPTIVE_CONFIG="${ADAPTIVE_CONFIG:-$REPO/adaptive/w16_c4.json}"
 fi
@@ -161,11 +319,11 @@ unset SGLANG_TACTIC_ROWS_APPROVED_SHA256
 if [ "$PREBUILT_CACHE" = 1 ]; then export FLASHINFER_P2_NO_NINJA=1; fi
 
 case "$CONC" in
-  1|4|6|8) ;;
-  *) echo "[serve-fast] CONC must be 1, 4, 6 or 8" >&2; exit 2 ;;
+  1|4|6|8|16|32) ;;
+  *) echo "[serve-fast] CONC must be 1, 4, 6, 8, 16 or 32" >&2; exit 2 ;;
 esac
 if [ "$CONC" != 1 ] && [ "$PROFILE" != wa ]; then
-  echo "[serve-fast] CONC=4/6/8 requires profile wa" >&2; exit 2
+  echo "[serve-fast] CONC=4/6/8/16/32 requires profile wa" >&2; exit 2
 fi
 # Expert residency is opt-in. Do not alter the inherited environment when off.
 EXPERT_TIER_K="${EXPERT_TIER_K:-0}"
@@ -180,6 +338,7 @@ if ((EXPERT_TIER_K > 0)); then
     exit 2
   fi
   EXPERT_TIER_HOT="${EXPERT_TIER_HOT:-$REPO/expert-tier/hot-set.json}"
+  EXPERT_TIER_SOURCE="${EXPERT_TIER_SOURCE:-mmap}"
   EXPERT_TIER_KEEP="${EXPERT_TIER_KEEP:-60}"
   if [[ ! "$EXPERT_TIER_KEEP" =~ ^(0|[1-9][0-9]{0,3})$ ]] ||
      ((EXPERT_TIER_KEEP != 0 && (EXPERT_TIER_KEEP < 5 || EXPERT_TIER_KEEP > 3600))); then
@@ -206,10 +365,13 @@ print(max(bs * (max(table[keys[max(0, bisect.bisect_right(keys, bs)-1)]]) + 1)
   fi
   export MAX_TOTAL_TOKENS="${MAX_TOTAL_TOKENS:-${CONTEXT_LENGTH:-262144}}"
   export SGLANG_MOE_PRUNE_IN_PROLOGUE=0
+  if [ "$EXPERT_TIER_SOURCE" = pinned ]; then
+    export SGLANG_EXPERT_TIER_BULK="${SGLANG_EXPERT_TIER_BULK:-1}"
+  fi
   export SGLANG_EXPERT_TIER_K="$EXPERT_TIER_K" SGLANG_EXPERT_TIER_HOT="$EXPERT_TIER_HOT"
-  export SGLANG_EXPERT_TIER_SOURCE=mmap SGLANG_EXPERT_TIER_GATHER=v2
-  export SGLANG_EXPERT_TIER_GATHER_CHUNK=8192 SGLANG_EXPERT_TIER_GATHER_CTAS=376
-  export SGLANG_EXPERT_TIER_PRETOUCH=1 SGLANG_EXPERT_TIER_DECIDE=sort SGLANG_EXPERT_TIER_PREDICT=0
+  export SGLANG_EXPERT_TIER_SOURCE="$EXPERT_TIER_SOURCE" SGLANG_EXPERT_TIER_GATHER="${SGLANG_EXPERT_TIER_GATHER:-v2}"
+  export SGLANG_EXPERT_TIER_GATHER_CHUNK="${SGLANG_EXPERT_TIER_GATHER_CHUNK:-8192}" SGLANG_EXPERT_TIER_GATHER_CTAS="${SGLANG_EXPERT_TIER_GATHER_CTAS:-376}"
+  export SGLANG_EXPERT_TIER_PRETOUCH="${SGLANG_EXPERT_TIER_PRETOUCH:-1}" SGLANG_EXPERT_TIER_DECIDE=sort SGLANG_EXPERT_TIER_PREDICT=0
   export SGLANG_EXPERT_TIER_KEEP="$EXPERT_TIER_KEEP" SGLANG_EXPERT_TIER_TIMING=0
   export SGLANG_EXPERT_TIER_ARENA=v2 SGLANG_EXPERT_TIER_PREFETCH=0 SGLANG_EXPERT_TIER_FUSED=0 SGLANG_EXPERT_TIER_POLICY=lru
   export SGLANG_EXPERT_TIER_SKIP_EMPTY=0 SGLANG_RND_PLE_META=1
@@ -241,10 +403,15 @@ if [ "$PROFILE" = wa ] && [ "$CONC" != 1 ]; then
     echo "[serve-fast] FLASH_NEXT_HICACHE_GB must be a nonnegative integer" >&2; exit 2
   fi
   WA_GRAPH_BS=()
-  for ((bs=1; bs<=CONC; bs++)); do WA_GRAPH_BS+=("$bs"); done
+  if [ "$CONC" = 32 ] && ((EXPERT_TIER_K > 0)) && [ "${MINIGUN32_DENSE_GRAPH_BS:-0}" != 1 ]; then
+    WA_GRAPH_BS=(1 2 3 4 5 6 7 8 10 12 14 16 20 24 28 32)
+  else
+    for ((bs=1; bs<=CONC; bs++)); do WA_GRAPH_BS+=("$bs"); done
+  fi
   WA_MEM_FRACTION="${WA_MEM_FRACTION:-0.96}"
   export SGLANG_FP8_W8A16_GEMV_MAX_M="${SGLANG_FP8_W8A16_GEMV_MAX_M:-32}"
   export SGLANG_NVFP4_GEMV_MAX_M="${SGLANG_NVFP4_GEMV_MAX_M:-32}"
+  export SGLANG_HC_MIX2_MAX_ROWS="${SGLANG_HC_MIX2_MAX_ROWS:-32}"
   # OUTPUT-CHANGING: target GDN in_proj_qkvz through the NVFP4 GEMV for small decode batches (an FP8 copy stays for
   # prefill). Costs about 0.55 GB of KV pool; falls back to FP8 by itself on a shape mismatch or OOM.
   # Off by default in normal (strict non-degrading FP8 baseline); on by default in hyperpro. Override: SGLANG_GDN_QKVZ_NVFP4=0|1
@@ -376,6 +543,10 @@ export SGLANG_WEIGHT_DIRECT_READ="${SGLANG_WEIGHT_DIRECT_READ:-1}"
 export SGLANG_EXPERT_MAP_INDEX="${SGLANG_EXPERT_MAP_INDEX:-1}"
 export SGLANG_MOE_STAGED_H2D="${SGLANG_MOE_STAGED_H2D:-1}"
 export SGLANG_MOE_BULK_LOAD="${SGLANG_MOE_BULK_LOAD:-1}"
+export SGLANG_MOE_BULK_LOAD_BLOCK_MB="${SGLANG_MOE_BULK_LOAD_BLOCK_MB:-64}"
+export SGLANG_MOE_BULK_LOAD_EXACT_SLOT="${SGLANG_MOE_BULK_LOAD_EXACT_SLOT:-1}"
+export SGLANG_MOE_BULK_PLAN_CACHE="${SGLANG_MOE_BULK_PLAN_CACHE:-1}"
+export SGLANG_MOE_BULK_PLAN_CACHE_DIR="${SGLANG_MOE_BULK_PLAN_CACHE_DIR:-$CACHE_BASE/bulk_plan}"
 export SGLANG_BULK_HEADER_SCRATCH="${SGLANG_BULK_HEADER_SCRATCH:-1}"
 # Overlap host set-up with the load: pin the HiCache pool and allocate the PLE host buffer on helper threads, batch the
 # MTP embedding table, start the HTTP front end early, warm the GDN prefill kernel, and log front-end timings.
@@ -384,11 +555,15 @@ export SGLANG_PLE_HOST_ALLOC_ASYNC="${SGLANG_PLE_HOST_ALLOC_ASYNC:-1}"
 export SGLANG_PLE_COPY_THREADS="${SGLANG_PLE_COPY_THREADS:-4}"
 export SGLANG_MTP_EMBED_TABLE_BATCH="${SGLANG_MTP_EMBED_TABLE_BATCH:-1}"
 export SGLANG_FAST_FRONT="${SGLANG_FAST_FRONT:-1}"
+export SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION="${SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION:-0}"
 export SGLANG_WARMUP_GDN_PREFILL="${SGLANG_WARMUP_GDN_PREFILL:-1}"
 export SGLANG_FRONT_TIMING="${SGLANG_FRONT_TIMING:-1}"
 # Read the PLE tables in the server process before the scheduler starts, in 64 MB populate and 256 MB register chunks
 # (36.32 -> 34.78 s; one piece as before: SGLANG_PLE_EARLY_REGISTER_CHUNK_MB=0 SGLANG_PLE_EARLY_POPULATE_CHUNK_MB=1024).
 export SGLANG_PLE_EARLY_READ="${SGLANG_PLE_EARLY_READ:-1}"
+export SGLANG_PLE_EARLY_MMAP="${SGLANG_PLE_EARLY_MMAP:-1}"
+export SGLANG_PLE_EARLY_PIN_LATE="${SGLANG_PLE_EARLY_PIN_LATE:-1}"
+export SGLANG_PLE_EARLY_POPULATE_THREADS="${SGLANG_PLE_EARLY_POPULATE_THREADS:-8}"
 export SGLANG_PLE_EARLY_POPULATE_CHUNK_MB="${SGLANG_PLE_EARLY_POPULATE_CHUNK_MB:-64}"
 export SGLANG_PLE_EARLY_REGISTER_CHUNK_MB="${SGLANG_PLE_EARLY_REGISTER_CHUNK_MB:-256}"
 # Register the pinned HiCache pool with CUDA in 256 MB pieces cut at KV-page edges (425,984 B) while the graphs are
@@ -439,7 +614,7 @@ case "$OEA:${OEA_STATS:-0}" in
 esac
 # OUTPUT-CHANGING: hyperpro / hyperloop wa at CONC 4 or 8 starts with OEA_K0=1 (CONC 4 A/B: c2 x1.17, c4 x1.16, gsm8k 118 vs 114 of
 # 128). Other forms keep 6. Off: OEA_K0=6.
-if [ "$PROFILE" = wa ] && { [ "$CONC" = 4 ] || [ "$CONC" = 8 ]; } && { [ "$FLASH_NEXT_EDITION" = hyperpro ] || [ "$FLASH_NEXT_EDITION" = hyperloop ]; } && [ -z "${OEA_K0+x}" ]; then OEA_K0=1; fi
+if [ "$PROFILE" = wa ] && { [ "$CONC" = 4 ] || [ "$CONC" = 8 ]; } && { [ "$FLASH_NEXT_EDITION" = hyper ] || [ "$FLASH_NEXT_EDITION" = hyperpro ] || [ "$FLASH_NEXT_EDITION" = hyperloop ]; } && [ -z "${OEA_K0+x}" ]; then OEA_K0=1; fi
 case "${OEA_K0:-6}" in [1-9]) ;; *) echo "[serve-fast] OEA_K0 must be 1..9" >&2; exit 2 ;; esac
 case "${OEA_MIN_ROWS:-16}" in
   [2-9]|1[0-6]) ;;
@@ -449,12 +624,31 @@ unset SGLANG_OEA_WIDTH SGLANG_OEA_MAX_BS SGLANG_OEA_STATS SGLANG_OEA_MODE SGLANG
 if [ "$OEA" = 1 ] && [ "$PROFILE" != ngram ]; then
   export PYTHONPATH="$REPO/flashinfer-vtoea:$REPO/python"
   export FLASHINFER_WORKSPACE_BASE
-  export SGLANG_OEA_K0="${OEA_K0:-6}" SGLANG_OEA_MODE=oea SGLANG_OEA_MIN_ROWS="${OEA_MIN_ROWS:-16}"
-  export SGLANG_OEA_STATS="${OEA_STATS:-0}"
-  export SGLANG_OEA_CTL_FILE="${SGLANG_OEA_CTL_FILE-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/oea/flash-next.ctl}"
-
+  export SGLANG_LOEA_PRESET="${SGLANG_LOEA_PRESET-$EDITION_LOEA_PRESET}"
+  if [ -n "$SGLANG_LOEA_PRESET" ]; then
+    # In-prologue Q14 batch-consensus L-OEA (explicit SGLANG_LOEA_PRESET="" restores legacy static OEA_K0).
+    export SGLANG_LOEA_CONFIG="${SGLANG_LOEA_CONFIG:-$REPO/policies/dynk_schedules.json}"
+    export SGLANG_LOEA_WIDTHS="${SGLANG_LOEA_WIDTHS:-8,16}"
+    if [ "$CONC" != 1 ]; then
+      _loea_default_bs=$((CONC <= 8 ? CONC : 8))
+      export SGLANG_LOEA_MAX_BS="${SGLANG_LOEA_MAX_BS:-$_loea_default_bs}"
+      export SGLANG_LOEA_BATCH_PRESET="${SGLANG_LOEA_BATCH_PRESET-L4_guard_k6_k3_cons}"
+    else
+      export SGLANG_LOEA_MAX_BS="${SGLANG_LOEA_MAX_BS:-1}"
+    fi
+    export SGLANG_OEA_K0=0
+    export FLASHINFER_MOE_PRUNE_SINGLETON_TAU="${FLASHINFER_MOE_PRUNE_SINGLETON_TAU:-$SGLANG_MOE_PRUNE_SINGLETON_TAU}"
+    export FLASHINFER_MOE_PRUNE_MIN_RANK="${FLASHINFER_MOE_PRUNE_MIN_RANK:-1}"
+    export FLASHINFER_MOE_PRUNE_MIN_ROWS="${FLASHINFER_MOE_PRUNE_MIN_ROWS:-2}"
+    export FLASHINFER_MOE_PRUNE_MAX_ROWS="${FLASHINFER_MOE_PRUNE_MAX_ROWS:-64}"
+  else
+    export SGLANG_OEA_K0="${OEA_K0:-6}" SGLANG_OEA_MODE=oea SGLANG_OEA_MIN_ROWS="${OEA_MIN_ROWS:-16}"
+    export SGLANG_OEA_STATS="${OEA_STATS:-0}"
+    export SGLANG_OEA_CTL_FILE="${SGLANG_OEA_CTL_FILE-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/oea/flash-next.ctl}"
+  fi
 else
   export SGLANG_OEA_K0=0
+  unset SGLANG_LOEA_PRESET SGLANG_LOEA_BATCH_PRESET SGLANG_LOEA_CONFIG SGLANG_LOEA_WIDTHS SGLANG_LOEA_MAX_BS
 fi
 export SGLANG_ROUTER_FAST_TOPK=${SGLANG_ROUTER_FAST_TOPK:-1} SGLANG_OPT_SPEC_SPARSE_VERIFY=${SGLANG_OPT_SPEC_SPARSE_VERIFY:-1}
 export SGLANG_OPT_SPEC_SPARSE_TOPK=${SGLANG_OPT_SPEC_SPARSE_TOPK:-1} SGLANG_OPT_GDN_FRONT_OVERLAP=${SGLANG_OPT_GDN_FRONT_OVERLAP:-1}
@@ -512,7 +706,10 @@ if [ "$PRINT_ONLY" = 0 ]; then
       "$XDG_CACHE_HOME" "$TRITON_CACHE_DIR" "$SGLANG_JIT_CACHE_DIR" "$SGLANG_NVFP4_CACHE_DIR" \
       "$SGLANG_CACHE_DIR" "$TORCHINDUCTOR_CACHE_DIR" "$CUDA_CACHE_PATH" "$TORCH_EXTENSIONS_DIR" \
       "$TORCH_HOME" "$NUMBA_CACHE_DIR" "$TRITON_HOME" "$TMPDIR" "$TMP" "$TEMP" \
-      "$XDG_RUNTIME_DIR" "$FLASHINFER_WORKSPACE_BASE"; do mkdir -p "$directory"; done
+      "$XDG_RUNTIME_DIR" "$FLASHINFER_WORKSPACE_BASE" \
+      ${SGLANG_DENSE_NVFP4_CACHE_DIR:+"$SGLANG_DENSE_NVFP4_CACHE_DIR"} \
+      ${SGLANG_LMHEAD_H22_CACHE_DIR:+"$SGLANG_LMHEAD_H22_CACHE_DIR"} \
+      ${SGLANG_MOE_BULK_PLAN_CACHE_DIR:+"$SGLANG_MOE_BULK_PLAN_CACHE_DIR"}; do mkdir -p "$directory"; done
 fi
 if [ "$PRINT_ONLY" = 0 ] && [ "$SGLANG_OEA_K0" != 0 ] && [ -n "$SGLANG_OEA_CTL_FILE" ]; then
   mkdir -p "$(dirname "$SGLANG_OEA_CTL_FILE")"; : > "$SGLANG_OEA_CTL_FILE"
@@ -547,7 +744,7 @@ case "$PROFILE" in
   w4)    MEM_FRACTION="${MEM_FRACTION:-${W4_MEM_FRACTION:-0.935}}" exec "$REPO/serve-local.sh" "${COMMON[@]}" "$@" ;;
   w8)    MAMBA_SLOTS="${MAMBA_SLOTS:-10}" exec "$REPO/serve-local.sh" "${COMMON[@]}" --speculative-num-steps 7 --speculative-num-draft-tokens 8 "$@" ;;
   w16)   MAMBA_SLOTS="${MAMBA_SLOTS:-10}" SGLANG_SHARED_GATEUP_FUSED="${W16_GATEUP:-0}" SGLANG_ROUTER_GEMV="${W16_ROUTER:-1}" exec "$REPO/serve-local.sh" "${COMMON[@]}" --speculative-num-steps 15 --speculative-num-draft-tokens 16 --mem-fraction-static "${W16_MEM_FRACTION:-0.93}" "$@" ;;
-  wa)    SGLANG_ADAPTIVE_STEP_A="${SGLANG_ADAPTIVE_STEP_A:-7.943}" SGLANG_ADAPTIVE_STEP_B="${SGLANG_ADAPTIVE_STEP_B:-0.5554}" SGLANG_ADAPTIVE_TARGET_AUTOTUNE="${SGLANG_ADAPTIVE_TARGET_AUTOTUNE:-1}" SGLANG_ADAPTIVE_POLICY="${SGLANG_ADAPTIVE_POLICY:-confidence}" MAMBA_SLOTS="${MAMBA_SLOTS:-$WA_SLOTS}" SGLANG_SHARED_GATEUP_FUSED="${W16_GATEUP:-0}" SGLANG_ROUTER_GEMV="${W16_ROUTER:-1}" exec "$REPO/serve-local.sh" "${COMMON[@]}" --speculative-num-steps 15 --speculative-num-draft-tokens 16 --mem-fraction-static "$WA_EFFECTIVE_MEM_FRACTION" --speculative-adaptive --speculative-adaptive-config "${ADAPTIVE_CONFIG:-$WA_DEFAULT_CONFIG}" "$@" ;;
+  wa)    SGLANG_ADAPTIVE_STEP_A="${SGLANG_ADAPTIVE_STEP_A:-$EDITION_ADAPTIVE_STEP_A}" SGLANG_ADAPTIVE_STEP_B="${SGLANG_ADAPTIVE_STEP_B:-$EDITION_ADAPTIVE_STEP_B}" SGLANG_ADAPTIVE_TARGET_AUTOTUNE="${SGLANG_ADAPTIVE_TARGET_AUTOTUNE:-1}" SGLANG_ADAPTIVE_POLICY="${SGLANG_ADAPTIVE_POLICY:-confidence}" MAMBA_SLOTS="${MAMBA_SLOTS:-$WA_SLOTS}" SGLANG_SHARED_GATEUP_FUSED="${W16_GATEUP:-0}" SGLANG_ROUTER_GEMV="${W16_ROUTER:-1}" exec "$REPO/serve-local.sh" "${COMMON[@]}" --speculative-num-steps 15 --speculative-num-draft-tokens 16 --mem-fraction-static "$WA_EFFECTIVE_MEM_FRACTION" --speculative-adaptive --speculative-adaptive-config "${ADAPTIVE_CONFIG:-$WA_DEFAULT_CONFIG}" "$@" ;;
   ngram) MAMBA_SLOTS="${MAMBA_SLOTS:-10}" exec "$REPO/serve-local.sh" "${COMMON[@]}" --speculative-algorithm NGRAM_CHAIN --speculative-num-steps 15 --speculative-num-draft-tokens 16 "$@" ;;
   *) echo "usage: $0 {w4|w8|w16|wa|ngram} [extra sglang args]" >&2; exit 2 ;;
 esac

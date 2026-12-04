@@ -282,6 +282,8 @@ README-only commits change the README text and are not listed separately.
 | admin key handoff | `serve-local.sh` and `server.py` keep the launcher-provided admin key out of process command lines while preserving key generation, validation and precedence. `test/registered/unit/test_argv_redaction.py` verifies the handoff and diagnostic redaction. |
 | GDN prefill warm-up | `SGLANG_GDN_PREFILL_WARM` (default `1`) primes both fused FlashInfer prefill variants on SM12x, with and without state checkpoints. Modifies `python/sglang/srt/layers/attention/linear/kernels/gdn_flashinfer.py`. `test/test_gdn_prefill_warm.py` covers dispatch and serving argument dtypes. |
 | GDN DSL object cache | With `SGLANG_GDN_AOT=1` and `CUTE_DSL_CACHE_DIR` set, the FlashInfer overlays reuse plain CuTe DSL objects for GDN kernels compiled through `cached_compile`, including CP and fused prefill. Updates both `custom_compile_cache.py` overlays and `flashinfer-overlays/MANIFEST.json`. `test/test_gdn_dsl_object_cache.py` covers hits, invalidation and fallback. |
+| packed MXFP4 KV & hyperloop | Real-packed `RHT-256 + OCP MXFP4` QSA KV cache (`SGLANG_QSA_PACKED_MXFP4`) and Looped Transformer recurrent-depth runtime (`qwen4_exp_looped.py`, `adaptive/w16_c8_loop_t{2,3}.json`, `FLASH_NEXT_EDITION=hyperloop`). `test/test_hyperloop_launcher.py` covers launcher wiring and layer expansion. |
+| v3 10-track integration (2026-12-04) | Full SM120 decode, prefill, concurrency, start-up and high-concurrency upgrades: RHT-256 MSE 4-bit dense (`d4_rht`, `rht_4bit_gemv.py`, `rht256_sm120.cu` + on-disk cache), H22 hybrid 49K dual-stream `lm_head`, unified 32K+256 4-in-1 draft head & fused step kernels (`hb_1k_kernels.py`), SM120 low-M NVFP4 W4A16 Fused MoE (`sm120_lowm_moe.cu`, `sm120_lowm_moe.py`, `lowm_moe_compat.py`), in-prologue Q14 batch-consensus L-OEA for `bs=1..8` (`loea_compat.py`, `dynk_router.py`, `policies/dynk_schedules.json`, `vtoea` prologue), exact SM120 W8A16/QSA/HC/MoE speedups, fast prefill (`hc_prefill_triton.py` with `bf16` lossless default on `normal`, per-token FP4 dense prefill `fp4_pertok`, QSA paged + fast top-k), fast start-up (`_hf_lazy_hook.py`, `_spawn_trampoline.py`, `lazy_compile.py`, `BulkPlan` cache, GDN WY AOT cache, mmap/pin-late PLE early reader), and `minigun32` pinned `ExpertTierBulkLoader` (`bulk.py`, `hostcopy.py`, `pin.py`, sparse high-BS graphs). |
 
 Added source files from these changes:
 
@@ -297,6 +299,13 @@ Added source files from these changes:
 | `python/sglang/srt/model_loader/ple_defer.py` | Reads the pinned PLE tables in parallel with the rest of start-up (`SGLANG_PLE_DEFER_LOAD`; start-up path). |
 | `python/sglang/srt/model_loader/ple_early.py` | Takes the launcher's early PLE table and hands it to the host allocator (`SGLANG_PLE_EARLY_READ`; start-up path). |
 | `python/sglang/srt/model_loader/ple_early_reader.py` | Reads the checkpoint PLE shards into a memfd before the scheduler imports (`SGLANG_PLE_EARLY_READ`; start-up path). |
+| `loea_compat.py`, `python/sglang/srt/layers/moe/dynk_router.py`, `policies/dynk_schedules.json` | In-prologue Q14 batch-consensus L-OEA routing (`SGLANG_LOEA_PRESET`, `bs=1..8`). |
+| `lowm_moe_compat.py`, `python/sglang/srt/layers/moe/sm120_lowm_moe.py`, `python/sglang/srt/layers/moe/csrc/{sm120_lowm_moe.cu,build_sm120_lowm_moe.py}` | Zero-copy SM120 low-M NVFP4 W4A16 Fused MoE kernel (`SGLANG_SM120_LOWM_MOE`). |
+| `python/sglang/srt/layers/quantization/{hb_1k_kernels.py,rht256_sm120.cu,rht256_cuda.py,rht_4bit_gemv.py}` | SM120 RHT-256 CUDA kernel, 4-bit dense GEMV, H22 dual-stream, unified 4-in-1 draft head, and fused HC/MTP kernels (`HB_1K_*`). |
+| `python/sglang/srt/layers/hc_prefill_triton.py` | Fused HyperConnection prefill kernels (`bf16` lossless for `normal`, `fp8` fast for `super`/`hyper`/`hyperpro`/`hyperloop`). |
+| `python/sglang/srt/layers/moe/expert_tier/{bulk.py,hostcopy.py,pin.py}` | Bulk pinned `ExpertTierBulkLoader` for `minigun`/`minigun32`. |
+| `python/sglang/{_hf_lazy_hook.py,srt/entrypoints/_spawn_trampoline.py,srt/utils/lazy_compile.py}` | Deferred front-end imports and compile-time start-up acceleration. |
+| `python/sglang/srt/models/qwen4_exp_looped.py`, `python/sglang/srt/layers/attention/qsa/{packed_mxfp4.py,fakequant.py}` | Looped Transformer runtime and real-packed RHT-256 + OCP MXFP4 KV cache (`hyperloop` / `minigun32`). |
 
 Added test files from these changes:
 
