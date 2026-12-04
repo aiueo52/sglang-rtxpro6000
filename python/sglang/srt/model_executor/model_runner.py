@@ -76,7 +76,7 @@ from sglang.srt.eplb.expert_location_updater import ExpertLocationUpdater
 from sglang.srt.kv_canary.api import install_canary
 from sglang.srt.kv_canary.runner.canary_manager import context_tuple
 from sglang.srt.kv_canary.token_oracle.install import install_token_oracle_from_env
-from sglang.srt.layers import deep_gemm_wrapper, model_parallel
+from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.cp.utils import (
     get_cp_strategy,
@@ -1545,6 +1545,8 @@ class ModelRunner:
         )
 
     def apply_torch_tp(self):
+        from sglang.srt.layers import model_parallel
+
         model_parallel.apply_torch_tp(
             model=self.model, device=self.device, tp_size=self.ps.tp_size
         )

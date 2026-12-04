@@ -2458,11 +2458,13 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             layer, extra_weight_attrs.get("weight_loader")
         )
         tier_experts = layer.num_local_experts
+        is_tier = False
         if os.environ.get("SGLANG_EXPERT_TIER_K", "0") != "0":
             from sglang.srt.layers.moe.expert_tier import integration
             if integration.is_tier_layer(layer):
                 integration.validate_layer(layer)
-                tier_experts = integration.configured_k()
+                tier_experts = integration.layer_k(layer)
+                is_tier = True
         # GEMM 1
         num_shards = 2 if layer.moe_runner_config.is_gated else 1
 
@@ -2508,10 +2510,10 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         )
         layer.register_parameter("w13_weight_scale", w13_weight_scale)
 
-        # TRTLLM replaces blockscale_swizzled with an alias to weight_scale
-        # during process_weights_after_loading, so skip the expensive
-        # swizzle+allocate here to avoid GPU memory fragmentation
-        if self.enable_flashinfer_trtllm_moe:
+        # TRTLLM and expert-tier replace blockscale_swizzled with an alias to
+        # weight_scale during process_weights_after_loading, so skip the
+        # dead swizzle+allocate here to avoid peak GPU memory fragmentation.
+        if self.enable_flashinfer_trtllm_moe or is_tier:
             layer.w13_blockscale_swizzled = None
         else:
             layer.w13_blockscale_swizzled = Parameter(
@@ -2531,7 +2533,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         )
         layer.register_parameter("w2_weight_scale", w2_weight_scale)
 
-        if self.enable_flashinfer_trtllm_moe:
+        if self.enable_flashinfer_trtllm_moe or is_tier:
             layer.w2_blockscale_swizzled = None
         else:
             layer.w2_blockscale_swizzled = Parameter(
@@ -2833,55 +2835,61 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                     ).contiguous(),
                 )
 
-            # Process w13 weights
-            w13_blockscale_swizzled = swizzle_blockscale(layer.w13_weight_scale)
-            alias_or_bind_derived_param(
-                layer,
-                "w13_weight_scale",
-                "w13_blockscale_swizzled",
-                w13_blockscale_swizzled,
-            )
-
-            w13_weight = layer.w13_weight
-            intermediate_size_pad = w13_blockscale_swizzled.size(1) - w13_weight.size(1)
-            if intermediate_size_pad:
-                # padding gated activations will require to split w1 and w3
-                # and pad them individually
-                assert not layer.moe_runner_config.is_gated, (
-                    "The intermediate size required padding, "
-                    "but padding is also implemented for gated activations"
+            if getattr(layer, "_expert_tier_preloaded_swizzled", False):
+                # ExpertTierBulkLoader already wrote swizzled blockscales directly
+                # into w13_weight_scale / w2_weight_scale via kernels.gather.
+                layer.w13_blockscale_swizzled = layer.w13_weight_scale
+                layer.w2_blockscale_swizzled = layer.w2_weight_scale
+            else:
+                # Process w13 weights
+                w13_blockscale_swizzled = swizzle_blockscale(layer.w13_weight_scale)
+                alias_or_bind_derived_param(
+                    layer,
+                    "w13_weight_scale",
+                    "w13_blockscale_swizzled",
+                    w13_blockscale_swizzled,
                 )
 
-                copy_or_rebind_param(
-                    layer,
-                    "w13_weight",
-                    torch.nn.functional.pad(
-                        w13_weight, (0, 0, 0, intermediate_size_pad)
-                    ),
-                )
-                copy_or_rebind_param(
-                    layer,
-                    "w2_weight",
-                    torch.nn.functional.pad(
-                        layer.w2_weight, (0, intermediate_size_pad // 2, 0, 0)
-                    ),
-                )
-                copy_or_rebind_param(
+                w13_weight = layer.w13_weight
+                intermediate_size_pad = w13_blockscale_swizzled.size(1) - w13_weight.size(1)
+                if intermediate_size_pad:
+                    # padding gated activations will require to split w1 and w3
+                    # and pad them individually
+                    assert not layer.moe_runner_config.is_gated, (
+                        "The intermediate size required padding, "
+                        "but padding is also implemented for gated activations"
+                    )
+
+                    copy_or_rebind_param(
+                        layer,
+                        "w13_weight",
+                        torch.nn.functional.pad(
+                            w13_weight, (0, 0, 0, intermediate_size_pad)
+                        ),
+                    )
+                    copy_or_rebind_param(
+                        layer,
+                        "w2_weight",
+                        torch.nn.functional.pad(
+                            layer.w2_weight, (0, intermediate_size_pad // 2, 0, 0)
+                        ),
+                    )
+                    copy_or_rebind_param(
+                        layer,
+                        "w2_weight_scale",
+                        torch.nn.functional.pad(
+                            layer.w2_weight_scale, (0, intermediate_size_pad // 16)
+                        ),
+                    )
+
+                # Process w2 weights
+                w2_blockscale_swizzled = swizzle_blockscale(layer.w2_weight_scale)
+                alias_or_bind_derived_param(
                     layer,
                     "w2_weight_scale",
-                    torch.nn.functional.pad(
-                        layer.w2_weight_scale, (0, intermediate_size_pad // 16)
-                    ),
+                    "w2_blockscale_swizzled",
+                    w2_blockscale_swizzled,
                 )
-
-            # Process w2 weights
-            w2_blockscale_swizzled = swizzle_blockscale(layer.w2_weight_scale)
-            alias_or_bind_derived_param(
-                layer,
-                "w2_weight_scale",
-                "w2_blockscale_swizzled",
-                w2_blockscale_swizzled,
-            )
 
             if self._is_cutedsl_v2_standard:
                 # CuteDSL v2 only: convert blockscales to MMA layout for

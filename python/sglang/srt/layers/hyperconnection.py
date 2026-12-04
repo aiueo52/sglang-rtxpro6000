@@ -22,12 +22,17 @@ _HC_FUSED = os.environ.get("SGLANG_HC_FUSED", "0") == "1"
 # hc_combine_gate + hc_combine_apply pair (2 launches x 96 boundaries per step).
 _HC_COMBINE_FUSED = os.environ.get("SGLANG_HC_COMBINE_FUSED", "0") == "1"
 _HC_MIX2 = os.environ.get("SGLANG_HC_MIX2", "0") == "1"
+_HC_MIX2_MAX_ROWS = int(os.environ.get("SGLANG_HC_MIX2_MAX_ROWS", "16"))
 _HC_MIX2_FP8 = os.environ.get("SGLANG_HC_MIX2_FP8", "0") == "1"
 # The bf16 mix weights are only needed by the prefill / fallback GEMM path; with
 # this on they are dropped after quantization (-13 MB per GatedResidual) and that
 # path dequantizes on the fly instead.
 _HC_MIX2_FP8_DROP_BF16 = os.environ.get("SGLANG_HC_MIX2_FP8_DROP_BF16", "0") == "1"
 _HC_MIX_FP8 = os.environ.get("SGLANG_HC_MIX_FP8", "0") == "1"
+_HC_GATE_IN_K1 = os.environ.get("SGLANG_HC_GATE_IN_K1", "1") == "1"
+_HC_UP_PERM = os.environ.get("SGLANG_HC_UP_PERM", "1") == "1"
+_HB_1K_HC_MODE = os.environ.get("HB_1K_HC_MODE", "").strip().lower()
+_HB_HC_LOGGED: set = set()
 
 
 def _hc_apply_mix_fused() -> bool:
@@ -195,14 +200,18 @@ class GatedResidual(HyperConnectionBase):
         prefix: str = "",
     ):
         super().__init__(config, use_mix, use_combine, role)
+        self._prefix = prefix or ""
         self._quantized_mix = quant_config is not None
         # (w_down_fp8, s_down, w_up_fp8, s_up), built once when both mix
         # weights have been loaded (SGLANG_HC_MIX2_FP8=1); see
         # _maybe_build_mix2_fp8. `_mix2_loaded` tracks the two weight_loader
         # callbacks so a weight *update* rebuilds the fp8 copies too.
         self._mix2_fp8 = None
+        self._mix2_up_permuted = False
+        self._hb_hc_pack = None
         self._mix2_bf16_dropped = False
         self._mix2_loaded: set = set()
+        self._prefill_w_down_inj = None
 
         norm_dim = (
             self.config.hidden_size * self.hc_count
@@ -289,6 +298,34 @@ class GatedResidual(HyperConnectionBase):
                 device=torch.cuda.current_device(),
                 dtype=config.params_dtype,
             )
+            if (
+                use_mix
+                and quant_config is None
+                and config.params_dtype == torch.bfloat16
+                and self.hidden_size % 512 == 0
+            ):
+                from sglang.srt.layers.hc_prefill_triton import hc_prefill_fused_mode
+
+                if hc_prefill_fused_mode() != "off":
+                    lowrank = self.config.hc_lowrank
+                    padded_n = ((lowrank + self.hc_count + 7) // 8) * 8
+                    packed = torch.zeros(
+                        (padded_n, self.hidden_size * self.hc_count),
+                        dtype=config.params_dtype,
+                        device=self.input_mix_weight_down.weight.device,
+                    )
+                    down_loader = getattr(
+                        self.input_mix_weight_down.weight, "weight_loader", None
+                    )
+                    self.input_mix_weight_down.weight = nn.Parameter(
+                        packed[:lowrank], requires_grad=False
+                    )
+                    if down_loader is not None:
+                        self.input_mix_weight_down.weight.weight_loader = down_loader
+                    self.block_inject_weight.weight = nn.Parameter(
+                        packed[lowrank : lowrank + self.hc_count], requires_grad=False
+                    )
+                    self._prefill_w_down_inj = packed
             # The JIT combine kernel requires hidden_size % 8 == 0 and
             # hc_count * hidden_size % 2048 == 0; this is init-static, so
             # resolve it once here (device/dtype stay per-call).
@@ -382,6 +419,16 @@ class GatedResidual(HyperConnectionBase):
             * hyper_input_normed.unflatten(-1, (self.hc_count, self.hidden_size))
         ).mean(dim=-2)
 
+    def _hb_effective_mode(self) -> str:
+        if _HB_1K_HC_MODE in ("", "0", "off", "none", "false"):
+            return ""
+        is_mtp = "mtp" in self._prefix.split(".")
+        if _HB_1K_HC_MODE == "draft_nvfp4_target_fp8":
+            return "nvfp4_perm" if is_mtp else "fp8_perm"
+        if _HB_1K_HC_MODE in ("fp8_perm", "nvfp4_perm", "k1_nvfp4_k2_fp8"):
+            return _HB_1K_HC_MODE
+        return ""
+
     def _mix2_weight_loader(self, param: torch.Tensor, loaded_weight: torch.Tensor):
         assert param.size() == loaded_weight.size()
         param.data.copy_(loaded_weight)
@@ -389,13 +436,15 @@ class GatedResidual(HyperConnectionBase):
         if len(self._mix2_loaded) == 2:
             self._mix2_loaded.clear()
             self._mix2_fp8 = None
+            self._hb_hc_pack = None
             self._maybe_build_mix2_fp8()
 
     def _maybe_build_mix2_fp8(self) -> None:
-        """Quantize the mix weights to fp8 once, outside CUDA-graph capture."""
+        """Quantize the mix weights to fp8 (or hb-1k-kernel pack) once, outside capture."""
         if (
             not _HC_MIX2_FP8
             or self._mix2_fp8 is not None
+            or self._hb_hc_pack is not None
             or self._quantized_mix
             or torch.cuda.is_current_stream_capturing()
         ):
@@ -408,9 +457,102 @@ class GatedResidual(HyperConnectionBase):
             and w_up.dtype == torch.bfloat16
         ):
             return
-        from sglang.srt.layers.hc_mix2_triton import quantize_hc_mix2_weights_fp8
+        hb_mode = self._hb_effective_mode()
+        hc = self.hc_count
+        hs = self.hidden_size
+        lowrank = self.config.hc_lowrank
+        if (
+            hb_mode
+            and hs % 512 == 0
+            and lowrank % 64 == 0
+            and tuple(w_down.shape) == (lowrank, hc * hs)
+            and tuple(w_up.shape) == (hc * hs, lowrank)
+        ):
+            w_up_perm = (
+                w_up.data.view(hc, hs, lowrank)
+                .permute(1, 0, 2)
+                .contiguous()
+                .reshape(hs * hc, lowrank)
+            )
+            if hb_mode == "fp8_perm":
+                from sglang.srt.layers.hc_mix2_triton import (
+                    quantize_hc_mix2_weights_fp8,
+                )
 
-        self._mix2_fp8 = quantize_hc_mix2_weights_fp8(w_down.data, w_up.data)
+                wd, sd, wu_p, su_p = quantize_hc_mix2_weights_fp8(
+                    w_down.data, w_up_perm
+                )
+                self._hb_hc_pack = ("fp8_perm", wd, sd, wu_p, su_p)
+            elif hb_mode == "nvfp4_perm":
+                from sglang.srt.layers.quantization.hb_1k_kernels import (
+                    quantize_nvfp4_mse_per_channel,
+                )
+
+                wd_q, wd_bs, wd_gs = quantize_nvfp4_mse_per_channel(w_down.data)
+                wu_q, wu_bs, wu_gs = quantize_nvfp4_mse_per_channel(w_up_perm)
+                self._hb_hc_pack = (
+                    "nvfp4_perm",
+                    wd_q,
+                    wd_bs,
+                    wd_gs,
+                    wu_q,
+                    wu_bs,
+                    wu_gs,
+                )
+            elif hb_mode == "k1_nvfp4_k2_fp8":
+                from sglang.srt.layers.quantization.hb_1k_kernels import (
+                    quantize_nvfp4_mse_per_channel,
+                )
+
+                wd_q, wd_bs, wd_gs = quantize_nvfp4_mse_per_channel(w_down.data)
+                wf = w_up_perm.float()
+                amax = wf.abs().amax(dim=1).clamp(min=1e-12)
+                su_p = (amax / 448.0).contiguous()
+                wu_p = (
+                    (wf / su_p[:, None])
+                    .clamp(-448.0, 448.0)
+                    .to(torch.float8_e4m3fn)
+                    .contiguous()
+                )
+                self._hb_hc_pack = (
+                    "k1_nvfp4_k2_fp8",
+                    wd_q,
+                    wd_bs,
+                    wd_gs,
+                    wu_p,
+                    su_p,
+                )
+            scope = "mtp" if "mtp" in self._prefix.split(".") else "target"
+            if (scope, hb_mode) not in _HB_HC_LOGGED:
+                _HB_HC_LOGGED.add((scope, hb_mode))
+                logger.info(
+                    "[hb-1k-kernel] HC mix2 pack active: scope=%s mode=%s prefix=%s",
+                    scope,
+                    hb_mode,
+                    self._prefix,
+                )
+        else:
+            from sglang.srt.layers.hc_mix2_triton import quantize_hc_mix2_weights_fp8
+
+            self._mix2_fp8 = quantize_hc_mix2_weights_fp8(w_down.data, w_up.data)
+            self._mix2_up_permuted = False
+            if _HC_UP_PERM and self.hc_count > 1:
+                wd, sd, wu, su = self._mix2_fp8
+                lowrank = wu.shape[1]
+                wu_p = (
+                    wu.view(self.hc_count, self.hidden_size, lowrank)
+                    .permute(1, 0, 2)
+                    .contiguous()
+                    .view(self.hc_count * self.hidden_size, lowrank)
+                )
+                su_p = (
+                    su.view(self.hc_count, self.hidden_size)
+                    .permute(1, 0)
+                    .contiguous()
+                    .view(self.hc_count * self.hidden_size)
+                )
+                self._mix2_fp8 = (wd, sd, wu_p, su_p)
+                self._mix2_up_permuted = True
         if _HC_MIX2_FP8_DROP_BF16:
             empty = torch.empty(0, dtype=w_down.dtype, device=w_down.device)
             self.input_mix_weight_down.weight.data = empty
@@ -419,6 +561,8 @@ class GatedResidual(HyperConnectionBase):
 
     def _mix2_weights(self):
         """(w_down, w_up, s_down, s_up) for the three-kernel path."""
+        if self._hb_hc_pack is not None:
+            return self._hb_hc_pack[1], self._hb_hc_pack[1], None, None
         if self._mix2_fp8 is not None:
             wd, sd, wu, su = self._mix2_fp8
             return wd, wu, sd, su
@@ -438,7 +582,51 @@ class GatedResidual(HyperConnectionBase):
             )
         from sglang.srt.layers.hc_mix2_triton import dequantize_hc_mix2_weight
 
+        if self._hb_hc_pack is not None:
+            hb_mode = self._hb_hc_pack[0]
+            if hb_mode == "fp8_perm":
+                _, wd, sd, wu_p, su_p = self._hb_hc_pack
+                wd_bf16 = dequantize_hc_mix2_weight(wd, sd)
+                wu_p_bf16 = dequantize_hc_mix2_weight(wu_p, su_p)
+            elif hb_mode == "nvfp4_perm":
+                from sglang.srt.layers.quantization.hb_1k_kernels import (
+                    dequantize_nvfp4_bf16_anyk,
+                )
+
+                _, wd_q, wd_bs, wd_gs, wu_q, wu_bs, wu_gs = self._hb_hc_pack
+                wd_bf16 = dequantize_nvfp4_bf16_anyk(wd_q, wd_bs, wd_gs)
+                wu_p_bf16 = dequantize_nvfp4_bf16_anyk(wu_q, wu_bs, wu_gs)
+            else:
+                from sglang.srt.layers.quantization.hb_1k_kernels import (
+                    dequantize_nvfp4_bf16_anyk,
+                )
+
+                _, wd_q, wd_bs, wd_gs, wu_p, su_p = self._hb_hc_pack
+                wd_bf16 = dequantize_nvfp4_bf16_anyk(wd_q, wd_bs, wd_gs)
+                wu_p_bf16 = dequantize_hc_mix2_weight(wu_p, su_p)
+            wu_bf16 = (
+                wu_p_bf16.view(self.hidden_size, self.hc_count, -1)
+                .permute(1, 0, 2)
+                .contiguous()
+                .reshape(self.hc_count * self.hidden_size, -1)
+            )
+            return wd_bf16, wu_bf16
+
         wd, sd, wu, su = self._mix2_fp8
+        if getattr(self, "_mix2_up_permuted", False):
+            lowrank = wu.shape[1]
+            wu = (
+                wu.view(self.hidden_size, self.hc_count, lowrank)
+                .permute(1, 0, 2)
+                .contiguous()
+                .view(self.hc_count * self.hidden_size, lowrank)
+            )
+            su = (
+                su.view(self.hidden_size, self.hc_count)
+                .permute(1, 0)
+                .contiguous()
+                .view(self.hc_count * self.hidden_size)
+            )
         return dequantize_hc_mix2_weight(wd, sd), dequantize_hc_mix2_weight(wu, su)
 
     def _mix2_supported(self, hyper_input: torch.Tensor) -> bool:
@@ -447,10 +635,20 @@ class GatedResidual(HyperConnectionBase):
             and self.config.hc_per_branch_norm
             and not self._quantized_mix
             and hyper_input.dim() == 2
-            and 1 <= hyper_input.shape[0] <= 16
+            and 1 <= hyper_input.shape[0] <= _HC_MIX2_MAX_ROWS
             and hyper_input.shape[-1] == self.hc_count * self.hidden_size
         ):
             return False
+        if self._hb_hc_pack is not None:
+            return (
+                hyper_input.is_cuda
+                and hyper_input.dtype == torch.bfloat16
+                and hyper_input.is_contiguous()
+                and self.hc_norm.weight.is_cuda
+                and self.hc_norm.weight.device == hyper_input.device
+                and self.hc_norm.weight.dtype == torch.bfloat16
+                and self.hc_norm.weight.is_contiguous()
+            )
         from sglang.srt.layers.hc_mix2_triton import hc_norm_mix2_supported
 
         w_down, w_up, _, _ = self._mix2_weights()
@@ -492,6 +690,58 @@ class GatedResidual(HyperConnectionBase):
             for w in weights
         )
 
+    def _prefill_fused_ok(self, hyper_input: torch.Tensor) -> bool:
+        if hyper_input.dim() != 2 or hyper_input.shape[0] < 129:
+            return False
+        from sglang.srt.layers.hc_prefill_triton import hc_prefill_fused_mode
+        from sglang.srt.model_executor.runner import get_is_capture_mode
+
+        if hc_prefill_fused_mode() == "off" or get_is_capture_mode():
+            return False
+        return bool(
+            self.config.hc_per_branch_norm
+            and not self._quantized_mix
+            and not self._mix2_bf16_dropped
+            and hyper_input.is_cuda
+            and hyper_input.dtype == torch.bfloat16
+            and hyper_input.is_contiguous()
+            and hyper_input.shape[1] == self.hc_count * self.hidden_size
+            and self.hidden_size % 512 == 0
+            and self.input_mix_weight_down.weight.dtype == torch.bfloat16
+            and self.input_mix_weight_up.weight.dtype == torch.bfloat16
+            and not torch.cuda.is_current_stream_capturing()
+        )
+
+    def _get_prefill_w_down_inj(self) -> tuple[torch.Tensor, bool]:
+        packed = self._prefill_w_down_inj
+        if (
+            packed is not None
+            and hasattr(self, "block_inject_weight")
+            and packed.data_ptr() == self.input_mix_weight_down.weight.data_ptr()
+            and packed[
+                self.config.hc_lowrank : self.config.hc_lowrank + self.hc_count
+            ].data_ptr()
+            == self.block_inject_weight.weight.data_ptr()
+        ):
+            return packed, True
+        return self.input_mix_weight_down.weight, False
+
+    def _get_prefill_w_up_fp8(self):
+        from sglang.srt.layers.hc_prefill_triton import hc_prefill_fused_mode
+
+        if hc_prefill_fused_mode() != "fp8":
+            return None
+        if self._mix2_fp8 is not None:
+            _, _, wu_fp8, su = self._mix2_fp8
+            return wu_fp8, su, bool(getattr(self, "_mix2_up_permuted", False))
+        if self._hb_hc_pack is not None:
+            mode = self._hb_hc_pack[0]
+            if mode == "fp8_perm":
+                return self._hb_hc_pack[3], self._hb_hc_pack[4], True
+            if mode == "k1_nvfp4_k2_fp8":
+                return self._hb_hc_pack[4], self._hb_hc_pack[5], True
+        return None
+
     def mix(
         self,
         hyper_input: torch.Tensor,
@@ -507,14 +757,18 @@ class GatedResidual(HyperConnectionBase):
             )
             return mixed_input, (hyper_input, hyper_input)
 
-        if _HC_MIX2_FP8 and _HC_MIX2 and self._mix2_fp8 is None:
+        if _HC_MIX2_FP8 and _HC_MIX2 and self._mix2_fp8 is None and self._hb_hc_pack is None:
             self._maybe_build_mix2_fp8()
 
         if self._mix2_supported(hyper_input):
             from sglang.srt.layers.hc_mix2_triton import hc_norm_mix2
 
             w_down, w_up, s_down, s_up = self._mix2_weights()
-            if self._gate_early_ok(hyper_input) and getattr(self, "_gate_early", 0) == 1:
+            use_k1_gate = _HC_GATE_IN_K1 and self._hb_hc_pack is None
+            up_perm = bool(self._mix2_fp8 is not None and getattr(self, "_mix2_up_permuted", False))
+            if self._gate_early_ok(hyper_input) and (
+                getattr(self, "_gate_early", 0) == 1 or use_k1_gate
+            ):
                 mixed_input, hyper_input_normed, gate_partials = hc_norm_mix2(
                     hyper_input,
                     self.hc_norm.weight,
@@ -527,6 +781,9 @@ class GatedResidual(HyperConnectionBase):
                     s_down,
                     s_up,
                     inject_weight=self.block_inject_weight.weight.data,
+                    hb_pack=self._hb_hc_pack,
+                    gate_in_k1=use_k1_gate,
+                    w_up_permuted=up_perm,
                 )
                 if gate_partials is not None:
                     return mixed_input, (
@@ -548,6 +805,8 @@ class GatedResidual(HyperConnectionBase):
                 s_down,
                 s_up,
                 after_normed=side_gate,
+                hb_pack=self._hb_hc_pack,
+                w_up_permuted=up_perm,
             )
             if side_partials is not None:
                 return mixed_input, (hyper_input, hyper_input_normed, side_partials)
@@ -567,6 +826,25 @@ class GatedResidual(HyperConnectionBase):
                 self.hc_count,
                 self.hidden_size,
             )
+            return mixed_input, (hyper_input, hyper_input_normed)
+
+        if self._prefill_fused_ok(hyper_input):
+            from sglang.srt.layers.hc_prefill_triton import hc_mix_from_normed_prefill
+
+            hyper_input_normed = self.hc_norm(hyper_input)
+            w_di, has_inj = self._get_prefill_w_down_inj()
+            mixed_input, inj_gate = hc_mix_from_normed_prefill(
+                hyper_input_normed,
+                w_di,
+                self.input_mix_weight_up.weight,
+                self.config.hc_lowrank,
+                self.hc_count,
+                self.hidden_size,
+                has_inj=has_inj,
+                w_up_fp8=self._get_prefill_w_up_fp8(),
+            )
+            if inj_gate is not None:
+                return mixed_input, (hyper_input, hyper_input_normed, inj_gate)
             return mixed_input, (hyper_input, hyper_input_normed)
 
         if self.config.hc_per_branch_norm:
@@ -774,6 +1052,39 @@ class GatedResidual(HyperConnectionBase):
                 shared_gate=shared_gate,
             )
 
+        if (
+            gate_partials is not None
+            and gate_partials.dim() == 2
+            and block_output.is_cuda
+            and block_output.dtype == torch.bfloat16
+            and hyper_input.dtype == torch.bfloat16
+            and hyper_input.is_contiguous()
+            and block_output.is_contiguous()
+            and self.hidden_size % 512 == 0
+            and (
+                shared_output is None
+                or (
+                    shared_gate is not None
+                    and shared_output.shape == block_output.shape
+                    and shared_output.dtype == block_output.dtype
+                    and shared_output.is_contiguous()
+                )
+            )
+        ):
+            from sglang.srt.layers.hc_prefill_triton import (
+                hc_combine_apply_only_prefill,
+            )
+
+            return hc_combine_apply_only_prefill(
+                hyper_input,
+                block_output,
+                gate_partials,
+                self.hc_count,
+                self.hidden_size,
+                shared_output=shared_output,
+                shared_gate=shared_gate,
+            )
+
         if shared_output is not None:
             # No fused apply for this shape: reproduce the standalone epilogue.
             from sglang.kernels.ops.elementwise.elementwise import (
@@ -888,6 +1199,8 @@ class GatedResidual(HyperConnectionBase):
                 hc_norm_mix2,
             )
 
+            if _HC_MIX2_FP8 and _HC_MIX2 and next_hc._mix2_fp8 is None and next_hc._hb_hc_pack is None:
+                next_hc._maybe_build_mix2_fp8()
             w_down, w_up, s_down, s_up = next_hc._mix2_weights()
             if (
                 next_hc._mix2_supported(hyper_input)
@@ -904,7 +1217,19 @@ class GatedResidual(HyperConnectionBase):
                 # branch CTA that norms the row is the one that would have
                 # written it, so the apply launch and the residual round trip
                 # both go away.
-                side_gate, side_partials = next_hc._side_gate(hyper_input, gate_stream)
+                use_k1_gate = (
+                    _HC_GATE_IN_K1
+                    and next_hc._hb_hc_pack is None
+                    and next_hc._gate_early_ok(hyper_input)
+                )
+                up_perm = bool(
+                    next_hc._mix2_fp8 is not None
+                    and getattr(next_hc, "_mix2_up_permuted", False)
+                )
+                if use_k1_gate:
+                    side_gate, side_partials = None, None
+                else:
+                    side_gate, side_partials = next_hc._side_gate(hyper_input, gate_stream)
                 mixed, normed, next_partials, applied = hc_norm_mix2(
                     hyper_input,
                     next_hc.hc_norm.weight,
@@ -918,7 +1243,7 @@ class GatedResidual(HyperConnectionBase):
                     s_up,
                     inject_weight=(
                         next_hc.block_inject_weight.weight.data
-                        if next_hc._gate_early == 1
+                        if (next_hc._gate_early == 1 or use_k1_gate)
                         else None
                     ),
                     apply_inputs=(
@@ -932,6 +1257,9 @@ class GatedResidual(HyperConnectionBase):
                         )
                     ),
                     after_normed=side_gate,
+                    hb_pack=next_hc._hb_hc_pack,
+                    gate_in_k1=use_k1_gate,
+                    w_up_permuted=up_perm,
                 )
                 assert applied is not None
                 if side_partials is not None:
@@ -972,10 +1300,135 @@ class GatedResidual(HyperConnectionBase):
                 self.hidden_size,
             )
             return mixed, (new_residual, normed)
+        if (
+            gate_partials is not None
+            and gate_partials.dim() == 2
+            and shared_ok
+            and next_hc._prefill_fused_ok(hyper_input)
+            and self.hc_count == next_hc.hc_count
+            and self.hidden_size == next_hc.hidden_size
+            and block_output.shape == (hyper_input.shape[0], self.hidden_size)
+            and block_output.dtype == torch.bfloat16
+            and block_output.is_cuda
+            and block_output.is_contiguous()
+        ):
+            from sglang.srt.layers.hc_prefill_triton import (
+                hc_combine_apply_norm_prefill,
+                hc_mix_from_normed_prefill,
+            )
+
+            r_new, normed_new = hc_combine_apply_norm_prefill(
+                hyper_input,
+                block_output,
+                gate_partials,
+                next_hc.hc_norm.weight,
+                self.hc_count,
+                self.hidden_size,
+                next_hc.hc_norm.variance_epsilon,
+                shared_output=shared_output,
+                shared_gate=shared_gate,
+                inplace_r=True,
+            )
+            w_di, has_inj = next_hc._get_prefill_w_down_inj()
+            mixed, next_gate = hc_mix_from_normed_prefill(
+                normed_new,
+                w_di,
+                next_hc.input_mix_weight_up.weight,
+                next_hc.config.hc_lowrank,
+                next_hc.hc_count,
+                next_hc.hidden_size,
+                has_inj=has_inj,
+                w_up_fp8=next_hc._get_prefill_w_up_fp8(),
+            )
+            if next_gate is not None:
+                return mixed, (r_new, normed_new, next_gate)
+            return mixed, (r_new, normed_new)
         return next_hc.mix(
             self.combine(block_output, residuals, shared_output, shared_gate),
             gate_stream=gate_stream,
         )
+
+    def combine_then_final_mix(
+        self,
+        block_output: torch.Tensor,
+        residuals,
+        next_hc: "GatedResidual",
+        shared_output: Optional[torch.Tensor] = None,
+        shared_gate: Optional[torch.Tensor] = None,
+    ):
+        """Fuse the last layer's combine apply directly into final `hyper_connection_mixer` K0.
+
+        Returns ``(mixed, applied)`` where ``applied`` is bitwise-identical to
+        ``self.combine(...)`` (passed to MTP as ``hc_hidden_states``).
+        """
+        hyper_input = residuals[0]
+        gate_partials = residuals[2] if len(residuals) > 2 else None
+        shared_ok = shared_output is None or (
+            shared_gate is not None
+            and shared_output.shape == (hyper_input.shape[0], self.hidden_size)
+            and shared_output.dtype == hyper_input.dtype
+            and shared_output.is_cuda
+            and shared_output.is_contiguous()
+            and shared_gate.dtype == torch.float32
+            and shared_gate.is_contiguous()
+        )
+        if (
+            gate_partials is not None
+            and shared_ok
+            and getattr(self, "_layer_apply_fused", False)
+        ):
+            from sglang.srt.layers.hc_mix2_triton import (
+                hc_apply_norm_mix2_supported,
+                hc_norm_mix2,
+            )
+
+            if (
+                _HC_MIX2_FP8
+                and _HC_MIX2
+                and next_hc._mix2_fp8 is None
+                and next_hc._hb_hc_pack is None
+            ):
+                next_hc._maybe_build_mix2_fp8()
+            w_down, w_up, s_down, s_up = next_hc._mix2_weights()
+            if (
+                next_hc._mix2_supported(hyper_input)
+                and self.hc_count == next_hc.hc_count
+                and self.hidden_size == next_hc.hidden_size
+                and hc_apply_norm_mix2_supported(self.hidden_size, w_down)
+                and block_output.shape == (hyper_input.shape[0], self.hidden_size)
+                and block_output.dtype == hyper_input.dtype
+                and block_output.is_cuda
+                and block_output.is_contiguous()
+            ):
+                mixed, _normed, _next_partials, applied = hc_norm_mix2(
+                    hyper_input,
+                    next_hc.hc_norm.weight,
+                    next_hc.hc_norm.variance_epsilon,
+                    w_down,
+                    w_up,
+                    next_hc.hc_count,
+                    next_hc.hidden_size,
+                    None,
+                    s_down,
+                    s_up,
+                    inject_weight=None,
+                    apply_inputs=(
+                        (block_output, gate_partials)
+                        if shared_output is None
+                        else (
+                            block_output,
+                            gate_partials,
+                            shared_output,
+                            shared_gate,
+                        )
+                    ),
+                    hb_pack=next_hc._hb_hc_pack,
+                )
+                assert applied is not None
+                return mixed, applied
+        applied = self.combine(block_output, residuals, shared_output, shared_gate)
+        mixed, _ = next_hc.mix(applied)
+        return mixed, applied
 
 
 HYPERCONNECTION_CLASS_DICT = {

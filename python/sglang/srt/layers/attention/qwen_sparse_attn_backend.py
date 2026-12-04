@@ -46,6 +46,8 @@ from sglang.srt.layers.attention.qsa.sparse_attn import (
     qwen_sparse_valid_counts_triton,
     sparse_gqa_fwd_interface_triton,
     sparse_gqa_fwd_interface_triton_ck,
+    sparse_gqa_fwd_interface_triton_paged,
+    _qsa_prefill_opt_enabled,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.utils.common import print_warning_once
@@ -1651,13 +1653,39 @@ class QwenSparseAttnBackend(AttentionBackend):
         k_buffer = pool.get_key_buffer(layer.layer_id)
         v_buffer = pool.get_value_buffer(layer.layer_id)
         req_to_token = self.req_to_token_pool.req_to_token
-        if self._qsa_paged_prefill and k_buffer.dim() == 3 and v_buffer.dim() == 3:
+        sequence_lens_tensor = torch.tensor(
+            sequence_lens, dtype=torch.int32, device=q.device
+        )
+        if _qsa_prefill_opt_enabled() and not getattr(pool, "_packed_mxfp4_active", False):
+            if not getattr(self, "_hb_qsa_paged_logged", False):
+                self._hb_qsa_paged_logged = True
+                logger.info(
+                    "[hb-prefill-fast] QSA_PREFILL_PAGED active: total_q=%d max_seq=%d",
+                    q.shape[0], max(sequence_lens, default=0),
+                )
+            output = sparse_gqa_fwd_interface_triton_paged(
+                q.contiguous(),
+                k_buffer,
+                v_buffer,
+                topk_indices,
+                req_to_token,
+                forward_batch.req_pool_indices.to(dtype=torch.int32),
+                cu_seqlens_q,
+                sequence_lens_tensor,
+                layer.scaling,
+                max_q=max(extend_lens, default=0),
+            )
+            return self._pad_extend_output(output, num_output_rows)
+
+        if (
+            self._qsa_paged_prefill
+            and k_buffer.dim() == 3
+            and v_buffer.dim() == 3
+            and not getattr(pool, "_packed_mxfp4_active", False)
+        ):
             # SGLANG_QSA_PAGED_PREFILL: the kernel resolves each request's
             # logical top-k positions through its req_to_token row and reads
             # the pool in place; no full-context K/V copy, bitwise identical.
-            sequence_lens_tensor = torch.tensor(
-                sequence_lens, dtype=torch.int32, device=q.device
-            )
             output = sparse_gqa_fwd_interface_triton_ck(
                 q.contiguous(),
                 k_buffer,
@@ -1684,9 +1712,6 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
             for i in range(len(sequence_lens))
         ]
-        sequence_lens_tensor = torch.tensor(
-            sequence_lens, dtype=torch.int32, device=q.device
-        )
         cu_seqlens_k = F.pad(sequence_lens_tensor.cumsum(0), (1, 0)).contiguous()
         if getattr(pool, "_packed_mxfp4_active", False):
             from sglang.srt.layers.attention.qsa.packed_mxfp4 import unpack_mxfp4_flat
@@ -1873,6 +1898,9 @@ class QwenSparseAttnBackend(AttentionBackend):
                 head_dim=k_buffer.shape[2],
                 device=q.device,
             )
+        from sglang.srt.speculative.vt_kernels import dense_verify_lengths
+
+        vt_lens = dense_verify_lengths(forward_batch, q.shape[0], q.device)
         output = qsa_decode_attention(
             q=q,
             k_buffer=k_buffer,
@@ -1893,6 +1921,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 not self.should_reuse_mtp_sparse_indices(forward_batch)
                 or self._mtp_shared_sparse_indices.shared_tail_prefix
             ),
+            vt_lens=vt_lens,
         )
         return output.reshape(q.shape[0], -1)
 

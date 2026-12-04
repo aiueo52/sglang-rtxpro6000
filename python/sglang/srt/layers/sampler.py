@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 import logging
 from functools import partial
 from typing import Callable, Dict, List, Optional, Tuple
@@ -684,7 +686,10 @@ def top_k_top_p_min_p_sampling_from_logits_ascend(
     return batch_next_token_ids.view(-1)
 
 
-@torch.compile(dynamic=True, disable=is_npu())
+from sglang.srt.utils.lazy_compile import lazy_torch_compile as _lazy_torch_compile
+
+
+@_lazy_torch_compile(dynamic=True, disable=is_npu())
 def multinomial_with_seed(
     logprobs: torch.Tensor, seed: torch.Tensor, positions: torch.Tensor
 ) -> torch.Tensor:

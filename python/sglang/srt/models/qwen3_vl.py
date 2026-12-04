@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 # Copyright 2025 Qwen Team
 # Copyright 2025 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -81,7 +83,6 @@ from sglang.srt.utils import (
     is_npu,
     round_up,
 )
-from sglang.srt.utils.hf_transformers_utils import get_processor
 
 _is_npu = is_npu()
 graph_runners_dict = defaultdict(lambda: ViTCudaGraphRunner)
@@ -1130,7 +1131,11 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
         return x, cu_seqlens, rotary_pos_emb_cos, rotary_pos_emb_sin
 
 
-cached_get_processor = lru_cache(get_processor)
+@lru_cache()
+def cached_get_processor(*args, **kwargs):
+    from sglang.srt.utils.hf_transformers_utils import get_processor
+
+    return get_processor(*args, **kwargs)
 
 
 class Qwen3LLMModel(Qwen3Model):

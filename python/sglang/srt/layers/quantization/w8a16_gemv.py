@@ -30,6 +30,7 @@ that holds for the decode path, which issues every linear on one stream.
 """
 
 import functools
+import logging
 import os
 from typing import Optional
 
@@ -39,9 +40,15 @@ import triton.language as tl
 
 from sglang.kernels.triton_pdl import PDL, pdl_trigger, pdl_wait
 
+logger = logging.getLogger(__name__)
+
 
 def _env_flag(name: str, default: str = "0") -> bool:
     return os.environ.get(name, default).lower() in ("1", "true", "yes", "on")
+
+
+_W8A16_SM120_V2 = _env_flag("SGLANG_W8A16_SM120_V2", "1")
+_LOGGED_W8A16_V2 = False
 
 
 #: When a two-destination store's column split does not land on a BLOCK_N tile
@@ -65,8 +72,8 @@ def _env_flag(name: str, default: str = "0") -> bool:
 BA_SPLIT_GRID = _env_flag("SGLANG_GEMV_BA_SPLIT_GRID")
 
 W8A16_GEMV_MAX_M = int(os.environ.get("SGLANG_FP8_W8A16_GEMV_MAX_M", "16"))
-if W8A16_GEMV_MAX_M > 32:
-    raise ValueError("SGLANG_FP8_W8A16_GEMV_MAX_M must be <= 32")
+if W8A16_GEMV_MAX_M > 64:
+    raise ValueError("SGLANG_FP8_W8A16_GEMV_MAX_M must be <= 64")
 
 
 def _m_limit() -> int:
@@ -78,7 +85,7 @@ def _m_limit() -> int:
 
 def _m_pad(M: int, use_dot: bool) -> int:
     # Preserve the existing M=1 dot plans as well as the broadcast plans.
-    return 32 if M > 16 else (16 if (use_dot or M > 1) else 1)
+    return 64 if M > 32 else (32 if M > 16 else (16 if (use_dot or M > 1) else 1))
 
 
 @triton.jit
@@ -184,6 +191,7 @@ def _w8a16_gemv_kernel(
     SEG_NB0: tl.constexpr = 0,
     NORM_G: tl.constexpr = 0,
     NORM_SIGMOID: tl.constexpr = False,
+    EVICT_FIRST: tl.constexpr = False,
 ):
     pid_n = tl.program_id(0)
     pid_k = tl.program_id(1)
@@ -221,15 +229,27 @@ def _w8a16_gemv_kernel(
         if W_KN:
             wp = w_ptr + kk[:, None] * stride_wk + offs_n[None, :] * stride_wn
             if EVEN_K:
-                w = tl.load(wp, mask=n_mask[None, :], other=0.0)
+                if EVICT_FIRST:
+                    w = tl.load(wp, mask=n_mask[None, :], other=0.0, eviction_policy="evict_first")
+                else:
+                    w = tl.load(wp, mask=n_mask[None, :], other=0.0)
             else:
-                w = tl.load(wp, mask=k_mask[:, None] & n_mask[None, :], other=0.0)
+                if EVICT_FIRST:
+                    w = tl.load(wp, mask=k_mask[:, None] & n_mask[None, :], other=0.0, eviction_policy="evict_first")
+                else:
+                    w = tl.load(wp, mask=k_mask[:, None] & n_mask[None, :], other=0.0)
         else:
             wp = w_ptr + offs_n[:, None] * stride_wn + kk[None, :] * stride_wk
             if EVEN_K:
-                w = tl.load(wp, mask=n_mask[:, None], other=0.0)
+                if EVICT_FIRST:
+                    w = tl.load(wp, mask=n_mask[:, None], other=0.0, eviction_policy="evict_first")
+                else:
+                    w = tl.load(wp, mask=n_mask[:, None], other=0.0)
             else:
-                w = tl.load(wp, mask=n_mask[:, None] & k_mask[None, :], other=0.0)
+                if EVICT_FIRST:
+                    w = tl.load(wp, mask=n_mask[:, None] & k_mask[None, :], other=0.0, eviction_policy="evict_first")
+                else:
+                    w = tl.load(wp, mask=n_mask[:, None] & k_mask[None, :], other=0.0)
         if USE_DOT:
             xp = x_ptr + offs_m[:, None] * stride_xm + kk[None, :] * stride_xk
             if EVEN_K:
@@ -424,7 +444,11 @@ def _num_sms(device) -> int:
 
 
 def _m_bucket(M: int) -> int:
-    return 1 if M == 1 else (4 if M <= 4 else (16 if M <= 16 else 32))
+    if _W8A16_SM120_V2:
+        return (
+            1 if M == 1 else (4 if M <= 4 else (8 if M <= 8 else (16 if M <= 16 else (32 if M <= 32 else 64))))
+        )
+    return 1 if M == 1 else (4 if M <= 4 else (16 if M <= 16 else (32 if M <= 32 else 64)))
 
 
 # Measured on RTX PRO 6000 Blackwell Max-Q (sm_120, 188 SMs) with
@@ -479,6 +503,15 @@ _BY_SHAPE_M32 = {
     (1, False, 2560, 640): (16, 128, 1, True, None, 4, 3),  # shared-expert down, 3.7 vs 5.3 us
     (1, False, 1280, 2560): (16, 128, 4, True, None, 4, 3),  # shared gate_up, 5.8 vs 8.0 us
 }
+_BY_SHAPE_M64 = {
+    # Small-N shapes at M=48..64 (c=16 draft=3/4) where cuBLAS under-fills 188 SMs.
+    # Swept 2026-12-01 (L2-busting CUDA graph): out_proj 31.6->21.6us, gate_up 19.7->6.4us, down 7.5->4.5us.
+    (1, False, 2560, 6144): (32, 256, 2, True, None, 4, 3),
+    (1, False, 1280, 2560): (32, 128, 4, True, None, 4, 3),
+    (1, False, 2560, 640): (16, 128, 1, True, None, 8, 3),
+    (2, False, 96, 2560): (32, 512, 1, True, None, 4, 3),
+    (2, False, 512, 2560): (32, 128, 4, True, None, 4, 3),
+}
 _BY_SHAPE_M1 = {
     # USE_DOT False (the broadcast path, M_PAD 1) is only legal at M == 1.
     (1, False, 2560, 640): (16, 256, 3, False, None, 4, 3),  # shared-expert down, 1.20x
@@ -499,10 +532,42 @@ def _expand(table, buckets):
     }
 
 
-_TUNED = _expand(_BY_SHAPE, (1, 4, 16))
-_TUNED.update(_expand(_BY_SHAPE_M16, (16,)))
+_TUNED = _expand(_BY_SHAPE, (1, 4, 8, 16))
+_TUNED.update(_expand(_BY_SHAPE_M16, (8, 16)))
 _TUNED.update(_expand(_BY_SHAPE_M1, (1,)))
 _TUNED.update(_expand(_BY_SHAPE_M32, (32,)))
+_TUNED.update(_expand(_BY_SHAPE_M64, (64,)))
+
+# SM120 v2 cold-L2 sweep overrides (hb-normal-exact R1+R2, verified <=1 ULP / 0 ULP):
+#   - qkvz M=4,8: (32,128,1,4w,4s); M=16: (32,256,1,4w,3s) (0 ULP, -0.7us x 36)
+#   - attn_qkv M=4,8: (32,128,1,4w,4s) (0 ULP, -0.24us x 12)
+#   - o_proj M=4,8,16: (32,128,4,4w,4s) (320 CTAs vs 480, -0.15us, <=1 ULP)
+#   - shared_gate_up M=4,8,16: (32,128,4,4w,4s) (160 CTAs vs 800, -0.6us x 49)
+#   - shared_down M=4: keeps baseline (32,128,5,4w,3s) (4.0us vs 5.2us in W4 server!)
+#   - lm_head M=4,8,16: (64,256,1,8w,3s) (0 ULP, -3.0us)
+#   - QSA index_qk_proj [640,2560] bf16 M=4,8,16: (16,128,4,2w,4s)
+if _W8A16_SM120_V2:
+    _TUNED.update(
+        {
+            (1, False, 4, 16384, 2560): (32, 128, 1, True, None, 4, 4),
+            (1, False, 8, 16384, 2560): (32, 128, 1, True, None, 4, 4),
+            (1, False, 16, 16384, 2560): (32, 256, 1, True, None, 4, 3),
+            (1, False, 4, 13312, 2560): (32, 128, 1, True, None, 4, 4),
+            (1, False, 8, 13312, 2560): (32, 128, 1, True, None, 4, 4),
+            (1, False, 4, 2560, 6144): (32, 128, 4, True, None, 4, 4),
+            (1, False, 8, 2560, 6144): (32, 128, 4, True, None, 4, 4),
+            (1, False, 16, 2560, 6144): (32, 128, 4, True, None, 4, 4),
+            (1, False, 4, 1280, 2560): (32, 128, 4, True, None, 4, 4),
+            (1, False, 8, 1280, 2560): (32, 128, 4, True, None, 4, 4),
+            (1, False, 16, 1280, 2560): (32, 128, 4, True, None, 4, 4),
+            (1, False, 4, 248320, 2560): (64, 256, 1, True, None, 8, 3),
+            (1, False, 8, 248320, 2560): (64, 256, 1, True, None, 8, 3),
+            (1, False, 16, 248320, 2560): (64, 256, 1, True, None, 8, 3),
+            (2, False, 4, 640, 2560): (16, 128, 4, True, None, 2, 4),
+            (2, False, 8, 640, 2560): (16, 128, 4, True, None, 2, 4),
+            (2, False, 16, 640, 2560): (16, 128, 4, True, None, 2, 4),
+        }
+    )
 
 
 def _prev_pow2(v: int) -> int:
@@ -520,7 +585,7 @@ def _plan(M: int, N: int, K: int, contig_n: bool, w_bytes: int, sms: int):
         # full with, since 32 fp8 columns is only one 32 B sector per k. Untuned:
         # no caller produces this layout.
         block_n = 128 if N >= 2048 else (64 if N >= 512 else 32)
-        if _m_bucket(M) == 32:
+        if _m_bucket(M) >= 32:
             return _fit(M, N, (min(block_n, 64), 128, 1, True, None, 4, 2))
         return _fit(M, N, (block_n, 128, 1, True, None, 8, 3))
     # [N, K] contiguous. When N alone fills the machine, a long BLOCK_K keeps more
@@ -530,7 +595,7 @@ def _plan(M: int, N: int, K: int, contig_n: bool, w_bytes: int, sms: int):
     if triton.cdiv(N, 128) * 2 >= sms and _m_bucket(M) != 4:
         if M == 1:
             return (32, 256, 1, False, None, 4, 3)
-        if _m_bucket(M) == 32:
+        if _m_bucket(M) >= 32:
             # sm_120 has 99 KiB of shared memory. Avoid the wide 128x256,
             # three-stage fallback: conservatively count bf16 dot operands,
             # 2 stages * (32 + 64) * 128 * 2 B = 48 KiB (80 KiB for
@@ -596,6 +661,12 @@ def _launch(x, w, s, y, M, N, K, per_channel, cfg, y2=None, split_n=0, norm=None
     z, nw, norm_g, norm_eps, norm_sigmoid = (x, x, 0, 0.0, False)
     if norm is not None:
         z, nw, norm_g, norm_eps, norm_sigmoid = norm
+    evict_first = bool(_W8A16_SM120_V2 and (N * K * w.element_size() >= 16_000_000))
+    if _W8A16_SM120_V2:
+        global _LOGGED_W8A16_V2
+        if not _LOGGED_W8A16_V2 and not torch.cuda.is_current_stream_capturing():
+            _LOGGED_W8A16_V2 = True
+            logger.info("[hb-normal-exact] W8A16 SM120 v2 tiles + evict_first active")
     _w8a16_gemv_kernel[(n_blocks, splits)](
         x,
         w,
@@ -631,6 +702,7 @@ def _launch(x, w, s, y, M, N, K, per_channel, cfg, y2=None, split_n=0, norm=None
         SEG_NB0=seg_nb0,
         NORM_G=norm_g,
         NORM_SIGMOID=norm_sigmoid,
+        EVICT_FIRST=evict_first,
         launch_pdl=PDL,
         num_warps=num_warps,
         num_stages=num_stages,
@@ -764,7 +836,9 @@ NORM_INTO_GEMV = _env_flag("SGLANG_NORM_INTO_GEMV")
 # (W16) kernels per step disappear.
 _FUSED_NORM_BY_SHAPE = {
     (4, 2560, 6144, 128): (64, 128, 4, True, None, 8, 4),
-    (16, 2560, 6144, 128): (64, 128, 4, True, None, 8, 3),
+    (8, 2560, 6144, 128): (64, 128, 4, True, None, 8, 4 if _W8A16_SM120_V2 else 3),
+    (16, 2560, 6144, 128): (64, 128, 4, True, None, 8, 4 if _W8A16_SM120_V2 else 3),
+    (64, 2560, 6144, 128): (32, 128, 4, True, None, 4, 3),
 }
 
 
@@ -955,6 +1029,129 @@ def _bf16_gemv_rows_kernel(
     )
 
 
+@triton.jit
+def _bf16_gemv_rows_tiled8_kernel(
+    x_ptr,
+    w_ptr,
+    y_ptr,
+    rows,
+    N,
+    K,
+    stride_xm,
+    stride_xk,
+    stride_wn,
+    stride_wk,
+    stride_ym,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    SPLITS: tl.constexpr,
+    EVEN_K: tl.constexpr,
+):
+    """Exact M=1 split-K row projector: tiles 8 rows per CTA to reuse each w
+    tile 8x from registers/L2 with zero split-K workspace, zero atomics, and
+    low register pressure (runtime s loop + one xv live at a time), preserving
+    the exact [BLOCK_N, BLOCK_K] tl.sum and s=0..SPLITS-1 summation order."""
+    pid_n = tl.program_id(0)
+    row0 = tl.program_id(1).to(tl.int64) * 8
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_k = tl.arange(0, BLOCK_K)
+    n_mask = offs_n < N
+
+    r0_ok = row0 < rows
+    r1_ok = (row0 + 1) < rows
+    r2_ok = (row0 + 2) < rows
+    r3_ok = (row0 + 3) < rows
+    r4_ok = (row0 + 4) < rows
+    r5_ok = (row0 + 5) < rows
+    r6_ok = (row0 + 6) < rows
+    r7_ok = (row0 + 7) < rows
+
+    x0_ptr = x_ptr + row0 * stride_xm
+    x1_ptr = x_ptr + (row0 + 1) * stride_xm
+    x2_ptr = x_ptr + (row0 + 2) * stride_xm
+    x3_ptr = x_ptr + (row0 + 3) * stride_xm
+    x4_ptr = x_ptr + (row0 + 4) * stride_xm
+    x5_ptr = x_ptr + (row0 + 5) * stride_xm
+    x6_ptr = x_ptr + (row0 + 6) * stride_xm
+    x7_ptr = x_ptr + (row0 + 7) * stride_xm
+
+    tot0 = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    tot1 = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    tot2 = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    tot3 = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    tot4 = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    tot5 = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    tot6 = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    tot7 = tl.zeros((BLOCK_N,), dtype=tl.float32)
+
+    for s in range(SPLITS):
+        acc0 = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        acc1 = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        acc2 = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        acc3 = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        acc4 = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        acc5 = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        acc6 = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        acc7 = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        for k0 in range(s * BLOCK_K, K, SPLITS * BLOCK_K):
+            kk = k0 + offs_k
+            wp = w_ptr + offs_n[:, None] * stride_wn + kk[None, :] * stride_wk
+            if EVEN_K:
+                w = tl.load(wp, mask=n_mask[:, None], other=0.0).to(tl.float32)
+                xv = tl.load(x0_ptr + kk * stride_xk, mask=r0_ok, other=0.0).to(tl.float32)
+                acc0 += tl.sum(w * xv[None, :], axis=1)
+                xv = tl.load(x1_ptr + kk * stride_xk, mask=r1_ok, other=0.0).to(tl.float32)
+                acc1 += tl.sum(w * xv[None, :], axis=1)
+                xv = tl.load(x2_ptr + kk * stride_xk, mask=r2_ok, other=0.0).to(tl.float32)
+                acc2 += tl.sum(w * xv[None, :], axis=1)
+                xv = tl.load(x3_ptr + kk * stride_xk, mask=r3_ok, other=0.0).to(tl.float32)
+                acc3 += tl.sum(w * xv[None, :], axis=1)
+                xv = tl.load(x4_ptr + kk * stride_xk, mask=r4_ok, other=0.0).to(tl.float32)
+                acc4 += tl.sum(w * xv[None, :], axis=1)
+                xv = tl.load(x5_ptr + kk * stride_xk, mask=r5_ok, other=0.0).to(tl.float32)
+                acc5 += tl.sum(w * xv[None, :], axis=1)
+                xv = tl.load(x6_ptr + kk * stride_xk, mask=r6_ok, other=0.0).to(tl.float32)
+                acc6 += tl.sum(w * xv[None, :], axis=1)
+                xv = tl.load(x7_ptr + kk * stride_xk, mask=r7_ok, other=0.0).to(tl.float32)
+                acc7 += tl.sum(w * xv[None, :], axis=1)
+            else:
+                k_mask = kk < K
+                w = tl.load(wp, mask=n_mask[:, None] & k_mask[None, :], other=0.0).to(tl.float32)
+                xv = tl.load(x0_ptr + kk * stride_xk, mask=r0_ok & k_mask, other=0.0).to(tl.float32)
+                acc0 += tl.sum(w * xv[None, :], axis=1)
+                xv = tl.load(x1_ptr + kk * stride_xk, mask=r1_ok & k_mask, other=0.0).to(tl.float32)
+                acc1 += tl.sum(w * xv[None, :], axis=1)
+                xv = tl.load(x2_ptr + kk * stride_xk, mask=r2_ok & k_mask, other=0.0).to(tl.float32)
+                acc2 += tl.sum(w * xv[None, :], axis=1)
+                xv = tl.load(x3_ptr + kk * stride_xk, mask=r3_ok & k_mask, other=0.0).to(tl.float32)
+                acc3 += tl.sum(w * xv[None, :], axis=1)
+                xv = tl.load(x4_ptr + kk * stride_xk, mask=r4_ok & k_mask, other=0.0).to(tl.float32)
+                acc4 += tl.sum(w * xv[None, :], axis=1)
+                xv = tl.load(x5_ptr + kk * stride_xk, mask=r5_ok & k_mask, other=0.0).to(tl.float32)
+                acc5 += tl.sum(w * xv[None, :], axis=1)
+                xv = tl.load(x6_ptr + kk * stride_xk, mask=r6_ok & k_mask, other=0.0).to(tl.float32)
+                acc6 += tl.sum(w * xv[None, :], axis=1)
+                xv = tl.load(x7_ptr + kk * stride_xk, mask=r7_ok & k_mask, other=0.0).to(tl.float32)
+                acc7 += tl.sum(w * xv[None, :], axis=1)
+        tot0 += acc0
+        tot1 += acc1
+        tot2 += acc2
+        tot3 += acc3
+        tot4 += acc4
+        tot5 += acc5
+        tot6 += acc6
+        tot7 += acc7
+
+    tl.store(y_ptr + row0 * stride_ym + offs_n, tot0.to(tl.bfloat16), mask=r0_ok & n_mask)
+    tl.store(y_ptr + (row0 + 1) * stride_ym + offs_n, tot1.to(tl.bfloat16), mask=r1_ok & n_mask)
+    tl.store(y_ptr + (row0 + 2) * stride_ym + offs_n, tot2.to(tl.bfloat16), mask=r2_ok & n_mask)
+    tl.store(y_ptr + (row0 + 3) * stride_ym + offs_n, tot3.to(tl.bfloat16), mask=r3_ok & n_mask)
+    tl.store(y_ptr + (row0 + 4) * stride_ym + offs_n, tot4.to(tl.bfloat16), mask=r4_ok & n_mask)
+    tl.store(y_ptr + (row0 + 5) * stride_ym + offs_n, tot5.to(tl.bfloat16), mask=r5_ok & n_mask)
+    tl.store(y_ptr + (row0 + 6) * stride_ym + offs_n, tot6.to(tl.bfloat16), mask=r6_ok & n_mask)
+    tl.store(y_ptr + (row0 + 7) * stride_ym + offs_n, tot7.to(tl.bfloat16), mask=r7_ok & n_mask)
+
+
 def bf16_gemv_rows(
     x: torch.Tensor, w: torch.Tensor, out: Optional[torch.Tensor] = None
 ) -> torch.Tensor:
@@ -974,8 +1171,42 @@ def bf16_gemv_rows(
     block_n, block_k, splits, use_dot, w_kn, warps, stages = _plan(
         1, N, K, contig_n, w.element_size(), _num_sms(x.device)
     )
-    m_pad = _m_pad(1, use_dot)
+    resolved_w_kn = contig_n if w_kn is None else w_kn
     n_blocks = triton.cdiv(N, block_n)
+
+    if (
+        not use_dot
+        and not resolved_w_kn
+        and rows >= 16
+        and os.getenv("SGLANG_BF16_GEMV_ROWS_TILED", "1") != "0"
+    ):
+        # Grid.y limit is 65535 -> up to 524,280 rows per single launch.
+        max_rows_launch = 65535 * 8
+        for lo in range(0, rows, max_rows_launch):
+            hi = min(lo + max_rows_launch, rows)
+            n_r = hi - lo
+            _bf16_gemv_rows_tiled8_kernel[(n_blocks, triton.cdiv(n_r, 8))](
+                x[lo:hi],
+                w,
+                y[lo:hi],
+                n_r,
+                N,
+                K,
+                x.stride(0),
+                x.stride(1),
+                w.stride(0),
+                w.stride(1),
+                y.stride(0),
+                BLOCK_N=block_n,
+                BLOCK_K=block_k,
+                SPLITS=splits,
+                EVEN_K=K % block_k == 0,
+                num_warps=warps,
+                num_stages=1,
+            )
+        return y
+
+    m_pad = _m_pad(1, use_dot)
     chunk = min(rows, 65535)  # CUDA grid.z limit
     if splits == 1:
         # Triton type-checks the callee's split-K branch past its early return.

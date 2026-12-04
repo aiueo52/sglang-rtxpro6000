@@ -760,6 +760,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
                         )
                     self._conv_out_persist[layer.layer_id] = pbuf
                 _conv_out_arg = pbuf[:batch_size].transpose(1, 2)
+            from sglang.srt.speculative.vt_kernels import dense_verify_lengths
+
+            vt_lens = dense_verify_lengths(
+                forward_batch, seq_len, mixed_qkv_reshaped.device
+            )
             mixed_qkv_processed = causal_conv1d_update(
                 mixed_qkv_reshaped,
                 conv_states,
@@ -773,6 +778,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 retrieve_next_sibling=retrieve_next_sibling,
                 retrieve_parent_token=retrieve_parent_token,
                 out=_conv_out_arg,
+                vt_lens=vt_lens,
             )
             mixed_qkv = mixed_qkv_processed.transpose(1, 2).view(seq_len, -1)
         else:

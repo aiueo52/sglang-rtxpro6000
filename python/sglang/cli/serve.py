@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 # SPDX-License-Identifier: Apache-2.0
 
 import argparse
@@ -12,10 +14,17 @@ from sglang.cli.serve_backends import (
     ServeRequest,
 )
 from sglang.cli.utils import get_is_diffusion_model, get_model_path, try_get_model_path
-from sglang.srt.utils import kill_process_tree
-from sglang.srt.utils.common import suppress_noisy_warnings
 
-suppress_noisy_warnings()
+if os.getenv("SGLANG_FAST_FRONT") != "1":
+    from sglang.srt.utils import kill_process_tree
+    from sglang.srt.utils.common import suppress_noisy_warnings
+
+    suppress_noisy_warnings()
+else:
+    def kill_process_tree(*args, **kwargs):
+        from sglang.srt.utils import kill_process_tree as _kill_process_tree
+
+        return _kill_process_tree(*args, **kwargs)
 
 logger = logging.getLogger(__name__)
 

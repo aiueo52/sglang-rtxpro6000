@@ -41,7 +41,9 @@ from sglang.srt.layers.moe.token_dispatcher.standard import (
 )
 from sglang.srt.layers.quantization.w4a16_nvfp4_gemv import (
     _FP4_TRICK,
+    NVFP4_GEMV_PTX,
     _unpack_dequant,
+    _unpack_dequant_ptx,
 )
 
 if TYPE_CHECKING:
@@ -138,6 +140,7 @@ def _draft_moe_up_gate_kernel(
     BN: tl.constexpr,
     BK: tl.constexpr,
     USE_PDL: tl.constexpr,
+    USE_PTX: tl.constexpr = False,
 ):
     pid_n = tl.program_id(0)
     r = tl.program_id(1)
@@ -157,13 +160,21 @@ def _draft_moe_up_gate_kernel(
         acc_gate = tl.zeros((BN,), tl.float32)
         for k0 in range(0, H, BK):
             xv = tl.load(x_ptr + k0 + tl.arange(0, BK)).to(tl.float32)
-            w_up = _unpack_dequant(tl.load(q_up + (k0 // 2 + offs_kb)[None, :]), BN, KB)
-            w_gate = _unpack_dequant(tl.load(q_gate + (k0 // 2 + offs_kb)[None, :]), BN, KB)
+            qb_up = tl.load(q_up + (k0 // 2 + offs_kb)[None, :])
+            qb_gate = tl.load(q_gate + (k0 // 2 + offs_kb)[None, :])
+            if USE_PTX:
+                w_up = _unpack_dequant_ptx(qb_up, BN, KB)
+                w_gate = _unpack_dequant_ptx(qb_gate, BN, KB)
+            else:
+                w_up = _unpack_dequant(qb_up, BN, KB)
+                w_gate = _unpack_dequant(qb_gate, BN, KB)
             w_up = w_up * _swizzled_scales(sf_up, sf_rows, k0 // 16, BN, BK)
             w_gate = w_gate * _swizzled_scales(sf_gate, sf_rows, k0 // 16, BN, BK)
             acc_up += tl.sum(w_up.to(tl.float32) * xv[None, :], axis=1)
             acc_gate += tl.sum(w_gate.to(tl.float32) * xv[None, :], axis=1)
-        g = tl.load(g_ptr + e * g_stride) * _FP4_TRICK
+        g = tl.load(g_ptr + e * g_stride)
+        if not USE_PTX:
+            g = g * _FP4_TRICK
         up = acc_up * g
         gate = acc_gate * g
         act = gate / (1.0 + tl.exp(-gate)) * up
@@ -190,6 +201,7 @@ def _draft_moe_down_kernel(
     BK: tl.constexpr,
     S2: tl.constexpr,
     USE_PDL: tl.constexpr,
+    USE_PTX: tl.constexpr = False,
 ):
     pid_n = tl.program_id(0)
     pid_s = tl.program_id(1)
@@ -208,10 +220,16 @@ def _draft_moe_down_kernel(
             part = tl.zeros((BN,), tl.float32)
             for k0 in range(0, I, BK):
                 av = tl.load(act_ptr + r * I + k0 + tl.arange(0, BK)).to(tl.float32)
-                w = _unpack_dequant(tl.load(q + (k0 // 2 + offs_kb)[None, :]), BN, KB)
+                qb = tl.load(q + (k0 // 2 + offs_kb)[None, :])
+                if USE_PTX:
+                    w = _unpack_dequant_ptx(qb, BN, KB)
+                else:
+                    w = _unpack_dequant(qb, BN, KB)
                 w = w * _swizzled_scales(sf, sf_rows, k0 // 16, BN, BK)
                 part += tl.sum(w.to(tl.float32) * av[None, :], axis=1)
-            scale = tl.load(g_ptr + e * g_stride) * _FP4_TRICK
+            scale = tl.load(g_ptr + e * g_stride)
+            if not USE_PTX:
+                scale = scale * _FP4_TRICK
             acc += part * (scale * tl.load(w_ptr + r).to(tl.float32))
 
     if S2 == 1:
@@ -303,6 +321,7 @@ def draft_moe_gemv(
         BN=cfg.block_n1,
         BK=cfg.block_k1,
         USE_PDL=PDL,
+        USE_PTX=NVFP4_GEMV_PTX,
         launch_pdl=PDL,
         num_warps=cfg.warps1,
         num_stages=cfg.stages1,
@@ -325,6 +344,7 @@ def draft_moe_gemv(
         BK=cfg.block_k2,
         S2=cfg.splits2,
         USE_PDL=PDL,
+        USE_PTX=NVFP4_GEMV_PTX,
         launch_pdl=PDL,
         num_warps=cfg.warps2,
         num_stages=cfg.stages2,

@@ -2203,19 +2203,36 @@ def _execute_server_warmup(server_args: ServerArgs):
     ssl_verify = server_args.ssl_verify()
 
     # Wait until the server is launched
+    _prof = os.getenv("SGLANG_FRONT_TIMING") == "1"
+    _t_w0 = time.perf_counter()
     success = False
-    for _ in range(120):
-        time.sleep(1)
-        try:
-            res = requests.get(
-                url + "/model_info", timeout=5, headers=headers, verify=ssl_verify
-            )
-            assert res.status_code == 200, f"{res=}, {res.text=}"
-            success = True
-            break
-        except (AssertionError, requests.exceptions.RequestException):
-            last_traceback = get_exception_traceback()
-            pass
+    if os.getenv("SGLANG_FAST_FRONT") == "1":
+        _deadline = _t_w0 + 120.0
+        while time.perf_counter() < _deadline:
+            try:
+                res = requests.get(
+                    url + "/model_info", timeout=5, headers=headers, verify=ssl_verify
+                )
+                assert res.status_code == 200, f"{res=}, {res.text=}"
+                success = True
+                break
+            except (AssertionError, requests.exceptions.RequestException):
+                last_traceback = get_exception_traceback()
+                time.sleep(0.02)
+    else:
+        for _ in range(120):
+            time.sleep(1)
+            try:
+                res = requests.get(
+                    url + "/model_info", timeout=5, headers=headers, verify=ssl_verify
+                )
+                assert res.status_code == 200, f"{res=}, {res.text=}"
+                success = True
+                break
+            except (AssertionError, requests.exceptions.RequestException):
+                last_traceback = get_exception_traceback()
+                pass
+    _t_w1 = time.perf_counter()
 
     if not success:
         logger.error(f"Initialization failed. warmup error: {last_traceback}")
@@ -2227,11 +2244,16 @@ def _execute_server_warmup(server_args: ServerArgs):
     # Construct a warmup request (MLX: text warmup for VLM-advertising models; TODO: enable image warmup).
     # A language-only worker may advertise VLM capability for encoder
     # disaggregation, but its local warmup must stay on the text path.
+    _fast_text_warmup = (
+        os.getenv("SGLANG_FAST_FRONT") == "1"
+        and os.getenv("SGLANG_WARMUP_TEXT_ONLY", "1") != "0"
+    )
     is_vlm = (
         bool(model_info.get("has_image_understanding", False))
         and not server_args.language_only
         and not server_args.language_model_only
         and not is_mps()
+        and not _fast_text_warmup
     )
     if model_info["is_generation"]:
         if is_vlm and not server_args.skip_tokenizer_init:
@@ -2240,7 +2262,11 @@ def _execute_server_warmup(server_args: ServerArgs):
             request_name = "/generate"
     else:
         request_name = "/encode"
-    max_new_tokens = 8 if model_info["is_generation"] else 1
+    max_new_tokens = (
+        1
+        if (not model_info["is_generation"] or _fast_text_warmup)
+        else 8
+    )
     json_data = {
         "sampling_params": {
             "temperature": 0,
@@ -2312,6 +2338,7 @@ def _execute_server_warmup(server_args: ServerArgs):
         json_data["sampling_params"]["max_new_tokens"] = 0
 
     # Send a warmup request
+    _t_w2 = time.perf_counter()
     warmup_timeout = envs.SGLANG_WARMUP_TIMEOUT.get()
     try:
         if get_disagg().disaggregation_mode == "null":
@@ -2323,6 +2350,17 @@ def _execute_server_warmup(server_args: ServerArgs):
                 verify=ssl_verify,
             )
             assert res.status_code == 200, f"{res.text}"
+            _t_w3 = time.perf_counter()
+            if _prof:
+                logger.info(
+                    "[hb-boot-prof] warmup wait_info=%.3fs prep=%.3fs req=%.3fs total=%.3fs endpoint=%s is_vlm=%s",
+                    _t_w1 - _t_w0,
+                    _t_w2 - _t_w1,
+                    _t_w3 - _t_w2,
+                    _t_w3 - _t_w0,
+                    request_name,
+                    is_vlm,
+                )
             # Skip server_status update for Rust server
             if not envs.SGLANG_RUST_SERVER.get():
                 _global_state.tokenizer_manager.server_status = ServerStatus.Up
@@ -2410,7 +2448,12 @@ def _wait_and_warmup(
     else:
         _global_state.tokenizer_manager.server_status = ServerStatus.Up
 
+    _t_fgc0 = time.perf_counter()
     _freeze_gc_after_server_warmup(server_args)
+    if os.getenv("SGLANG_FRONT_TIMING") == "1":
+        logger.info(
+            "[hb-boot-prof] freeze_gc elapsed=%.3fs", time.perf_counter() - _t_fgc0
+        )
 
     # The server is ready for requests
     logger.info("The server is fired up and ready to roll!")

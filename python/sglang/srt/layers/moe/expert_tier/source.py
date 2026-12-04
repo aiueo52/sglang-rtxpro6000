@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 aiueo52 and contributors
 """Read-only safetensors index, mmap addresses, and complete pinned storage."""
 import json
 import logging
@@ -14,6 +15,11 @@ PATTERN = re.compile(r'^(.*)\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(down|gate|up)
 FILES = re.compile(r'^layer-(\d{5})-experts-(\d{4})-(\d{4})\.safetensors$')
 KINDS = (('down','weight'),('gate','weight'),('up','weight'),
          ('down','weight_scale'),('gate','weight_scale'),('up','weight_scale'))
+SCALAR_KINDS = (('down','weight_scale_2'),('gate','weight_scale_2'),('up','weight_scale_2'),
+                ('down','input_scale'),('gate','input_scale'),('up','input_scale'))
+_KIND_INDEX = {k: i for i, k in enumerate(KINDS)}
+_SCALAR_INDEX = {k: i for i, k in enumerate(SCALAR_KINDS)}
+_PROJ_MAP = {'down_proj': 'down', 'gate_proj': 'gate', 'up_proj': 'up'}
 SHAPES = {'down':{'weight':[2560,320],'weight_scale':[2560,40]},
           'gate':{'weight':[640,1280],'weight_scale':[640,160]},
           'up':{'weight':[640,1280],'weight_scale':[640,160]}}
@@ -23,13 +29,37 @@ _MAPPINGS = []
 _PINNED = []
 
 
+def _parse_expert_key(name):
+    parts = name.rsplit('.', 7)
+    if len(parts) != 8:
+        return None
+    _, layers_lit, ls, mlp_lit, experts_lit, es, proj_lit, kind = parts
+    if layers_lit != 'layers' or mlp_lit != 'mlp' or experts_lit != 'experts':
+        return None
+    proj = _PROJ_MAP.get(proj_lit)
+    if proj is None:
+        return None
+    if kind not in ('weight', 'weight_scale', 'weight_scale_2', 'input_scale'):
+        return None
+    if not (ls.isascii() and ls.isdigit() and es.isascii() and es.isdigit()):
+        return None
+    return int(ls), int(es), proj, kind
+
+
 class SourceIndex:
     def __init__(self, directory, layers=48, experts=512, shard_size=128):
         self.directory = Path(directory)
         self.layers,self.experts = layers,experts
-        self.files,self.entries,self.mmaps,self.views = [],{},{},{}
+        self.files,self.mmaps,self.views = [],{},{}
+        self.indexed_ends = []
+        self._entries_cache = None
         self.table = np.full((layers,512,6,2),-1,np.int64)
-        found = set()
+        self.scalar_table = np.full((layers,512,6,2),-1,np.int64)
+        table = self.table
+        scalar_table = self.scalar_table
+        kind_index = _KIND_INDEX
+        scalar_index = _SCALAR_INDEX
+        shapes = SHAPES
         for path in sorted(Path(directory).iterdir()):
             match = FILES.fullmatch(path.name)
             if not match:
@@ -41,59 +71,88 @@ class SourceIndex:
                 raise ValueError(f'invalid shard range: {path.name}')
             fi = len(self.files)
             self.files.append(path)
+            file_size = path.stat().st_size
             with path.open('rb') as f:
                 nraw=f.read(8)
                 if len(nraw)!=8:
                     raise ValueError('short safetensors header')
                 n=struct.unpack('<Q',nraw)[0]
-                if n>path.stat().st_size-8:
+                if n>file_size-8:
                     raise ValueError('header exceeds file')
                 header=json.loads(f.read(n))
             start=8+n
             if start%8:
                 raise ValueError('data start must be 8-byte aligned')
             intervals=[]
+            max_end = 0
             for name,item in header.items():
                 if name=='__metadata__':
                     continue
-                m=PATTERN.fullmatch(name)
-                if m is None:
+                parsed = _parse_expert_key(name)
+                if parsed is None:
                     raise ValueError(f'unrecognized tensor: {name}')
-                prefix,ls,es,proj,kind=m.groups()
-                ll,e=int(ls),int(es)
+                ll,e,proj,kind = parsed
                 if ll!=l or not lo<=e<=hi:
                     raise ValueError('tensor outside shard')
                 scalar=kind in ('input_scale','weight_scale_2')
                 dtype='F32' if scalar else ('U8' if kind=='weight' else 'F8_E4M3')
-                shape=[] if scalar else SHAPES[proj][kind]
+                shape=[] if scalar else shapes[proj][kind]
                 size=4 if scalar else (819200 if kind=='weight' else 102400)
                 a,b=item['data_offsets']
                 if item['dtype']!=dtype or item['shape']!=shape or b-a!=size:
                     raise ValueError(f'dtype/shape/size mismatch: {name}')
-                if a<0 or b<a or start+b>path.stat().st_size:
+                end_pos = start + b
+                if a<0 or b<a or end_pos>file_size:
                     raise ValueError('tensor extends outside file')
                 if not scalar and (start+a)%8:
                     raise ValueError('tensor address must be 8-byte aligned')
-                key=(l,e,proj,kind)
-                if key in self.entries:
-                    raise ValueError('duplicate tensor')
-                self.entries[key]=(fi,start+a,size)
-                found.add((l,e,proj,kind))
+                if end_pos > max_end:
+                    max_end = end_pos
                 intervals.append((a,b))
-                if not scalar:
-                    self.table[l,e,KINDS.index((proj,kind))]=(fi,start+a)
+                if scalar:
+                    sidx = scalar_index[(proj, kind)]
+                    if scalar_table[l, e, sidx, 0] >= 0:
+                        raise ValueError('duplicate tensor')
+                    scalar_table[l, e, sidx] = (fi, start + a)
+                else:
+                    kidx = kind_index[(proj, kind)]
+                    if table[l, e, kidx, 0] >= 0:
+                        raise ValueError('duplicate tensor')
+                    table[l, e, kidx] = (fi, start + a)
             intervals.sort()
             if any(b>c for (a,b),(c,d) in zip(intervals,intervals[1:])):
                 raise ValueError('overlapping tensors')
-        for l in range(layers):
-            for e in range(experts):
-                for p in ('down','gate','up'):
-                    for k in ('weight','weight_scale','weight_scale_2','input_scale'):
-                        if (l,e,p,k) not in found:
+            self.indexed_ends.append(max_end)
+        if (np.any(table[:, :experts, :, 0] < 0)
+                or np.any(scalar_table[:, :experts, :, 0] < 0)):
+            for l in range(layers):
+                for e in range(experts):
+                    for kidx, (p, k) in enumerate(KINDS):
+                        if table[l, e, kidx, 0] < 0:
+                            raise ValueError(f'missing tensor {(l,e,p,k)}')
+                    for sidx, (p, k) in enumerate(SCALAR_KINDS):
+                        if scalar_table[l, e, sidx, 0] < 0:
                             raise ValueError(f'missing tensor {(l,e,p,k)}')
         self.base=None
         self.offsets=None
         self.pinned=None
+
+    @property
+    def entries(self):
+        if self._entries_cache is None:
+            entries = {}
+            for l in range(self.layers):
+                for e in range(self.experts):
+                    for kidx, (p, k) in enumerate(KINDS):
+                        fi, pos = self.table[l, e, kidx]
+                        if fi >= 0:
+                            entries[(l, e, p, k)] = (int(fi), int(pos), SIZES[kidx])
+                    for sidx, (p, k) in enumerate(SCALAR_KINDS):
+                        fi, pos = self.scalar_table[l, e, sidx]
+                        if fi >= 0:
+                            entries[(l, e, p, k)] = (int(fi), int(pos), 4)
+            self._entries_cache = entries
+        return self._entries_cache
 
     def open_mmaps(self, willneed=None):
         if willneed is None:
@@ -160,6 +219,11 @@ class SourceIndex:
             raise ValueError('source must be mmap or pinned')
         self.offsets=torch.tensor(offsets,device=device)
         return self.base,self.offsets
+
+    def pin_ranges(self):
+        """Return the addresses and sizes of the bound file mappings."""
+        return [(self.views[fi].ctypes.data, self.views[fi].nbytes)
+                for fi in range(len(self.files))]
 
 
 ROUTER_PATTERN = re.compile(r'^(.*)\.layers\.(\d+)\.mlp\.gate\.weight$')

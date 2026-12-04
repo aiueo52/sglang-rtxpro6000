@@ -4,10 +4,14 @@
 """Load-time, draft-only recurrent MTP head and strict DECODE dispatch."""
 
 import copy
+import logging
 import os
 
 import torch
 from torch import nn
+
+logger = logging.getLogger(__name__)
+_HB_1K_DRAFT_HEAD_FUSED = os.environ.get("HB_1K_DRAFT_HEAD_FUSED", "0") == "1"
 
 
 def is_recur_head_mode(mode) -> bool:
@@ -174,10 +178,108 @@ class RecurrentHeadLogitsProcessor(nn.Module):
             else:
                 rows = recurrent_head.weight.shape[0]
             self.recurrent_processor.vocab_size = rows
+        self._hb_fused_ready = False
+        if _HB_1K_DRAFT_HEAD_FUSED:
+            ctxv = getattr(recurrent_head, "_rnd_ctx_vocab", None)
+            method = getattr(recurrent_head, "quant_method", None)
+            prefix_method = getattr(method, "prefix_method", None)
+            owner = getattr(ctxv, "owner", ctxv) if ctxv is not None else None
+            block_n = int(os.environ.get("HB_1K_DRAFT_HEAD_BN", "32"))
+            if (
+                ctxv is not None
+                and owner is not None
+                and prefix_method is not None
+                and type(prefix_method).__name__ == "NVFP4DenseLinearMethod"
+                and hasattr(recurrent_head, "nvfp4_wq")
+                and owner.capacity > 0
+                and owner.tail_weight.dtype == torch.float8_e4m3fn
+                and recurrent_head.nvfp4_wq.shape[0] % block_n == 0
+                and owner.capacity % block_n == 0
+            ):
+                dev = recurrent_head.nvfp4_wq.device
+                prefix_n = recurrent_head.nvfp4_wq.shape[0]
+                cap_n = owner.capacity
+                total_v = prefix_n + cap_n
+                total_ctas = total_v // block_n
+                self._hb_block_n = block_n
+                self._hb_owner = owner
+                self._hb_prefix_mask = getattr(ctxv, "prefix_mask", None)
+                self._hb_logits_buf = torch.empty((1, total_v), dtype=torch.float32, device=dev)
+                self._hb_pkeys_buf = torch.empty((1, total_ctas), dtype=torch.int64, device=dev)
+                self._hb_pmax_buf = torch.empty((1, total_ctas), dtype=torch.float32, device=dev)
+                self._hb_psum_buf = torch.empty((1, total_ctas), dtype=torch.float32, device=dev)
+                self._hb_fused_ready = True
+                logger.info(
+                    "[hb-1k-kernel] draft recurrent head 4-in-1 fused active (prefix=%d, cap=%d, bn=%d, ctas=%d)",
+                    prefix_n,
+                    cap_n,
+                    block_n,
+                    total_ctas,
+                )
 
     def forward(self, input_ids, hidden_states, lm_head, logits_metadata, *args, **kwargs):
         processor = self.base
         if is_recur_head_mode(logits_metadata.forward_mode):
+            if (
+                self._hb_fused_ready
+                and not args
+                and not kwargs
+                and hidden_states.dim() == 2
+                and hidden_states.shape[0] == 1
+                and hidden_states.dtype == torch.bfloat16
+                and hidden_states.is_cuda
+                and hidden_states.stride(1) == 1
+                and self.recurrent_processor.logit_scale is None
+                and not self.recurrent_processor.do_tensor_parallel_all_gather
+                and not self.recurrent_processor.do_tensor_parallel_all_gather_dp_attn
+                and not self.recurrent_processor.final_logit_softcapping
+                and not self.recurrent_processor.return_full_logits
+                and not getattr(logits_metadata, "return_logprob", False)
+                and not getattr(logits_metadata, "extend_return_logprob", False)
+                and getattr(logits_metadata, "multi_item_delimiter_indices", None) is None
+                and getattr(logits_metadata, "draft_extend_select_index", None) is None
+            ):
+                from sglang.srt.layers import logits_processor as _lp
+                from sglang.srt.layers.quantization.hb_1k_kernels import (
+                    draft_recur_fused_head_m1,
+                )
+
+                if _lp._autotune_run_lm_head is False:
+                    return _lp.LogitsProcessorOutput(next_token_logits=None)
+                rh = self.recurrent_head
+                owner = self._hb_owner
+                draft_recur_fused_head_m1(
+                    hidden_states,
+                    rh.nvfp4_wq,
+                    rh.nvfp4_bs,
+                    rh.nvfp4_gscale,
+                    owner.tail_weight.t(),
+                    owner.tail_scale,
+                    owner.resident_tokens,
+                    self._hb_prefix_mask,
+                    owner.vocab_size,
+                    self._hb_logits_buf,
+                    self._hb_pkeys_buf,
+                    self._hb_pmax_buf,
+                    self._hb_psum_buf,
+                    block_n=self._hb_block_n,
+                )
+                hidden_to_store = (
+                    hidden_states
+                    if logits_metadata.capture_hidden_mode.need_capture()
+                    else None
+                )
+                out = _lp.LogitsProcessorOutput(
+                    next_token_logits=self._hb_logits_buf,
+                    hidden_states=hidden_to_store,
+                    mm_input_embeds=logits_metadata.mm_input_embeds,
+                )
+                out._hb_recur_partials = (
+                    self._hb_pkeys_buf,
+                    self._hb_pmax_buf,
+                    self._hb_psum_buf,
+                )
+                return out
             lm_head = self.recurrent_head
             processor = self.recurrent_processor
         return processor(input_ids, hidden_states, lm_head, logits_metadata, *args, **kwargs)

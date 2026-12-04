@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 from __future__ import annotations
 
 import logging
@@ -44,21 +46,43 @@ _use_zbal = _is_npu and envs.SGLANG_ZBAL_LOCAL_MEM_SIZE.get() > 0
 if TYPE_CHECKING:
     from sglang.srt.batch_overlap.single_batch_overlap import CombineOverlapArgs
 
-try:
-    if _use_zbal:
-        from zbal.zbal.deepep_adaptor import Config
-        from zbal.zbal_buffer import Buffer
-    else:
-        from deep_ep import Buffer, Config
+_deepep_loaded = False
+Buffer = None
+Config = None
+sglang_per_token_group_quant_fp8 = None
+use_deepep = False
 
-    if not _is_npu:
-        from sglang.kernels.ops.quantization.fp8_kernel import (
-            sglang_per_token_group_quant_fp8,
-        )
 
-    use_deepep = True
-except ImportError:
-    use_deepep = False
+def _ensure_deepep_loaded() -> bool:
+    global _deepep_loaded, Buffer, Config, sglang_per_token_group_quant_fp8, use_deepep
+    if _deepep_loaded:
+        return use_deepep
+    _deepep_loaded = True
+    try:
+        if _use_zbal:
+            from zbal.zbal.deepep_adaptor import Config as _Config
+            from zbal.zbal_buffer import Buffer as _Buffer
+        else:
+            from deep_ep import Buffer as _Buffer
+            from deep_ep import Config as _Config
+
+        Buffer = _Buffer
+        Config = _Config
+        if not _is_npu:
+            from sglang.kernels.ops.quantization.fp8_kernel import (
+                sglang_per_token_group_quant_fp8 as _fp8_quant,
+            )
+
+            sglang_per_token_group_quant_fp8 = _fp8_quant
+
+        use_deepep = True
+    except ImportError:
+        use_deepep = False
+    return use_deepep
+
+
+if os.getenv("SGLANG_FAST_FRONT") != "1":
+    _ensure_deepep_loaded()
 
 from enum import Enum, IntEnum, auto
 
@@ -205,6 +229,7 @@ class DeepEPBuffer:
         num_max_dispatch_tokens_per_rank: int = -1,
         num_experts: int = -1,
     ):
+        _ensure_deepep_loaded()
         state = cls._state()
         if state.buffer is not None:
             return state.buffer
@@ -335,6 +360,7 @@ class DeepEPConfig(BaseDispatcherConfig):
     _instance = None
 
     def __init__(self):
+        _ensure_deepep_loaded()
         config_str = get_deepep_config()
         if config_str:
             config_parsed = load_json_config(config_str)
@@ -372,7 +398,7 @@ class _DeepEPDispatcherImplBase:
         params_dtype: torch.dtype,
         deepep_mode: DeepEPMode,
     ):
-        if not use_deepep:
+        if not _ensure_deepep_loaded():
             raise ImportError(
                 "DeepEP is not installed. Please install DeepEP package from "
                 "https://github.com/deepseek-ai/deepep."

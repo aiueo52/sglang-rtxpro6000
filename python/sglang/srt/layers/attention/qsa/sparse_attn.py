@@ -22,6 +22,23 @@ _L20_CONFIGS = [
     (512, (32, 4, 2)),
     (float("inf"), (16, 1, 2)),
 ]
+_SM120_CONFIGS = [
+    (32, (32, 8, 2)),
+    (64, (64, 8, 2)),
+    (128, (64, 4, 2)),
+    (512, (32, 4, 2)),
+    (float("inf"), (64, 4, 3)),
+]
+
+
+def _qsa_prefill_opt_enabled() -> bool:
+    return os.environ.get("SGLANG_QSA_PREFILL_OPT", "1").strip().lower() not in (
+        "",
+        "0",
+        "false",
+        "off",
+        "none",
+    )
 
 
 # The CPU interpreter has no device to name, and its low-precision dot is
@@ -30,8 +47,16 @@ _INTERPRET = os.environ.get("TRITON_INTERPRET") == "1"
 
 
 def _get_best_config(total_q: int):
-    device_name = "" if _INTERPRET else torch.cuda.get_device_name(0)
-    table = _H20_CONFIGS if "H20" in device_name else _L20_CONFIGS
+    if (
+        not _INTERPRET
+        and _qsa_prefill_opt_enabled()
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability(0)[0] >= 12
+    ):
+        table = _SM120_CONFIGS
+    else:
+        device_name = "" if _INTERPRET else torch.cuda.get_device_name(0)
+        table = _H20_CONFIGS if "H20" in device_name else _L20_CONFIGS
     return next(cfg for limit, cfg in table if total_q <= limit)
 
 
@@ -535,10 +560,164 @@ def qwen_sparse_kv_extraction_compact_triton(
     )
 
 
+@triton.jit
+def _sparse_gqa_chunk_prefill_paged(
+    q,
+    k_buf,
+    v_buf,
+    out,
+    indices,
+    req_to_token,
+    req_pool_indices,
+    cu_q,
+    kv_lens,
+    scale,
+    topk,
+    sq_m: tl.constexpr,
+    sq_h: tl.constexpr,
+    sq_d: tl.constexpr,
+    sk_n: tl.constexpr,
+    sk_h: tl.constexpr,
+    sk_d: tl.constexpr,
+    sv_n: tl.constexpr,
+    sv_h: tl.constexpr,
+    sv_d: tl.constexpr,
+    so_m: tl.constexpr,
+    so_h: tl.constexpr,
+    so_d: tl.constexpr,
+    si_m: tl.constexpr,
+    si_g: tl.constexpr,
+    si_n: tl.constexpr,
+    srt_b: tl.constexpr,
+    NUM_KV_HEADS: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+):
+    query_relative = tl.program_id(0).to(tl.int64)
+    batch_group = tl.program_id(1)
+    group = batch_group % NUM_KV_HEADS
+    batch = batch_group // NUM_KV_HEADS
+    q_start = tl.load(cu_q + batch)
+    q_end = tl.load(cu_q + batch + 1)
+    query = (q_start + query_relative).to(tl.int64)
+    if query >= q_end:
+        return
+    req_idx = tl.load(req_pool_indices + batch).to(tl.int64)
+    kv_len = tl.load(kv_lens + batch).to(tl.int64)
+    visible = query_relative + kv_len - (q_end - q_start) + 1
+    row_topk = tl.minimum(topk, visible)
+    row_limit = tl.minimum(topk, ((row_topk + BLOCK_N - 1) // BLOCK_N) * BLOCK_N)
+    offs_h = tl.arange(0, BLOCK_M)
+    offs_d = tl.arange(0, HEAD_DIM)
+    q_values = tl.load(
+        q
+        + query * sq_m
+        + (group * GROUP_SIZE + offs_h[:, None]) * sq_h
+        + offs_d[None, :] * sq_d,
+        mask=(offs_h < GROUP_SIZE)[:, None],
+        other=0.0,
+    )
+    q_values = (q_values * scale * 1.4426950408).to(q_values.dtype)
+    k_base = k_buf + group * sk_h
+    v_base = v_buf + group * sv_h
+    idx_row = indices + query * si_m + group * si_g
+    rt_row = req_to_token + req_idx * srt_b
+    max_value = tl.full([BLOCK_M], -float("inf"), tl.float32)
+    normalizer = tl.zeros([BLOCK_M], tl.float32)
+    accumulator = tl.zeros([BLOCK_M, HEAD_DIM], tl.float32)
+    offs_n = tl.arange(0, BLOCK_N)
+    for start in range(0, row_limit, BLOCK_N):
+        current = start + offs_n
+        token = tl.load(idx_row + current * si_n, mask=current < topk, other=-1)
+        valid = token >= 0
+        phys = tl.load(rt_row + token.to(tl.int64), mask=valid, other=0).to(tl.int64)
+        keys = tl.load(
+            k_base + phys[None, :] * sk_n + offs_d[:, None] * sk_d,
+            mask=valid[None, :],
+            other=0.0,
+        ).to(q_values.dtype)
+        values = tl.load(
+            v_base + phys[:, None] * sv_n + offs_d[None, :] * sv_d,
+            mask=valid[:, None],
+            other=0.0,
+        ).to(q_values.dtype)
+        scores = tl.where(valid[None, :], tl.dot(q_values, keys), -float("inf"))
+        next_max = tl.maximum(max_value, tl.max(scores, 1))
+        alpha = tl.math.exp2(max_value - next_max)
+        probabilities = tl.math.exp2(scores - next_max[:, None])
+        accumulator = tl.dot(
+            probabilities.to(values.dtype), values, accumulator * alpha[:, None]
+        )
+        normalizer = normalizer * alpha + tl.sum(probabilities, 1)
+        max_value = next_max
+    output = accumulator / normalizer[:, None]
+    tl.store(
+        out
+        + query * so_m
+        + (group * GROUP_SIZE + offs_h[:, None]) * so_h
+        + offs_d[None, :] * so_d,
+        output,
+        mask=(offs_h < GROUP_SIZE)[:, None],
+    )
+
+
+def sparse_gqa_fwd_interface_triton_paged(
+    q, k_buf, v_buf, indices, req_to_token, req_pool_indices, cu_q, kv_lens, scale, max_q: Optional[int] = None
+):
+    total_q, num_q_heads, head_dim = q.shape
+    num_kv_heads = k_buf.shape[1]
+    group_size = num_q_heads // num_kv_heads
+    if max_q is None:
+        max_q = int((cu_q[1:] - cu_q[:-1]).max().item())
+    block_m = max(16, triton.next_power_of_2(group_size))
+    block_n, warps, stages = _get_best_config(total_q)
+    out = torch.empty_like(q)
+    _sparse_gqa_chunk_prefill_paged[(max_q, (cu_q.shape[0] - 1) * num_kv_heads)](
+        q,
+        k_buf,
+        v_buf,
+        out,
+        indices,
+        req_to_token,
+        req_pool_indices,
+        cu_q,
+        kv_lens,
+        scale,
+        indices.shape[-1],
+        q.stride(0),
+        q.stride(1),
+        q.stride(2),
+        k_buf.stride(0),
+        k_buf.stride(1),
+        k_buf.stride(2),
+        v_buf.stride(0),
+        v_buf.stride(1),
+        v_buf.stride(2),
+        out.stride(0),
+        out.stride(1),
+        out.stride(2),
+        indices.stride(0),
+        indices.stride(1) if indices.ndim == 3 else 0,
+        indices.stride(2) if indices.ndim == 3 else indices.stride(1),
+        req_to_token.stride(0),
+        NUM_KV_HEADS=num_kv_heads,
+        GROUP_SIZE=group_size,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        HEAD_DIM=head_dim,
+        num_warps=warps,
+        num_stages=stages,
+    )
+    return out
+
+
 __all__ = [
     "qwen_sparse_fa2_cu_seqlens_triton",
     "qwen_sparse_valid_counts_triton",
     "qwen_sparse_kv_extraction_compact_triton",
     "sparse_gqa_fwd_interface_triton",
     "sparse_gqa_fwd_interface_triton_ck",
+    "sparse_gqa_fwd_interface_triton_paged",
 ]

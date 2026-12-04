@@ -177,6 +177,7 @@ def _qsa_decode_attn_kernel(
     partial_out_ptr,
     partial_lse_ptr,
     arrivals_ptr,
+    vt_lens_ptr,
     qk_scale,
     topk_stride,
     req_to_token_stride,
@@ -192,6 +193,7 @@ def _qsa_decode_attn_kernel(
     V_ASM: tl.constexpr,
     F32_DOT: tl.constexpr,
     IS_BF16: tl.constexpr,
+    HAS_VT: tl.constexpr = False,
 ):
     sid = tl.program_id(0)
     kvh = tl.program_id(1)
@@ -205,78 +207,91 @@ def _qsa_decode_attn_kernel(
     hd_off = kvh * D + offs_d
 
     pdl_wait(USE_PDL)
-    q = tl.load(q_ptr + qo_off, mask=hmask[:, None], other=0.0)
-    if not IS_BF16:
-        q = q.to(tl.float16)
-    length = tl.load(seq_lens_ptr + row)
-    req = tl.load(row_req_ptr + row).to(tl.int64)
-    # Indexer rows and tail-after-prefix shared rows keep every valid column in front,
-    # all below seq_len; other index-shared rows have holes, so every column is scanned.
-    ncols = tl.minimum(length, NCOLS) if PREFIX_VALID else NCOLS
-    chunk = tl.cdiv(tl.cdiv(ncols, NUM_SPLITS), BLOCK_N) * BLOCK_N
-    start = sid * chunk
-    end = tl.minimum(start + chunk, ncols)
+    if HAS_VT:
+        vt_live = tl.maximum(tl.load(vt_lens_ptr), 0) + 1
+        is_dead = row >= vt_live
+    else:
+        is_dead = False
+    if HAS_VT and is_dead:
+        if sid == 0:
+            tl.store(
+                out_ptr + qo_off,
+                tl.zeros([BLOCK_H, D], dtype=out_ptr.dtype.element_ty),
+                mask=hmask[:, None],
+            )
+    else:
+        q = tl.load(q_ptr + qo_off, mask=hmask[:, None], other=0.0)
+        if not IS_BF16:
+            q = q.to(tl.float16)
+        length = tl.load(seq_lens_ptr + row)
+        req = tl.load(row_req_ptr + row).to(tl.int64)
+        # Indexer rows and tail-after-prefix shared rows keep every valid column in front,
+        # all below seq_len; other index-shared rows have holes, so every column is scanned.
+        ncols = tl.minimum(length, NCOLS) if PREFIX_VALID else NCOLS
+        chunk = tl.cdiv(tl.cdiv(ncols, NUM_SPLITS), BLOCK_N) * BLOCK_N
+        start = sid * chunk
+        end = tl.minimum(start + chunk, ncols)
 
-    m_i = tl.full([BLOCK_H], -1.0e30, tl.float32)
-    l_i = tl.zeros([BLOCK_H], tl.float32)
-    acc = tl.zeros([BLOCK_H, D], tl.float32)
-    for n0 in range(start, end, BLOCK_N):
-        cols = n0 + offs_n
-        pos = tl.load(topk_ptr + row * topk_stride + cols, mask=cols < end, other=-1)
-        valid = (pos >= 0) & (pos < length)
-        slot = tl.load(
-            req_to_token_ptr + req * req_to_token_stride + pos, mask=valid, other=0
-        )
-        # Invalid columns gather the pool's padding slot 0 and are masked in
-        # the scores, so the K/V loads stay unmasked 16-byte cp.async.
-        kv_off = slot.to(tl.int64)[:, None] * (HKV * D) + hd_off[None, :]
-        if IS_BF16:
-            k = tl.load(k_ptr + kv_off).to(tl.bfloat16)
-            v = tl.load(v_ptr + kv_off).to(tl.bfloat16)
-        else:
-            k = tl.load(k_ptr + kv_off).to(tl.float16)
-            v = tl.load(v_ptr + kv_off)
-            if V_ASM:
-                v = _e4m3_to_f16(v)
+        m_i = tl.full([BLOCK_H], -1.0e30, tl.float32)
+        l_i = tl.zeros([BLOCK_H], tl.float32)
+        acc = tl.zeros([BLOCK_H, D], tl.float32)
+        for n0 in range(start, end, BLOCK_N):
+            cols = n0 + offs_n
+            pos = tl.load(topk_ptr + row * topk_stride + cols, mask=cols < end, other=-1)
+            valid = (pos >= 0) & (pos < length)
+            slot = tl.load(
+                req_to_token_ptr + req * req_to_token_stride + pos, mask=valid, other=0
+            )
+            # Invalid columns gather the pool's padding slot 0 and are masked in
+            # the scores, so the K/V loads stay unmasked 16-byte cp.async.
+            kv_off = slot.to(tl.int64)[:, None] * (HKV * D) + hd_off[None, :]
+            if IS_BF16:
+                k = tl.load(k_ptr + kv_off).to(tl.bfloat16)
+                v = tl.load(v_ptr + kv_off).to(tl.bfloat16)
             else:
-                v = v.to(tl.float16)
-        if F32_DOT:
-            s = tl.dot(q.to(tl.float32), tl.trans(k.to(tl.float32)), input_precision="ieee")
-        else:
-            s = tl.dot(q, tl.trans(k))
-        s = tl.where(valid[None, :], s * qk_scale, -1.0e30)
-        m_new = tl.maximum(m_i, tl.max(s, 1))
-        alpha = tl.exp2(m_i - m_new)
-        p = tl.where(valid[None, :], tl.exp2(s - m_new[:, None]), 0.0)
-        l_i = l_i * alpha + tl.sum(p, 1)
-        acc = acc * alpha[:, None]
-        if F32_DOT:
-            acc += tl.dot(p, v.to(tl.float32), input_precision="ieee")
-        elif IS_BF16:
-            acc += tl.dot(p.to(tl.bfloat16), v)
-        else:
-            acc += tl.dot(p.to(tl.float16), v)
-        m_i = m_new
+                k = tl.load(k_ptr + kv_off).to(tl.float16)
+                v = tl.load(v_ptr + kv_off)
+                if V_ASM:
+                    v = _e4m3_to_f16(v)
+                else:
+                    v = v.to(tl.float16)
+            if F32_DOT:
+                s = tl.dot(q.to(tl.float32), tl.trans(k.to(tl.float32)), input_precision="ieee")
+            else:
+                s = tl.dot(q, tl.trans(k))
+            s = tl.where(valid[None, :], s * qk_scale, -1.0e30)
+            m_new = tl.maximum(m_i, tl.max(s, 1))
+            alpha = tl.exp2(m_i - m_new)
+            p = tl.where(valid[None, :], tl.exp2(s - m_new[:, None]), 0.0)
+            l_i = l_i * alpha + tl.sum(p, 1)
+            acc = acc * alpha[:, None]
+            if F32_DOT:
+                acc += tl.dot(p, v.to(tl.float32), input_precision="ieee")
+            elif IS_BF16:
+                acc += tl.dot(p.to(tl.bfloat16), v)
+            else:
+                acc += tl.dot(p.to(tl.float16), v)
+            m_i = m_new
 
-    _store_split(
-        acc,
-        m_i,
-        l_i,
-        out_ptr,
-        partial_out_ptr,
-        partial_lse_ptr,
-        arrivals_ptr,
-        grp,
-        sid,
-        qo_off,
-        offs_h,
-        offs_d,
-        hmask,
-        GROUP=GROUP,
-        BLOCK_H=BLOCK_H,
-        D=D,
-        NUM_SPLITS=NUM_SPLITS,
-    )
+        _store_split(
+            acc,
+            m_i,
+            l_i,
+            out_ptr,
+            partial_out_ptr,
+            partial_lse_ptr,
+            arrivals_ptr,
+            grp,
+            sid,
+            qo_off,
+            offs_h,
+            offs_d,
+            hmask,
+            GROUP=GROUP,
+            BLOCK_H=BLOCK_H,
+            D=D,
+            NUM_SPLITS=NUM_SPLITS,
+        )
     pdl_trigger(USE_PDL)
 
 
@@ -347,6 +362,7 @@ def qsa_decode_attention(
     sm_scale: float,
     workspace: QSADecodeAttnWorkspace,
     prefix_valid: bool,
+    vt_lens: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Attention of q [rows, q heads, D] bf16 over the KV pool [slots, kv heads, D]
     fp8 or bf16 at the top-k logical indices [rows, C] int32 of each row's request.
@@ -381,6 +397,7 @@ def qsa_decode_attention(
         workspace.partial_out,
         workspace.partial_lse,
         workspace.arrivals,
+        vt_lens if vt_lens is not None else seq_lens,
         sm_scale * _LOG2E,
         topk_indices.stride(0),
         req_to_token.stride(0),
@@ -396,6 +413,7 @@ def qsa_decode_attention(
         V_ASM=v_asm and not _INTERPRET,
         F32_DOT=_INTERPRET,
         IS_BF16=is_bf16,
+        HAS_VT=vt_lens is not None,
         num_warps=num_warps,
         # The pipeliner splits num_stages over the topk -> slot -> K/V chain;
         # 3 * kv_stages - 2 leaves kv_stages buffers for the K/V tiles.

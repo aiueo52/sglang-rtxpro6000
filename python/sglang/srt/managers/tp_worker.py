@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 # Copyright 2023-2024 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -16,6 +18,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
@@ -62,11 +65,6 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import MultiprocessingSerializer, broadcast_pyobj, set_random_seed
-from sglang.srt.utils.hf_transformers_utils import (
-    get_processor,
-    get_tokenizer,
-    get_tokenizer_from_processor,
-)
 from sglang.srt.utils.patch_torch import monkey_patch_torch_reductions
 from sglang.srt.weight_sync.tensor_bucket import FlattenedTensorBucket
 
@@ -348,29 +346,15 @@ class TpModelWorker(BaseTpWorker):
 
         self._init_dllm_algorithm()
 
+        self._tokenizer_loaded = False
+        self._tokenizer = None
+        self._processor = None
         if get_serving().skip_tokenizer_init or self.is_draft_worker:
             # A draft worker's tokenizer would only duplicate the target's:
             # tokenizer_path always points at the target model.
-            self.tokenizer = self.processor = None
-        else:
-            if self.model_config.is_multimodal:
-                self.processor = get_processor(
-                    get_serving().tokenizer_path,
-                    tokenizer_mode=get_serving().tokenizer_mode,
-                    trust_remote_code=get_model().trust_remote_code,
-                    revision=get_model().revision,
-                    tokenizer_backend=get_serving().tokenizer_backend,
-                    model_name=get_model().model_path,
-                )
-                self.tokenizer = get_tokenizer_from_processor(self.processor)
-            else:
-                self.tokenizer = get_tokenizer(
-                    get_serving().tokenizer_path,
-                    tokenizer_mode=get_serving().tokenizer_mode,
-                    trust_remote_code=get_model().trust_remote_code,
-                    revision=get_model().revision,
-                    tokenizer_backend=get_serving().tokenizer_backend,
-                )
+            self._tokenizer_loaded = True
+        elif os.getenv("SGLANG_FAST_FRONT") != "1":
+            self._ensure_tokenizer_loaded()
         self.device = self.model_runner.device
 
         # Init nccl groups
@@ -393,6 +377,55 @@ class TpModelWorker(BaseTpWorker):
         self.enable_overlap = not get_schedule().disable_overlap_schedule
         self.enable_spec = get_spec().speculative_algorithm is not None
         self.hicache_layer_transfer_counter = None
+
+    def _ensure_tokenizer_loaded(self):
+        if self._tokenizer_loaded:
+            return
+        self._tokenizer_loaded = True
+        from sglang.srt.utils.hf_transformers_utils import (
+            get_processor,
+            get_tokenizer,
+            get_tokenizer_from_processor,
+        )
+
+        if self.model_config.is_multimodal:
+            self._processor = get_processor(
+                get_serving().tokenizer_path,
+                tokenizer_mode=get_serving().tokenizer_mode,
+                trust_remote_code=get_model().trust_remote_code,
+                revision=get_model().revision,
+                tokenizer_backend=get_serving().tokenizer_backend,
+                model_name=get_model().model_path,
+            )
+            self._tokenizer = get_tokenizer_from_processor(self._processor)
+        else:
+            self._tokenizer = get_tokenizer(
+                get_serving().tokenizer_path,
+                tokenizer_mode=get_serving().tokenizer_mode,
+                trust_remote_code=get_model().trust_remote_code,
+                revision=get_model().revision,
+                tokenizer_backend=get_serving().tokenizer_backend,
+            )
+
+    @property
+    def tokenizer(self):
+        self._ensure_tokenizer_loaded()
+        return self._tokenizer
+
+    @tokenizer.setter
+    def tokenizer(self, value):
+        self._tokenizer_loaded = True
+        self._tokenizer = value
+
+    @property
+    def processor(self):
+        self._ensure_tokenizer_loaded()
+        return self._processor
+
+    @processor.setter
+    def processor(self, value):
+        self._tokenizer_loaded = True
+        self._processor = value
 
     def alloc_memory_pool(
         self,

@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 aiueo52 and contributors
 """One-CTA decide and fixed-chunk gather, usable in Triton CPU interpreter."""
+import torch
 import triton as tr
 import triton.language as tl
 
@@ -11,7 +13,9 @@ CHUNKS = tr.cdiv(2764800, CHUNK_BYTES)
 def _decide_body(IDs, Out, Slot, Expert, Key, Step, Copies, NC, G1, G2,
                  GS1, GS2, Stats, Overflow, Count, N, K:tl.constexpr,
                  BK:tl.constexpr, BN:tl.constexpr, Sort:tl.constexpr,
-                 LFU:tl.constexpr, Half:tl.constexpr, Inc:tl.constexpr):
+                 LFU:tl.constexpr, Half:tl.constexpr, Inc:tl.constexpr,
+                 Seg, Kp:tl.constexpr,
+                 DidOvf=None, NotOvf=None, WriteFlags:tl.constexpr=False):
     r = tl.arange(0,BN)
     ids = tl.load(IDs+r,r<N,-1).to(tl.int32)
     hist = tl.histogram(tl.maximum(ids,0).to(tl.int32),512,mask=(ids>=0)) 
@@ -21,6 +25,9 @@ def _decide_body(IDs, Out, Slot, Expert, Key, Step, Copies, NC, G1, G2,
     missing = demand & (old_slot<0)
     nd = tl.sum(demand.to(tl.int32),0)
     nm = tl.sum(missing.to(tl.int32),0)
+    if WriteFlags:
+        tl.store(DidOvf, (nd > K).to(tl.int8))
+        tl.store(NotOvf, (nd <= K).to(tl.int8))
     tl.store(NC,0)
     tl.store(Stats,tl.load(Stats)+1)
     tl.store(Stats+1,tl.load(Stats+1)+nd)
@@ -39,16 +46,39 @@ def _decide_body(IDs, Out, Slot, Expert, Key, Step, Copies, NC, G1, G2,
         s = tl.arange(0,BK)
         old_e = tl.load(Expert+s,s<K,-1)
         # Histogram is already in registers. A gather does not touch shared state.
-        protected = tl.gather(demand,tl.maximum(old_e,0),axis=0) & (old_e>=0)
+        requested = tl.gather(demand,tl.maximum(old_e,0),axis=0) & (old_e>=0)
         key = tl.load(Key+s,s<K,0)
-        eligible = (s<K)&~protected
+        eligible = (s<K)&~requested
+        if Kp > 0:
+            # Sort probation first, then protected in oldest-to-newest order.
+            # Padding is in probation, so the last Kp lanes are sufficient.
+            segment = tl.load(Seg+s,s<K,0) != 0
+            segment = segment | requested
+            key = tl.where(requested, step*1024+1023-old_e, key)
+            segment_bit:tl.constexpr = 1 << 62
+            order = tl.sort((segment.to(tl.int64) << 62)
+                            | ((key+K+1) << 9) | s.to(tl.int64), descending=False)
+            sorted_slot = (order & 511).to(tl.int32)
+            segment = (order & segment_bit) != 0
+            demoted = segment & (s < BK-Kp)
+            key = ((order & (segment_bit-1)) >> 9) - K - 1
+            # Demotions append to probation in order, ahead of this step's misses.
+            key = tl.where(demoted, step*1024+s-(BK-K), key)
+            tl.store(Key+sorted_slot, key, segment)
+            segment = segment & ~demoted
+            tl.store(Seg+sorted_slot, segment.to(tl.int8), sorted_slot<K)
         if nm > 0:
             if Sort:
-                eviction = ((key + K + 1) << 9) | s.to(tl.int64)
-                if LFU:
-                    frequency = tl.gather(counts,tl.maximum(old_e,0),axis=0)
-                    frequency = tl.where(old_e>=0,frequency,0).to(tl.int64)
-                    eviction = (frequency << 50) | eviction
+                if Kp > 0:
+                    eviction = ((segment.to(tl.int64) << 62)
+                                | ((key+K+1) << 9) | sorted_slot.to(tl.int64))
+                    eligible = sorted_slot<K
+                else:
+                    eviction = ((key + K + 1) << 9) | s.to(tl.int64)
+                    if LFU:
+                        frequency = tl.gather(counts,tl.maximum(old_e,0),axis=0)
+                        frequency = tl.where(old_e>=0,frequency,0).to(tl.int64)
+                        eviction = (frequency << 50) | eviction
                 packed = tl.where(eligible, eviction, 0x7fffffffffffffff)
                 ordered = tl.sort(packed, descending=False)
                 tl.store(Copies+2*s, (ordered & 511).to(tl.int32), s<nm)
@@ -71,8 +101,12 @@ def _decide_body(IDs, Out, Slot, Expert, Key, Step, Copies, NC, G1, G2,
         tl.store(GS1+assigned,a1,missing)
         tl.store(GS2+assigned,a2,missing)
         tl.debug_barrier()
-        final_slot = tl.load(Slot+e)
-        tl.store(Key+tl.maximum(final_slot,0),step*512+511-e,demand)
+        if Kp > 0:
+            tl.store(Key+assigned,step*1024+1023-e,missing)
+            tl.store(Seg+assigned,0,missing)
+        else:
+            final_slot = tl.load(Slot+e)
+            tl.store(Key+tl.maximum(final_slot,0),step*512+511-e,demand)
         tl.store(Step,step+1)
         if LFU:
             tl.store(Count+e,tl.minimum(counts+Inc,8191),demand)
@@ -89,15 +123,36 @@ def _decide(IDs, Out, Slot, Expert, Key, Step, Copies, NC, G1, G2,
             BK:tl.constexpr, BN:tl.constexpr, Sort:tl.constexpr):
     # Keep the pre-C10 LRU launch signature, with no count pointer.
     _decide_body(IDs,Out,Slot,Expert,Key,Step,Copies,NC,G1,G2,GS1,GS2,
-                 Stats,Overflow,None,N,K,BK,BN,Sort,False,256,16)
+                 Stats,Overflow,None,N,K,BK,BN,Sort,False,256,16,None,0)
+
+
+@tr.jit(do_not_specialize=["N"])
+def _decide_flags(IDs, Out, Slot, Expert, Key, Step, Copies, NC, G1, G2,
+                  GS1, GS2, Stats, Overflow, DidOvf, NotOvf, N, K:tl.constexpr,
+                  BK:tl.constexpr, BN:tl.constexpr, Sort:tl.constexpr):
+    _decide_body(IDs,Out,Slot,Expert,Key,Step,Copies,NC,G1,G2,GS1,GS2,
+                 Stats,Overflow,None,N,K,BK,BN,Sort,False,256,16,None,0,
+                 DidOvf,NotOvf,True)
 
 
 @tr.jit(do_not_specialize=["N"])
 def _decide_lfu(IDs, Out, Slot, Expert, Key, Step, Copies, NC, G1, G2,
                 GS1, GS2, Stats, Overflow, Count, N, K:tl.constexpr,
-                BK:tl.constexpr, BN:tl.constexpr, Half:tl.constexpr, Inc:tl.constexpr):
+                BK:tl.constexpr, BN:tl.constexpr, Half:tl.constexpr, Inc:tl.constexpr,
+                DidOvf=None, NotOvf=None, WriteFlags:tl.constexpr=False):
     _decide_body(IDs,Out,Slot,Expert,Key,Step,Copies,NC,G1,G2,GS1,GS2,
-                 Stats,Overflow,Count,N,K,BK,BN,True,True,Half,Inc)
+                 Stats,Overflow,Count,N,K,BK,BN,True,True,Half,Inc,None,0,
+                 DidOvf,NotOvf,WriteFlags)
+
+
+@tr.jit(do_not_specialize=["N"])
+def _decide_slru(IDs, Out, Slot, Expert, Key, Step, Copies, NC, G1, G2,
+                 GS1, GS2, Stats, Overflow, Seg, N, K:tl.constexpr,
+                 BK:tl.constexpr, BN:tl.constexpr, Kp:tl.constexpr,
+                 DidOvf=None, NotOvf=None, WriteFlags:tl.constexpr=False):
+    _decide_body(IDs,Out,Slot,Expert,Key,Step,Copies,NC,G1,G2,GS1,GS2,
+                 Stats,Overflow,None,N,K,BK,BN,True,False,256,16,Seg,Kp,
+                 DidOvf,NotOvf,WriteFlags)
 
 
 def _policy_options(state, policy, half, inc):
@@ -105,11 +160,14 @@ def _policy_options(state, policy, half, inc):
     policy = state.policy if policy is None else policy
     half = state.half if half is None else half
     inc = state.inc if inc is None else inc
-    validate_policy(policy, half, inc)
+    validate_policy(policy, half, inc, allow_slru=True)
+    if (policy == 'slru') != (state.policy == 'slru'):
+        raise ValueError('slru requires state initialized for the same policy')
     return policy, half, inc
 
 
-def decide(ids, state, out, variant="matrix", *, policy=None, half=None, inc=None):
+def decide(ids, state, out, variant="matrix", *, policy=None, half=None, inc=None,
+           write_flags=False):
     """Launch using only caller-owned buffers (safe to capture)."""
     if variant not in ("matrix", "sort"):
         raise ValueError("decide variant must be matrix or sort")
@@ -122,9 +180,24 @@ def decide(ids, state, out, variant="matrix", *, policy=None, half=None, inc=Non
     shape = (ids.numel(),state.k,tr.next_power_of_2(state.k),
              tr.next_power_of_2(max(ids.numel(),1)))
     if policy == 'lru':
-        _decide[(1,)](*args,*shape,variant == "sort")
+        if write_flags:
+            _decide_flags[(1,)](*args,state.did_overflow.view(torch.int8),
+                                state.not_overflow.view(torch.int8),
+                                *shape,variant == "sort")
+        else:
+            _decide[(1,)](*args,*shape,variant == "sort")
+    elif policy == 'lfu':
+        if write_flags:
+            _decide_lfu[(1,)](*args,state.count,*shape,half,inc,
+                              state.did_overflow.view(torch.int8),state.not_overflow.view(torch.int8),True)
+        else:
+            _decide_lfu[(1,)](*args,state.count,*shape,half,inc)
     else:
-        _decide_lfu[(1,)](*args,state.count,*shape,half,inc)
+        if write_flags:
+            _decide_slru[(1,)](*args,state.seg,*shape,state.kp,
+                               state.did_overflow.view(torch.int8),state.not_overflow.view(torch.int8),True)
+        else:
+            _decide_slru[(1,)](*args,state.seg,*shape,state.kp)
     return out
 
 
@@ -261,7 +334,7 @@ def _decide_gather(IDs, Out, Slot, Expert, Key, Step, Copies, NC, G1, G2,
                    Half:tl.constexpr, Inc:tl.constexpr):
     if tl.program_id(0) == 0:
         _decide_body(IDs,Out,Slot,Expert,Key,Step,Copies,NC,G1,G2,GS1,GS2,
-                     Stats,Overflow,Count,N,K,BK,BN,True,LFU,Half,Inc)
+                     Stats,Overflow,Count,N,K,BK,BN,True,LFU,Half,Inc,None,0)
         tl.atomic_xchg(Sync,1,sem="release",scope="gpu")
     elif G > 1:
         while tl.atomic_add(Sync,0,sem="acquire",scope="gpu") != 1:
@@ -277,6 +350,8 @@ def decide_gather(ids, state, out, base, offsets, layer, slots, *,
                   chunk=16384, ctas=376, policy=None, half=None, inc=None):
     validate_gather('v2', chunk, ctas)
     policy, half, inc = _policy_options(state, policy, half, inc)
+    if policy == 'slru':
+        raise ValueError('slru requires FUSED=0')
     _decide_gather[(ctas,)](
         ids,out,state.slot_of,state.expert_of,state.key,state.step,
         state.copy_list,state.n_copy,state.g1_alphas,state.g2_alphas,

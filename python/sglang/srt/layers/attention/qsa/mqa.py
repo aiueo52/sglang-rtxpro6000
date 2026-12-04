@@ -10,6 +10,7 @@ kernels: the per-head weight input and all unrelated feature branches are
 removed. Torch implementations are kept as the only fallback and reference.
 """
 
+import logging
 import math
 import os
 from typing import Optional
@@ -18,6 +19,10 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.utils.common import get_device_core_count
+
+logger = logging.getLogger(__name__)
+_HB_1K_QSA_OPT = os.environ.get("HB_1K_QSA_OPT", "0") == "1"
+_HB_1K_QSA_LOGGED = False
 
 try:
     import flashinfer.comm  # noqa: F401
@@ -36,6 +41,126 @@ except ImportError:
 
 
 _PB_TRIM2 = os.environ.get("HBMTP_PB_TRIM2", "0") == "1"
+_QSA_MQA_REUSE_LOGITS = os.environ.get("SGLANG_QSA_MQA_REUSE_LOGITS", "1") == "1"
+_QSA_MQA_TRITON = os.environ.get("SGLANG_QSA_MQA_TRITON", "1") == "1"
+_QSA_MQA_TRITON_BK = int(os.environ.get("SGLANG_QSA_MQA_TRITON_BK", "64"))
+_QSA_MQA_TRITON_SPLITS = int(os.environ.get("SGLANG_QSA_MQA_TRITON_SPLITS", "128"))
+_QSA_MQA_TRITON_WARPS = int(os.environ.get("SGLANG_QSA_MQA_TRITON_WARPS", "4"))
+_DECODE_LOGITS_BUF: dict[tuple, torch.Tensor] = {}
+_LOGGED_REUSE_LOGITS = False
+_LOGGED_TRITON_MQA = False
+
+import triton
+import triton.language as tl
+from sglang.kernels.triton_pdl import PDL, pdl_trigger, pdl_wait
+
+
+@triton.jit
+def _triton_qsa_mqa_decode_kernel(
+    q_ptr,
+    k_ptr,
+    pt_ptr,
+    ctx_ptr,
+    logits_ptr,
+    vt_ptr,
+    stride_qb,
+    stride_qh,
+    stride_kp,
+    stride_kt,
+    stride_ptb,
+    stride_lb,
+    inv_scale,
+    max_keys,
+    HEADS: tl.constexpr,
+    HEADS_PAD: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    NUM_SPLITS: tl.constexpr,
+    HAS_VT: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
+):
+    bx = tl.program_id(0)
+    sp = tl.program_id(1)
+    pdl_wait(USE_PDL)
+    if HAS_VT:
+        vtl = tl.maximum(tl.load(vt_ptr), 0)
+        if bx > vtl:
+            pdl_trigger(USE_PDL)
+            return
+    ctx = tl.maximum(tl.minimum(tl.load(ctx_ptr + bx), max_keys), 0)
+    n_blocks = (ctx + BLOCK_K - 1) // BLOCK_K
+    if sp >= n_blocks:
+        pdl_trigger(USE_PDL)
+        return
+    offs_h = tl.arange(0, HEADS_PAD)
+    offs_d = tl.arange(0, HEAD_DIM)
+    q = tl.load(
+        q_ptr + bx * stride_qb + offs_h[:, None] * stride_qh + offs_d[None, :],
+        mask=offs_h[:, None] < HEADS,
+        other=0.0,
+    )
+    q_t = tl.trans(q)
+    offs_k = tl.arange(0, BLOCK_K)
+    PAGES_PER_BLK: tl.constexpr = BLOCK_K // PAGE_SIZE
+    if PAGES_PER_BLK == 1:
+        for blk in range(sp, n_blocks, NUM_SPLITS):
+            pos = blk * BLOCK_K + offs_k
+            valid = pos < ctx
+            p_idx = tl.maximum(tl.load(pt_ptr + bx * stride_ptb + blk), 0).to(tl.int64)
+            k = tl.load(
+                k_ptr + p_idx * stride_kp + offs_k[:, None] * stride_kt + offs_d[None, :],
+                mask=valid[:, None],
+                other=0.0,
+            )
+            scores = tl.dot(k, q_t, out_dtype=tl.float32)
+            out = tl.sum(tl.maximum(scores, 0.0), axis=1) * inv_scale
+            tl.store(logits_ptr + bx * stride_lb + pos, out, mask=valid)
+    else:
+        sub_p = offs_k // PAGE_SIZE
+        in_p = offs_k % PAGE_SIZE
+        for blk in range(sp, n_blocks, NUM_SPLITS):
+            pos = blk * BLOCK_K + offs_k
+            valid = pos < ctx
+            p_idx = tl.maximum(
+                tl.load(
+                    pt_ptr + bx * stride_ptb + blk * PAGES_PER_BLK + sub_p,
+                    mask=valid,
+                    other=0,
+                ),
+                0,
+            ).to(tl.int64)
+            k = tl.load(
+                k_ptr + p_idx[:, None] * stride_kp + in_p[:, None] * stride_kt + offs_d[None, :],
+                mask=valid[:, None],
+                other=0.0,
+            )
+            scores = tl.dot(k, q_t, out_dtype=tl.float32)
+            out = tl.sum(tl.maximum(scores, 0.0), axis=1) * inv_scale
+            tl.store(logits_ptr + bx * stride_lb + pos, out, mask=valid)
+    pdl_trigger(USE_PDL)
+
+
+def _get_decode_logits_buf(rows: int, max_model_len: int, device: torch.device) -> torch.Tensor:
+    key = (device, max_model_len)
+    buf = _DECODE_LOGITS_BUF.get(key)
+    capturing = torch.cuda.is_current_stream_capturing()
+    if buf is not None and buf.shape[0] >= rows:
+        return buf[:rows, :max_model_len]
+    if capturing or max_model_len < 1024 or (key not in _DECODE_LOGITS_BUF and len(_DECODE_LOGITS_BUF) >= 4):
+        return torch.full((rows, max_model_len), -float("inf"), dtype=torch.float32, device=device)
+    cap_rows = max(64, rows)
+    buf = torch.full((cap_rows, max_model_len), -float("inf"), dtype=torch.float32, device=device)
+    _DECODE_LOGITS_BUF[key] = buf
+    global _LOGGED_REUSE_LOGITS
+    if not _LOGGED_REUSE_LOGITS:
+        _LOGGED_REUSE_LOGITS = True
+        logger.info(
+            "[hb-normal-exact] QSA MQA reused -inf logits buffer active (cap_rows=%d, max_model_len=%d)",
+            cap_rows,
+            max_model_len,
+        )
+    return buf[:rows, :max_model_len]
 
 
 def _validate_q(q: torch.Tensor) -> None:
@@ -404,6 +529,7 @@ if HAS_TILELANG:
         num_stages: int = 3,
         threads: int = 128,
         skip_dead: bool = False,
+        has_vt: bool = False,
     ):
         # The validated MMA layout wants 64 GEMM rows; pages narrower than
         # that (full_page // ratio compressed views) are packed in sub-page
@@ -423,6 +549,7 @@ if HAS_TILELANG:
             PageTable: T.Tensor([batch, max_pages], T.int32),  # type: ignore
             ContextLens: T.Tensor([batch], T.int32),  # type: ignore
             Logits: T.Tensor([batch, max_model_len], T.float32),  # type: ignore
+            VtLens: T.Tensor([1], T.int32),  # type: ignore
             Scale: T.float32,
         ):
             with T.Kernel(
@@ -434,44 +561,132 @@ if HAS_TILELANG:
                 k_shared = T.alloc_shared([GROUP, head_dim], T.bfloat16)
                 scores = T.alloc_fragment([GROUP, heads], T.float32)
                 reduced = T.alloc_fragment([GROUP], T.float32)
-                if not skip_dead:
-                    T.copy(Q[bx, 0, :, :], q_shared)
-                context_len = ContextLens[bx]
-                if not skip_dead or group_block * groups_per_cta * GROUP < context_len:
-                    if skip_dead:
+                row_live = (not has_vt) or (bx <= T.max(VtLens[0], 0))
+                if row_live:
+                    if not skip_dead:
                         T.copy(Q[bx, 0, :, :], q_shared)
-                    for gi in T.Pipelined(groups_per_cta, num_stages=num_stages):
-                        group = group_block * groups_per_cta + gi
-                        if group * GROUP < context_len:
-                            # Python-level unroll: sub_pages is a compile-time
-                            # constant and TileLang's pipeliner rejects dynamic
-                            # inner loops around shared-memory copies.
-                            for sp in range(sub_pages):
-                                if (group * sub_pages + sp) * page_size < context_len:
-                                    T.copy(
-                                        KCache[
-                                            PageTable[bx, group * sub_pages + sp],
-                                            :,
-                                            0,
-                                            :,
-                                        ],
-                                        k_shared[sp * page_size : (sp + 1) * page_size, :],
-                                    )
-                            T.gemm(
-                                k_shared,
-                                q_shared,
-                                scores,
-                                transpose_B=True,
-                                clear_accum=True,
-                                policy=T.GemmWarpPolicy.FullCol,
-                            )
-                            for token, head in T.Parallel(GROUP, heads):
-                                scores[token, head] = T.max(scores[token, head], 0.0)
-                            T.reduce_sum(scores, reduced, dim=1, clear=True)
-                            for token in T.Parallel(GROUP):
-                                position = group * GROUP + token
-                                if position < context_len:
-                                    Logits[bx, position] = reduced[token] / Scale
+                    context_len = ContextLens[bx]
+                    if not skip_dead or group_block * groups_per_cta * GROUP < context_len:
+                        if skip_dead:
+                            T.copy(Q[bx, 0, :, :], q_shared)
+                        for gi in T.Pipelined(groups_per_cta, num_stages=num_stages):
+                            group = group_block * groups_per_cta + gi
+                            if group * GROUP < context_len:
+                                # Python-level unroll: sub_pages is a compile-time
+                                # constant and TileLang's pipeliner rejects dynamic
+                                # inner loops around shared-memory copies.
+                                for sp in range(sub_pages):
+                                    if (group * sub_pages + sp) * page_size < context_len:
+                                        T.copy(
+                                            KCache[
+                                                PageTable[bx, group * sub_pages + sp],
+                                                :,
+                                                0,
+                                                :,
+                                            ],
+                                            k_shared[sp * page_size : (sp + 1) * page_size, :],
+                                        )
+                                T.gemm(
+                                    k_shared,
+                                    q_shared,
+                                    scores,
+                                    transpose_B=True,
+                                    clear_accum=True,
+                                    policy=T.GemmWarpPolicy.FullCol,
+                                )
+                                for token, head in T.Parallel(GROUP, heads):
+                                    scores[token, head] = T.max(scores[token, head], 0.0)
+                                T.reduce_sum(scores, reduced, dim=1, clear=True)
+                                for token in T.Parallel(GROUP):
+                                    position = group * GROUP + token
+                                    if position < context_len:
+                                        Logits[bx, position] = reduced[token] / Scale
+
+        return kernel
+
+
+    @tilelang.jit(
+        pass_configs={
+            tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True,
+            tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: True,
+        }
+    )
+    def _tilelang_qsa_mqa_decode_persistent_kernel(
+        heads: int,
+        head_dim: int,
+        page_size: int = 64,
+        k_ctas: int = 16,
+        num_stages: int = 3,
+        threads: int = 128,
+        has_vt: bool = False,
+    ):
+        """Persistent strided-K TensorCore QSA decode scorer.
+
+        Launches (batch, k_ctas) CTAs (e.g. 256 instead of 16,384), exits
+        immediately when context_len <= skip_le_topk (where fast_topk runs
+        naive_topk without reading logits), and loads Q[bx] once per CTA while
+        keeping full SM120 TensorCore MMA throughput across 4K-256K contexts.
+        """
+        GROUP = 64
+        assert GROUP % page_size == 0, page_size
+        sub_pages = GROUP // page_size
+        batch = T.dynamic("batch")
+        pages = T.dynamic("pages")
+        max_pages = T.dynamic("max_pages")
+        max_model_len = T.dynamic("max_model_len")
+
+        @T.prim_func
+        def kernel(
+            Q: T.Tensor([batch, 1, heads, head_dim], T.bfloat16),  # type: ignore
+            KCache: T.Tensor([pages, page_size, 1, head_dim], T.bfloat16),  # type: ignore
+            PageTable: T.Tensor([batch, max_pages], T.int32),  # type: ignore
+            ContextLens: T.Tensor([batch], T.int32),  # type: ignore
+            Logits: T.Tensor([batch, max_model_len], T.float32),  # type: ignore
+            VtLens: T.Tensor([1], T.int32),  # type: ignore
+            SkipLeTopk: T.int32,
+            Scale: T.float32,
+        ):
+            with T.Kernel(batch, k_ctas, threads=threads) as (bx, k_cta):
+                q_shared = T.alloc_shared([heads, head_dim], T.bfloat16)
+                k_shared = T.alloc_shared([GROUP, head_dim], T.bfloat16)
+                scores = T.alloc_fragment([GROUP, heads], T.float32)
+                reduced = T.alloc_fragment([GROUP], T.float32)
+                row_live = (not has_vt) or (bx <= T.max(VtLens[0], 0))
+                if row_live:
+                    context_len = ContextLens[bx]
+                    if context_len > SkipLeTopk:
+                        eff_len = T.min(context_len, max_model_len)
+                        num_groups = T.ceildiv(eff_len, GROUP)
+                        if k_cta < num_groups:
+                            T.copy(Q[bx, 0, :, :], q_shared)
+                            iters = T.ceildiv(num_groups - k_cta, k_ctas)
+                            for gi in T.Pipelined(iters, num_stages=num_stages):
+                                group = k_cta + gi * k_ctas
+                                for sp in range(sub_pages):
+                                    if (group * sub_pages + sp) * page_size < eff_len:
+                                        T.copy(
+                                            KCache[
+                                                PageTable[bx, group * sub_pages + sp],
+                                                :,
+                                                0,
+                                                :,
+                                            ],
+                                            k_shared[sp * page_size : (sp + 1) * page_size, :],
+                                        )
+                                T.gemm(
+                                    k_shared,
+                                    q_shared,
+                                    scores,
+                                    transpose_B=True,
+                                    clear_accum=True,
+                                    policy=T.GemmWarpPolicy.FullCol,
+                                )
+                                for token, head in T.Parallel(GROUP, heads):
+                                    scores[token, head] = T.max(scores[token, head], 0.0)
+                                T.reduce_sum(scores, reduced, dim=1, clear=True)
+                                for token in T.Parallel(GROUP):
+                                    if group * GROUP + token < eff_len:
+                                        Logits[bx, group * GROUP + token] = reduced[token] / Scale
 
         return kernel
 
@@ -482,6 +697,7 @@ def tilelang_qsa_mqa_prefill(
     row_starts: torch.Tensor,
     row_ends: torch.Tensor,
     score_scale: Optional[float] = None,
+    for_topk_only: bool = False,
 ) -> torch.Tensor:
     """Validated TileLang packed prefill kernel with weights removed."""
 
@@ -499,11 +715,18 @@ def tilelang_qsa_mqa_prefill(
     block_q = max(1, 128 // heads)
     padding = (-rows) % block_q
     padded_rows = rows + padding
-    # Allocate the padded output once. Appending even a few padding rows with
-    # torch.cat would allocate and copy the entire [rows, keys] FP32 matrix,
-    # temporarily doubling the dominant prefill buffer for long contexts.
-    logits = torch.zeros((padded_rows, keys), dtype=torch.float32, device=q.device)
-    q_padded = q.to(torch.bfloat16).contiguous()
+    # When feeding fast_topk directly, only [starts[r], ends[r]) is ever read.
+    # Scaling q by an exact power of 2 near 1/score_scale shifts only the BF16
+    # exponent (0 mantissa rounding -> exact rank order!) while keeping logits
+    # in the same FP16 coarse-bin range for fast_topk's Stage-1 histogram.
+    if for_topk_only:
+        logits = torch.empty((padded_rows, keys), dtype=torch.float32, device=q.device)
+        scale_val = score_scale or math.sqrt(head_dim)
+        inv_pow2 = math.ldexp(1.0, -int(round(math.log2(scale_val))))
+        q_padded = (q.to(torch.bfloat16) * inv_pow2).contiguous()
+    else:
+        logits = torch.zeros((padded_rows, keys), dtype=torch.float32, device=q.device)
+        q_padded = q.to(torch.bfloat16).contiguous()
     starts = row_starts.to(device=q.device, dtype=torch.int32).contiguous()
     ends = row_ends.to(device=q.device, dtype=torch.int32).contiguous()
     if padding:
@@ -540,8 +763,9 @@ def tilelang_qsa_mqa_prefill(
     # A leading-dimension slice that retains every column is already
     # contiguous, so do not copy this large matrix again when removing padding.
     logits = logits[:rows]
-    logits.div_(score_scale or math.sqrt(head_dim))
-    _tilelang_qsa_mqa_mask_kernel()(logits, starts[:rows], ends[:rows])
+    if not for_topk_only:
+        logits.div_(score_scale or math.sqrt(head_dim))
+        _tilelang_qsa_mqa_mask_kernel()(logits, starts[:rows], ends[:rows])
     return logits
 
 
@@ -682,6 +906,11 @@ def tilelang_qsa_mqa_decode(
     context_lens: torch.Tensor,
     max_model_len: int,
     score_scale: Optional[float] = None,
+    vt_lens: Optional[torch.Tensor] = None,
+    *,
+    skip_fill: bool = False,
+    skip_le_topk: int = 0,
+    persistent_k_ctas: int = 0,
 ) -> torch.Tensor:
     """Validated TileLang paged decode kernel with weights removed."""
 
@@ -694,13 +923,74 @@ def tilelang_qsa_mqa_decode(
             "TileLang QSA decode requires a compressed page size of "
             f"8/16/32/64 (64-row GEMM sub-page packing), got {page_size}"
         )
-    logits = torch.full(
-        (q.shape[0], max_model_len),
-        -float("inf"),
-        dtype=torch.float32,
-        device=q.device,
-    )
     if not q.shape[0] or not max_model_len:
+        return torch.empty((q.shape[0], max_model_len), dtype=torch.float32, device=q.device)
+    if skip_fill:
+        logits = torch.empty(
+            (q.shape[0], max_model_len),
+            dtype=torch.float32,
+            device=q.device,
+        )
+    elif _QSA_MQA_REUSE_LOGITS:
+        logits = _get_decode_logits_buf(q.shape[0], max_model_len, q.device)
+    else:
+        logits = torch.full(
+            (q.shape[0], max_model_len),
+            -float("inf"),
+            dtype=torch.float32,
+            device=q.device,
+        )
+    if persistent_k_ctas == 0 and _QSA_MQA_TRITON and q.is_cuda:
+        q_bf16 = q.to(torch.bfloat16).contiguous()
+        k_bf16 = k_cache.to(torch.bfloat16).contiguous()
+        pt_i32 = page_table.to(device=q.device, dtype=torch.int32).contiguous()
+        ctx_i32 = context_lens.to(device=q.device, dtype=torch.int32).contiguous()
+        vt_arg = vt_lens if vt_lens is not None else ctx_i32[:1]
+        query_heads, head_dim = q_bf16.shape[1:]
+        heads_pad = max(16, triton.next_power_of_2(query_heads))
+        block_k = max(page_size, _QSA_MQA_TRITON_BK)
+        if block_k % page_size != 0:
+            block_k = page_size
+        num_splits = _QSA_MQA_TRITON_SPLITS
+        inv_scale = 1.0 / float(score_scale or math.sqrt(head_dim))
+        max_keys = min(int(max_model_len), int(pt_i32.shape[1]) * page_size)
+        global _LOGGED_TRITON_MQA
+        if not _LOGGED_TRITON_MQA:
+            _LOGGED_TRITON_MQA = True
+            logger.info(
+                "[hb-normal-exact] QSA MQA Triton persistent decode active (BK=%d, splits=%d, warps=%d, page_size=%d, heads=%d)",
+                block_k,
+                num_splits,
+                _QSA_MQA_TRITON_WARPS,
+                page_size,
+                query_heads,
+            )
+        _triton_qsa_mqa_decode_kernel[(q_bf16.shape[0], num_splits)](
+            q_bf16,
+            k_bf16,
+            pt_i32,
+            ctx_i32,
+            logits,
+            vt_arg,
+            q_bf16.stride(0),
+            q_bf16.stride(1),
+            k_bf16.stride(0),
+            k_bf16.stride(1),
+            pt_i32.stride(0),
+            logits.stride(0),
+            inv_scale,
+            max_keys,
+            HEADS=query_heads,
+            HEADS_PAD=heads_pad,
+            HEAD_DIM=head_dim,
+            PAGE_SIZE=page_size,
+            BLOCK_K=block_k,
+            NUM_SPLITS=num_splits,
+            HAS_VT=vt_lens is not None,
+            USE_PDL=PDL,
+            launch_pdl=PDL,
+            num_warps=_QSA_MQA_TRITON_WARPS,
+        )
         return logits
     # The validated MMA layout requires N (the Q-head dimension) to be a
     # multiple of eight. Zero-padding preserves the weight-free head sum.
@@ -715,17 +1005,41 @@ def tilelang_qsa_mqa_decode(
             ],
             dim=1,
         )
-    _tilelang_qsa_mqa_decode_kernel(
-        heads=kernel_heads, head_dim=head_dim, page_size=page_size,
-        skip_dead=_PB_TRIM2,
-    )(
-        q_kernel.unsqueeze(1).contiguous(),
-        k_cache.to(torch.bfloat16).contiguous(),
-        page_table.to(device=q.device, dtype=torch.int32).contiguous(),
-        context_lens.to(device=q.device, dtype=torch.int32).contiguous(),
-        logits,
-        float(score_scale or math.sqrt(head_dim)),
-    )
+    ctx_i32 = context_lens.to(device=q.device, dtype=torch.int32).contiguous()
+    vt_arg = vt_lens if vt_lens is not None else ctx_i32[:1]
+    k_bf16 = k_cache if (k_cache.dtype == torch.bfloat16 and k_cache.is_contiguous()) else k_cache.to(torch.bfloat16).contiguous()
+    pt_i32 = page_table if (page_table.dtype == torch.int32 and page_table.is_contiguous()) else page_table.to(device=q.device, dtype=torch.int32).contiguous()
+    if persistent_k_ctas > 0:
+        _tilelang_qsa_mqa_decode_persistent_kernel(
+            heads=kernel_heads,
+            head_dim=head_dim,
+            page_size=page_size,
+            k_ctas=persistent_k_ctas,
+            has_vt=vt_lens is not None,
+        )(
+            q_kernel.unsqueeze(1).contiguous(),
+            k_bf16,
+            pt_i32,
+            ctx_i32,
+            logits,
+            vt_arg,
+            int(skip_le_topk),
+            float(score_scale or math.sqrt(head_dim)),
+        )
+    else:
+        _tilelang_qsa_mqa_decode_kernel(
+            heads=kernel_heads, head_dim=head_dim, page_size=page_size,
+            skip_dead=_PB_TRIM2,
+            has_vt=vt_lens is not None,
+        )(
+            q_kernel.unsqueeze(1).contiguous(),
+            k_bf16,
+            pt_i32,
+            ctx_i32,
+            logits,
+            vt_arg,
+            float(score_scale or math.sqrt(head_dim)),
+        )
     return logits
 
 
@@ -735,9 +1049,12 @@ def qsa_mqa_prefill(
     row_starts: torch.Tensor,
     row_ends: torch.Tensor,
     score_scale: Optional[float] = None,
+    for_topk_only: bool = False,
 ) -> torch.Tensor:
     if q.is_cuda and HAS_TILELANG:
-        return tilelang_qsa_mqa_prefill(q, k, row_starts, row_ends, score_scale)
+        return tilelang_qsa_mqa_prefill(
+            q, k, row_starts, row_ends, score_scale, for_topk_only=for_topk_only
+        )
     return torch_qsa_mqa_prefill(q, k, row_starts, row_ends, score_scale)
 
 
@@ -748,10 +1065,36 @@ def qsa_mqa_decode(
     context_lens: torch.Tensor,
     max_model_len: int,
     score_scale: Optional[float] = None,
+    vt_lens: Optional[torch.Tensor] = None,
+    *,
+    skip_fill: bool = False,
+    skip_le_topk: int = 0,
+    num_real_heads: Optional[int] = None,
 ) -> torch.Tensor:
-    if q.is_cuda and HAS_TILELANG:
+    global _HB_1K_QSA_LOGGED
+    if q.is_cuda and (_QSA_MQA_TRITON or HAS_TILELANG):
+        if _HB_1K_QSA_OPT and HAS_TILELANG:
+            batch = int(q.shape[0])
+            k_ctas = 32 if batch >= 2 else 128
+            if not _HB_1K_QSA_LOGGED:
+                _HB_1K_QSA_LOGGED = True
+                logger.info(
+                    "[hb-1k-kernel] QSA persistent-K TensorCore MQA decode active "
+                    "(k_ctas=%d, skip_fill=%s, skip_le_topk=%d)",
+                    k_ctas,
+                    skip_fill,
+                    skip_le_topk,
+                )
+            return tilelang_qsa_mqa_decode(
+                q, k_cache, page_table, context_lens, max_model_len, score_scale,
+                vt_lens=vt_lens,
+                skip_fill=skip_fill,
+                skip_le_topk=skip_le_topk,
+                persistent_k_ctas=k_ctas,
+            )
         return tilelang_qsa_mqa_decode(
-            q, k_cache, page_table, context_lens, max_model_len, score_scale
+            q, k_cache, page_table, context_lens, max_model_len, score_scale,
+            vt_lens=vt_lens,
         )
     return torch_qsa_mqa_decode(
         q, k_cache, page_table, context_lens, max_model_len, score_scale

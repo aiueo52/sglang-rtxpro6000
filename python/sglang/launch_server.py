@@ -66,9 +66,65 @@ def run_server(server_args):
         launch_server(server_args)
     else:
         # Default mode: HTTP mode.
-        from sglang.srt.entrypoints.http_server import launch_server
+        if os.getenv("SGLANG_FAST_FRONT") == "1":
+            from sglang.srt.entrypoints.engine import (
+                Engine,
+                init_tokenizer_manager,
+                run_detokenizer_process,
+                run_scheduler_process,
+            )
 
-        launch_server(server_args)
+            http_mod_box = []
+
+            def _preimport_http_server():
+                import sglang.srt.entrypoints.http_server as _http_server
+
+                http_mod_box.append(_http_server)
+
+            (
+                tokenizer_manager,
+                template_manager,
+                port_args,
+                scheduler_init_result,
+                subprocess_watchdog,
+                _weight_cache_daemon_procs,
+            ) = Engine._launch_subprocesses(
+                server_args=server_args,
+                init_tokenizer_manager_func=init_tokenizer_manager,
+                run_scheduler_process_func=run_scheduler_process,
+                run_detokenizer_process_func=run_detokenizer_process,
+                on_workers_spawned=_preimport_http_server,
+            )
+            http_server = (
+                http_mod_box[0]
+                if http_mod_box
+                else __import__(
+                    "sglang.srt.entrypoints.http_server",
+                    fromlist=["_setup_and_run_http_server"],
+                )
+            )
+            from sglang.srt.environ import envs
+
+            if envs.SGLANG_RUST_SERVER.get():
+                from sglang.srt.runtime_context import get_serving
+
+                if not get_serving().skip_server_warmup:
+                    http_server._execute_server_warmup(server_args)
+                http_server.logger.info("The server is fired up and ready to roll!")
+                scheduler_init_result.block_until_scheduler_exits()
+            else:
+                http_server._setup_and_run_http_server(
+                    server_args,
+                    tokenizer_manager,
+                    template_manager,
+                    port_args,
+                    scheduler_init_result.scheduler_infos,
+                    subprocess_watchdog,
+                )
+        else:
+            from sglang.srt.entrypoints.http_server import launch_server
+
+            launch_server(server_args)
 
 
 if __name__ == "__main__":

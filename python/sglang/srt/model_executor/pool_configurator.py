@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 """Memory pool configurators for profiling and sizing KV cache pools.
 
 Each model architecture has its own configurator that computes pool sizes

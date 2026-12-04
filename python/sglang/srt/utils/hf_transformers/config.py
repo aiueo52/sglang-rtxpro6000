@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 # Copyright 2023-2024 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -17,7 +19,6 @@ from pathlib import Path
 from typing import Optional
 
 from transformers import PretrainedConfig
-from transformers.models.auto.modeling_auto import MODEL_FOR_CAUSAL_LM_MAPPING_NAMES
 
 from sglang.srt.configs.model_config_parser_registry import (
     ModelConfigParserBase,
@@ -31,16 +32,15 @@ from ..hf_transformers_patches import _ensure_gguf_version
 from .common import (
     _CONFIG_REGISTRY,
     AutoConfig,
-    DeepseekVLV2Config,
     _is_deepseek_ocr2_model,
     _is_deepseek_ocr_model,
     _override_v_head_dim_if_zero,
     check_gguf_file,
+    ensure_config_registered,
     get_hf_text_config,
     gguf_sidecar_dir,
     resolve_runai_obj_uri,
 )
-from .gguf_native import build_gguf_config, has_native_gguf_support
 from .mistral_utils import is_mistral_model, load_mistral_config
 
 
@@ -65,6 +65,7 @@ def _try_load_longcat_config(model, revision: Optional[str], **kwargs):
     config_dict, _ = PretrainedConfig.get_config_dict(
         model, revision=revision, **kwargs
     )
+    ensure_config_registered(config_dict)
     architectures = config_dict.get("architectures") or []
     if not any(arch in _LONGCAT_ARCHS for arch in architectures):
         return None
@@ -131,6 +132,8 @@ class HfModelConfigParser(ModelConfigParserBase):
         is_ocr2 = _is_deepseek_ocr2_model(config)
 
         if is_ocr2:
+            from sglang.srt.configs.deepseek_ocr import DeepseekVLV2Config
+
             _override_v_head_dim_if_zero(config)
             config.model_type = "deepseek-ocr"
             _set_architectures(config, "DeepseekOCRForCausalLM")
@@ -140,9 +143,9 @@ class HfModelConfigParser(ModelConfigParserBase):
             model_type = config.model_type
             if model_type == "deepseek_vl_v2" and is_ocr:
                 model_type = "deepseek-ocr"
-            config = _CONFIG_REGISTRY[model_type].from_pretrained(
-                model, revision=revision
-            )
+            target_cls = _CONFIG_REGISTRY[model_type]
+            if type(config) is not target_cls:
+                config = target_cls.from_pretrained(model, revision=revision)
 
             # Re-check after reloading config from registry
             if _is_deepseek_ocr_model(config) or _is_deepseek_ocr2_model(config):
@@ -235,11 +238,14 @@ def get_config(
             )
         _ensure_gguf_version()
         gguf_has_sidecar_config = gguf_sidecar_dir(model, "config.json") is not None
-        if not gguf_has_sidecar_config and has_native_gguf_support(model):
-            config = build_gguf_config(model)
-            if model_override_args:
-                config.update(model_override_args)
-            return config
+        if not gguf_has_sidecar_config:
+            from .gguf_native import build_gguf_config, has_native_gguf_support
+
+            if has_native_gguf_support(model):
+                config = build_gguf_config(model)
+                if model_override_args:
+                    config.update(model_override_args)
+                return config
         if not gguf_has_sidecar_config:
             kwargs["gguf_file"] = model
         model = Path(model).parent
@@ -275,6 +281,10 @@ def get_config(
                 setattr(config, key, value)
 
     if is_gguf and not gguf_has_sidecar_config:
+        from transformers.models.auto.modeling_auto import (
+            MODEL_FOR_CAUSAL_LM_MAPPING_NAMES,
+        )
+
         if config.model_type not in MODEL_FOR_CAUSAL_LM_MAPPING_NAMES:
             raise RuntimeError(
                 f"Can't get gguf config for {config.model_type}. Place a "

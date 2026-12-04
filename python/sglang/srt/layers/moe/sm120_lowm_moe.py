@@ -1,0 +1,366 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 aiueo52 and contributors
+
+"""SM120 Low-M NVFP4 W4A16 Fused MoE runner (hb-exp-fp4moe).
+
+Zero-copy in-place reader for ModelOpt NVFP4 weights ([512, 1280, 1280] / [512, 2560, 320])
+and CUTLASS 128x4 swizzled E4M3 blockscales, with exact bit-identical VT + P2 + OEA + Q14
+batch-consensus routing prologue.
+
+Controlled by environment variables (default OFF for safe opt-in):
+  SGLANG_SM120_LOWM_MOE=1              enable fast path for M <= MAX_M
+  SGLANG_SM120_LOWM_MOE_MAX_M=32       max token rows handled (default 32, <= 64)
+  SGLANG_SM120_LOWM_MOE_VARIANT=0      0=auto (M<=4 V4_c4cs; M>=5 Hyb_TCw8_V4c8cs)
+  SGLANG_SM120_LOWM_MOE_FP32_OUT=0     1=FP32 atomic accumulation + cast (default 0: hw red.bf16x2)
+  SGLANG_SM120_LOWM_MOE_SO=<path>      optional prebuilt sm120_lowm_moe.so path
+"""
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import logging
+import os
+import shutil
+import subprocess
+import sys
+import threading
+from pathlib import Path
+from typing import Optional
+
+import torch
+
+logger = logging.getLogger(__name__)
+
+_E = 512
+_H = 2560
+_I = 640
+_TOPK = 10
+_MAX_M_HARD = 64
+
+_ENABLED = os.environ.get("SGLANG_SM120_LOWM_MOE", "0").lower() in ("1", "true", "yes", "on")
+_MAX_M = min(_MAX_M_HARD, max(0, int(os.environ.get("SGLANG_SM120_LOWM_MOE_MAX_M", "32") or "32")))
+_VARIANT = int(os.environ.get("SGLANG_SM120_LOWM_MOE_VARIANT", "0") or "0")
+_FP32_OUT = os.environ.get("SGLANG_SM120_LOWM_MOE_FP32_OUT", "0").lower() in ("1", "true", "yes", "on")
+_ENABLE_PDL = os.environ.get("SGLANG_SM120_LOWM_MOE_PDL", "1").lower() not in ("0", "false", "no", "off")
+
+_LOCK = threading.RLock()
+_EXT = None
+_EXT_FAILED = False
+_WORKSPACES: dict[torch.device, dict[str, torch.Tensor]] = {}
+_LOGGED_INIT = False
+_LOGGED_SHAPES: set[tuple[int, bool, bool]] = set()
+
+
+def is_enabled() -> bool:
+    return _ENABLED and _MAX_M >= 1
+
+
+def _jit_cache_so_path() -> Optional[Path]:
+    here = Path(__file__).resolve().parent
+    src = here / "csrc" / "sm120_lowm_moe.cu"
+    if not src.is_file():
+        return None
+    src_hash = hashlib.sha256(src.read_bytes()).hexdigest()[:16]
+    py_tag = f"py{sys.version_info.major}{sys.version_info.minor}"
+    cache_dir = Path(
+        os.environ.get(
+            "SGLANG_JIT_CACHE_DIR",
+            os.path.expanduser("~/.cache/sglang/jit"),
+        )
+    )
+    return cache_dir / f"sm120_lowm_moe_sm120a_{py_tag}_{src_hash}.so"
+
+
+def _find_cuda_home() -> Optional[str]:
+    for cand in (
+        os.environ.get("CUDA_HOME"),
+        str(Path(os.environ["CUDACXX"]).resolve().parent.parent) if os.environ.get("CUDACXX") else None,
+        str(Path(shutil.which("nvcc")).resolve().parent.parent) if shutil.which("nvcc") else None,
+        "/usr/local/cuda",
+    ):
+        if cand and (Path(cand) / "bin" / "nvcc").is_file():
+            return cand
+    return None
+
+
+def _auto_build_so() -> Optional[Path]:
+    here = Path(__file__).resolve().parent
+    builder = here / "csrc" / "build_sm120_lowm_moe.py"
+    target = _jit_cache_so_path()
+    if target is None or not builder.is_file():
+        return None
+    if target.is_file():
+        return target
+    cuda_home = _find_cuda_home()
+    if not cuda_home:
+        return None
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = target.with_suffix(f".tmp.{os.getpid()}.so")
+    try:
+        res = subprocess.run(
+            [sys.executable, str(builder), "--out", str(tmp_out), "--cuda-home", cuda_home],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0 or not tmp_out.is_file():
+            logger.warning(
+                "[hb-sm120-lowm-moe] JIT build failed (rc=%s): %s",
+                res.returncode,
+                (res.stderr or res.stdout)[-400:],
+            )
+            return None
+        os.replace(tmp_out, target)
+        return target
+    finally:
+        if tmp_out.exists():
+            try:
+                tmp_out.unlink()
+            except OSError:
+                pass
+
+
+def _find_prebuilt_so() -> Optional[Path]:
+    env_so = os.environ.get("SGLANG_SM120_LOWM_MOE_SO", "").strip()
+    if env_so:
+        p = Path(env_so)
+        if p.is_file():
+            return p
+        logger.warning("[hb-sm120-lowm-moe] SGLANG_SM120_LOWM_MOE_SO=%s not found", env_so)
+    here = Path(__file__).resolve().parent
+    candidates = [
+        here / "sm120_lowm_moe.so",
+        here / "csrc" / "sm120_lowm_moe.so",
+    ]
+    jit_so = _jit_cache_so_path()
+    if jit_so is not None:
+        candidates.append(jit_so)
+    for c in candidates:
+        if c.is_file():
+            return c
+    return _auto_build_so()
+
+
+def _load_ext():
+    global _EXT, _EXT_FAILED, _LOGGED_INIT
+    if _EXT is not None:
+        return _EXT
+    if _EXT_FAILED:
+        return None
+    with _LOCK:
+        if _EXT is not None:
+            return _EXT
+        if _EXT_FAILED:
+            return None
+        try:
+            so_path = _find_prebuilt_so()
+            if so_path is None:
+                raise FileNotFoundError(
+                    "sm120_lowm_moe.so not found; set SGLANG_SM120_LOWM_MOE_SO or build csrc/sm120_lowm_moe.cu"
+                )
+            spec = importlib.util.spec_from_file_location("sm120_lowm_moe", str(so_path))
+            if spec is None or spec.loader is None:
+                raise RuntimeError(f"Failed to create import spec for {so_path}")
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _EXT = mod
+            if not _LOGGED_INIT:
+                _LOGGED_INIT = True
+                print(
+                    f"[hb-sm120-lowm-moe] loaded {so_path} | max_m={_MAX_M} variant={_VARIANT} "
+                    f"fp32_out={int(_FP32_OUT)} pdl={int(_ENABLE_PDL)}",
+                    flush=True,
+                )
+            return _EXT
+        except Exception as exc:
+            _EXT_FAILED = True
+            logger.warning("[hb-sm120-lowm-moe] disabled (load failed): %s", exc)
+            return None
+
+
+def _get_workspace(device: torch.device) -> Optional[dict[str, torch.Tensor]]:
+    dev = torch.device(device)
+    ws = _WORKSPACES.get(dev)
+    if ws is not None:
+        return ws
+    if dev.type == "cuda" and torch.cuda.is_current_stream_capturing():
+        return None
+    with _LOCK:
+        if dev not in _WORKSPACES:
+            # Total workspace < 1 MB per GPU (pre-allocated before CUDA graph capture!)
+            _WORKSPACES[dev] = dict(
+                ws_int=torch.zeros((16 + 3 * _E + _MAX_M_HARD * _TOPK,), dtype=torch.int32, device=dev),
+                ws_w=torch.zeros((_MAX_M_HARD * _TOPK,), dtype=torch.float32, device=dev),
+                ws_act=torch.empty((_MAX_M_HARD * _TOPK, _I), dtype=torch.bfloat16, device=dev),
+                ws_f32_out=torch.zeros((_MAX_M_HARD, _H), dtype=torch.float32, device=dev)
+                if _FP32_OUT
+                else torch.empty((1,), dtype=torch.float32, device=dev),
+            )
+    return _WORKSPACES[dev]
+
+
+def _prune_params() -> tuple[float, int, int, int]:
+    from sglang.srt.layers.moe import prune_singleton
+
+    if not prune_singleton.IN_PROLOGUE:
+        return 0.0, 1, 2, 64
+    tau = float(
+        os.environ.get(
+            "FLASHINFER_MOE_PRUNE_SINGLETON_TAU",
+            os.environ.get("SGLANG_MOE_PRUNE_SINGLETON_TAU", "0"),
+        )
+        or "0"
+    )
+    min_rank = max(
+        1,
+        int(
+            os.environ.get(
+                "FLASHINFER_MOE_PRUNE_MIN_RANK",
+                os.environ.get("SGLANG_MOE_PRUNE_MIN_RANK", "1"),
+            )
+            or "1"
+        ),
+    )
+    min_rows = int(
+        os.environ.get(
+            "FLASHINFER_MOE_PRUNE_MIN_ROWS",
+            os.environ.get("SGLANG_MOE_PRUNE_MIN_ROWS", "2"),
+        )
+        or "2"
+    )
+    max_rows = int(
+        os.environ.get(
+            "FLASHINFER_MOE_PRUNE_MAX_ROWS",
+            os.environ.get("SGLANG_MOE_PRUNE_MAX_ROWS", "64"),
+        )
+        or "64"
+    )
+    return tau, min_rank, min_rows, max_rows
+
+
+def maybe_run_sm120_lowm_moe(
+    *,
+    x: torch.Tensor,
+    x_sf: Optional[torch.Tensor],
+    output: torch.Tensor,
+    output_dtype: torch.dtype,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    w13_weight: torch.Tensor,
+    w2_weight: torch.Tensor,
+    quant_scales: Optional[list[torch.Tensor]],
+    quant_info,
+    runner_config,
+    vt_lens: Optional[torch.Tensor],
+    oea_kwargs: dict,
+    enable_alltoall: bool,
+    policy_kwargs: dict,
+) -> Optional[torch.Tensor]:
+    """Execute zero-copy SM120 Low-M NVFP4 W4A16 MoE when eligible; return None to fall back to CUTLASS."""
+    if not is_enabled():
+        return None
+    if quant_info.quant_type != "fp4":
+        return None
+    if quant_info.expert_tier is not None or enable_alltoall:
+        return None
+    if quant_info.moe_tp_size != 1 or quant_info.moe_ep_size != 1:
+        return None
+
+    # Eagerly pre-load extension & <1MB workspace on the first non-capturing FP4 MoE call
+    # (even if that call is a large prefill M > _MAX_M) so CUDA graph capture never sees a cold workspace.
+    capturing = x.is_cuda and torch.cuda.is_current_stream_capturing()
+    if x.is_cuda and not capturing:
+        _load_ext()
+        _get_workspace(x.device)
+
+    if policy_kwargs:
+        return None
+    if x_sf is not None or not x.is_cuda or x.dtype != torch.bfloat16 or output_dtype != torch.bfloat16:
+        return None
+    if not runner_config.is_gated or str(runner_config.activation).lower() not in ("silu", "swiglu"):
+        return None
+
+    m = int(x.shape[0])
+    if m < 1 or m > _MAX_M or int(x.shape[1]) != _H:
+        return None
+    if int(topk_ids.shape[1]) != _TOPK or int(topk_weights.shape[1]) != _TOPK:
+        return None
+    if w13_weight.shape != (_E, 2 * _I, _H // 2) or w2_weight.shape != (_E, _H, _I // 2):
+        return None
+    if quant_scales is None or len(quant_scales) != 6:
+        return None
+    if "oea_stats" in oea_kwargs:
+        # Delegate to FlashInfer when live OEA stats instrumentation is requested.
+        return None
+
+    a1_q, w13_sf_swz, g1_alphas, a2_q, w2_sf_swz, g2_alphas = quant_scales
+    if (
+        a1_q.numel() != 1
+        or a2_q.numel() != 1
+        or g1_alphas.numel() != _E
+        or g2_alphas.numel() != _E
+        or a1_q.dtype != torch.float32
+        or a2_q.dtype != torch.float32
+        or g1_alphas.dtype != torch.float32
+        or g2_alphas.dtype != torch.float32
+    ):
+        return None
+
+    ext = _load_ext()
+    if ext is None:
+        return None
+    ws = _get_workspace(x.device)
+    if ws is None:
+        return None
+
+    if not x.is_contiguous():
+        x = x.contiguous()
+    ids_i32 = topk_ids if topk_ids.dtype == torch.int32 else topk_ids.to(torch.int32)
+    if not ids_i32.is_contiguous():
+        ids_i32 = ids_i32.contiguous()
+    w_f32 = topk_weights if topk_weights.dtype == torch.float32 else topk_weights.to(torch.float32)
+    if not w_f32.is_contiguous():
+        w_f32 = w_f32.contiguous()
+
+    oea_k0 = oea_kwargs.get("oea_k0", None)
+    vt_arg = vt_lens if (vt_lens is not None and vt_lens.is_cuda and vt_lens.dtype == torch.int32) else None
+    prune_tau, prune_min_rank, prune_min_rows, prune_max_rows = _prune_params()
+
+    key = (m, vt_arg is not None, oea_k0 is not None, capturing)
+    if key not in _LOGGED_SHAPES:
+        _LOGGED_SHAPES.add(key)
+        print(
+            f"[hb-sm120-lowm-moe] active: M={m} vt={int(vt_arg is not None)} "
+            f"oea={int(oea_k0 is not None)} tau={prune_tau} variant={_VARIANT} capturing={int(capturing)}",
+            flush=True,
+        )
+
+    ext.forward(
+        x,
+        ids_i32,
+        w_f32,
+        w13_weight,
+        w13_sf_swz,
+        g1_alphas,
+        a1_q,
+        w2_weight,
+        w2_sf_swz,
+        g2_alphas,
+        a2_q,
+        output,
+        ws["ws_int"],
+        ws["ws_w"],
+        ws["ws_act"],
+        ws["ws_f32_out"],
+        vt_arg,
+        oea_k0,
+        prune_tau,
+        prune_min_rank,
+        prune_min_rows,
+        prune_max_rows,
+        _VARIANT,
+        _FP32_OUT,
+        _ENABLE_PDL,
+        False,
+    )
+    return output

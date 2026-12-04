@@ -16,8 +16,8 @@ import os as _os
 
 _W8A16_GEMV_ENABLED = _os.environ.get("SGLANG_FP8_W8A16_GEMV", "0") == "1"
 _W8A16_GEMV_MAX_M = int(_os.environ.get("SGLANG_FP8_W8A16_GEMV_MAX_M", "16"))
-if _W8A16_GEMV_MAX_M > 32:
-    raise ValueError("SGLANG_FP8_W8A16_GEMV_MAX_M must be <= 32")
+if _W8A16_GEMV_MAX_M > 64:
+    raise ValueError("SGLANG_FP8_W8A16_GEMV_MAX_M must be <= 64")
 from torch.nn import Module
 from torch.nn.parameter import Parameter
 
@@ -997,6 +997,7 @@ class Fp8LinearMethod(LinearMethodBase):
             and not self.use_mxfp8
             and x.dim() == 2
             and x.shape[0] <= get_gemv_m_limit(_W8A16_GEMV_MAX_M)
+            and (x.shape[0] <= 32 or layer.weight.shape[1] <= 4096)
             and x.dtype == torch.bfloat16
             and layer.weight.dtype == torch.float8_e4m3fn
             and layer.weight_scale.numel() == layer.weight.shape[1]

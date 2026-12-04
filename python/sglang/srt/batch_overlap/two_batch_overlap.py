@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 from __future__ import annotations
 
 import copy
@@ -25,13 +27,6 @@ from sglang.srt.layers.moe import (
     get_moe_a2a_backend,
     get_tbo_token_distribution_threshold,
     is_tbo_enabled,
-)
-from sglang.srt.layers.moe.token_dispatcher import (
-    DeepEPDispatcher,
-    MooncakeEPDispatcher,
-    MoriEPDispatcher,
-    NixlEPDispatcher,
-    PplxDispatcher,
 )
 from sglang.srt.layers.moe.token_dispatcher.base import BaseDispatcher
 from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -1087,23 +1082,33 @@ class MaybeTboDeepEPDispatcher(BaseDispatcher):
         super().__init__()
         num_inner_dispatchers = 2 if is_tbo_enabled() else 1
         if get_moe_a2a_backend().is_deepep():
+            from sglang.srt.layers.moe.token_dispatcher import DeepEPDispatcher
+
             self._inners = [
                 DeepEPDispatcher(**kwargs) for _ in range(num_inner_dispatchers)
             ]
         elif get_moe_a2a_backend().is_mooncake():
+            from sglang.srt.layers.moe.token_dispatcher import MooncakeEPDispatcher
+
             self._inners = [
                 MooncakeEPDispatcher(**kwargs) for _ in range(num_inner_dispatchers)
             ]
         elif get_moe_a2a_backend().is_mori():
+            from sglang.srt.layers.moe.token_dispatcher import MoriEPDispatcher
+
             self._inners = [
                 MoriEPDispatcher(instance_id=i, **kwargs)
                 for i in range(num_inner_dispatchers)
             ]
         elif get_moe_a2a_backend().is_nixl():
+            from sglang.srt.layers.moe.token_dispatcher import NixlEPDispatcher
+
             self._inners = [
                 NixlEPDispatcher(**kwargs) for _ in range(num_inner_dispatchers)
             ]
         elif get_moe_a2a_backend().is_pplx():
+            from sglang.srt.layers.moe.token_dispatcher import PplxDispatcher
+
             self._inners = [
                 PplxDispatcher(**kwargs) for _ in range(num_inner_dispatchers)
             ]

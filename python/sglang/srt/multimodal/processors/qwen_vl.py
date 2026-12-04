@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 import math
 import os
 import re
@@ -17,21 +19,48 @@ from sglang.srt.managers.schedule_batch import (
     MultimodalDataItem,
     MultimodalProcessorOutput,
 )
-from sglang.srt.models.interns2_mobius import (
-    InternS2MobiusForConditionalGeneration,
-)
-from sglang.srt.models.interns2preview import InternS2PreviewForConditionalGeneration
-from sglang.srt.models.qwen2_5_vl import Qwen2_5_VLForConditionalGeneration
-from sglang.srt.models.qwen2_vl import Qwen2VLForConditionalGeneration
-from sglang.srt.models.qwen3_5 import (
-    Qwen3_5ForConditionalGeneration,
-    Qwen3_5MoeForConditionalGeneration,
-)
-from sglang.srt.models.qwen3_5_mtp import Qwen3_5ForCausalLMMTP
-from sglang.srt.models.qwen3_omni_moe import Qwen3OmniMoeForConditionalGeneration
-from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
-from sglang.srt.models.qwen3_vl_moe import Qwen3VLMoeForConditionalGeneration
-from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration
+if os.getenv("SGLANG_FAST_FRONT") == "1":
+    InternS2MobiusForConditionalGeneration = type(
+        "InternS2MobiusForConditionalGeneration", (), {}
+    )
+    InternS2PreviewForConditionalGeneration = type(
+        "InternS2PreviewForConditionalGeneration", (), {}
+    )
+    Qwen2_5_VLForConditionalGeneration = type(
+        "Qwen2_5_VLForConditionalGeneration", (), {}
+    )
+    Qwen2VLForConditionalGeneration = type("Qwen2VLForConditionalGeneration", (), {})
+    Qwen3_5ForConditionalGeneration = type("Qwen3_5ForConditionalGeneration", (), {})
+    Qwen3_5MoeForConditionalGeneration = type(
+        "Qwen3_5MoeForConditionalGeneration", (), {}
+    )
+    Qwen3_5ForCausalLMMTP = type("Qwen3_5ForCausalLMMTP", (), {})
+    Qwen3OmniMoeForConditionalGeneration = type(
+        "Qwen3OmniMoeForConditionalGeneration", (), {}
+    )
+    Qwen3VLForConditionalGeneration = type("Qwen3VLForConditionalGeneration", (), {})
+    Qwen3VLMoeForConditionalGeneration = type(
+        "Qwen3VLMoeForConditionalGeneration", (), {}
+    )
+    Qwen4ExpForConditionalGeneration = type("Qwen4ExpForConditionalGeneration", (), {})
+else:
+    from sglang.srt.models.interns2_mobius import (
+        InternS2MobiusForConditionalGeneration,
+    )
+    from sglang.srt.models.interns2preview import (
+        InternS2PreviewForConditionalGeneration,
+    )
+    from sglang.srt.models.qwen2_5_vl import Qwen2_5_VLForConditionalGeneration
+    from sglang.srt.models.qwen2_vl import Qwen2VLForConditionalGeneration
+    from sglang.srt.models.qwen3_5 import (
+        Qwen3_5ForConditionalGeneration,
+        Qwen3_5MoeForConditionalGeneration,
+    )
+    from sglang.srt.models.qwen3_5_mtp import Qwen3_5ForCausalLMMTP
+    from sglang.srt.models.qwen3_omni_moe import Qwen3OmniMoeForConditionalGeneration
+    from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
+    from sglang.srt.models.qwen3_vl_moe import Qwen3VLMoeForConditionalGeneration
+    from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor as SGLangBaseProcessor,
 )

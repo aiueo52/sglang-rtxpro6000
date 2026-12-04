@@ -203,8 +203,11 @@ class AdaptiveStepSlot:
         self.switch_grace_batches = cfg.get("switch_grace_batches", 0)
         self._grace_until = 0
 
-        if initial_steps in self.candidate_steps:
-            self.current_steps = initial_steps
+        slot_initial = cfg.get("initial_steps", initial_steps)
+        if not isinstance(slot_initial, int) or isinstance(slot_initial, bool):
+            raise ValueError("initial_steps must be an int")
+        if slot_initial in self.candidate_steps:
+            self.current_steps = slot_initial
         else:
             self.current_steps = self.candidate_steps[len(self.candidate_steps) // 2]
 

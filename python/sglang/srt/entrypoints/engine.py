@@ -52,54 +52,90 @@ import zmq
 
 from sglang._front_timing import front_phase
 from sglang.srt.arg_groups.overrides import resolving_view
-from sglang.srt.elastic_ep.expert_backup_manager import run_expert_backup_manager
 from sglang.srt.entrypoints.engine_info_bootstrap_server import (
     EngineInfoBootstrapServer,
 )
 from sglang.srt.entrypoints.engine_score_mixin import EngineScoreMixin
 from sglang.srt.entrypoints.EngineBase import EngineBase
 from sglang.srt.environ import envs
-from sglang.srt.managers.data_parallel_controller import (
-    SCHEDULER_PIDS_ARG,
-    run_data_parallel_controller_process,
+
+_IO_STRUCT_NAMES = (
+    "CloseSessionReqInput",
+    "DestroyWeightsUpdateGroupReqInput",
+    "EmbeddingReqInput",
+    "GenerateReqInput",
+    "GetWeightsByNameReqInput",
+    "InitWeightsUpdateGroupReqInput",
+    "LoadLoRAAdapterFromTensorsReqInput",
+    "LoadLoRAAdapterReqInput",
+    "MultimodalDataInputFormat",
+    "OpenSessionReqInput",
+    "ProfileReq",
+    "ProfileReqType",
+    "ReleaseMemoryOccupationReqInput",
+    "ResumeMemoryOccupationReqInput",
+    "ReturnHiddenStatesMode",
+    "RpcReqInput",
+    "RpcReqOutput",
+    "UnloadLoRAAdapterReqInput",
+    "UpdateWeightFromDiskReqInput",
+    "UpdateWeightsFromDistributedReqInput",
+    "UpdateWeightsFromIPCReqInput",
+    "UpdateWeightsFromTensorReqInput",
+    "sock_recv",
+    "sock_send",
 )
-from sglang.srt.managers.detokenizer_manager import run_detokenizer_process
-from sglang.srt.managers.io_struct import (
-    CloseSessionReqInput,
-    DestroyWeightsUpdateGroupReqInput,
-    EmbeddingReqInput,
-    GenerateReqInput,
-    GetWeightsByNameReqInput,
-    InitWeightsUpdateGroupReqInput,
-    LoadLoRAAdapterFromTensorsReqInput,
-    LoadLoRAAdapterReqInput,
-    MultimodalDataInputFormat,
-    OpenSessionReqInput,
-    ProfileReq,
-    ProfileReqType,
-    ReleaseMemoryOccupationReqInput,
-    ResumeMemoryOccupationReqInput,
-    ReturnHiddenStatesMode,
-    RpcReqInput,
-    RpcReqOutput,
-    UnloadLoRAAdapterReqInput,
-    UpdateWeightFromDiskReqInput,
-    UpdateWeightsFromDistributedReqInput,
-    UpdateWeightsFromIPCReqInput,
-    UpdateWeightsFromTensorReqInput,
-    sock_recv,
-    sock_send,
-)
-from sglang.srt.managers.multi_tokenizer_mixin import (
-    MultiTokenizerRouter,
-    run_multi_detokenizer_router_process,
-)
-from sglang.srt.managers.scheduler import run_scheduler_process
-from sglang.srt.managers.tokenizer_manager import TokenizerManager
+_IO_STRUCT_LOADED = False
+
+
+def _ensure_io_struct_loaded():
+    global _IO_STRUCT_LOADED
+    if _IO_STRUCT_LOADED:
+        return
+    from sglang.srt.managers import io_struct as _io_struct
+
+    g = globals()
+    for _name in _IO_STRUCT_NAMES:
+        g[_name] = getattr(_io_struct, _name)
+    _IO_STRUCT_LOADED = True
+
+
+if os.getenv("SGLANG_FAST_FRONT") != "1":
+    _ensure_io_struct_loaded()
+
+
+def __getattr__(name: str):
+    if name in _IO_STRUCT_NAMES:
+        _ensure_io_struct_loaded()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+if os.getenv("SGLANG_FAST_FRONT") == "1":
+    SCHEDULER_PIDS_ARG = "scheduler_pids"
+    from sglang.srt.entrypoints._spawn_trampoline import (
+        run_data_parallel_controller_process_trampoline as run_data_parallel_controller_process,
+        run_detokenizer_process_trampoline as run_detokenizer_process,
+        run_multi_detokenizer_router_process_trampoline as run_multi_detokenizer_router_process,
+        run_scheduler_process_trampoline as run_scheduler_process,
+    )
+else:
+    from sglang.srt.elastic_ep.expert_backup_manager import run_expert_backup_manager
+    from sglang.srt.managers.data_parallel_controller import (
+        SCHEDULER_PIDS_ARG,
+        run_data_parallel_controller_process,
+    )
+    from sglang.srt.managers.detokenizer_manager import run_detokenizer_process
+    from sglang.srt.managers.multi_tokenizer_mixin import (
+        MultiTokenizerRouter,
+        run_multi_detokenizer_router_process,
+    )
+    from sglang.srt.managers.scheduler import run_scheduler_process
+    from sglang.srt.managers.tokenizer_manager import TokenizerManager
+    from sglang.srt.parser.template_detection import resolve_auto_parsers
+    from sglang.srt.parser.template_manager import TemplateManager
+
 from sglang.srt.observability.startup_time import build_engine_startup_time
 from sglang.srt.observability.trace import process_tracing_init, trace_set_thread_info
-from sglang.srt.parser.template_detection import resolve_auto_parsers
-from sglang.srt.parser.template_manager import TemplateManager
 from sglang.srt.plugins import load_plugins
 from sglang.srt.runtime_context import (
     get_disagg,
@@ -162,12 +198,17 @@ def init_tokenizer_manager(
     TokenizerManagerClass: Optional[TokenizerManager] = None,
 ) -> Tuple[TokenizerManager, TemplateManager]:
     # Launch tokenizer process
-    TokenizerManagerClass = TokenizerManagerClass or TokenizerManager
+    if TokenizerManagerClass is None:
+        from sglang.srt.managers.tokenizer_manager import TokenizerManager as _TM
+
+        TokenizerManagerClass = _TM
     tokenizer_manager = TokenizerManagerClass(server_args, port_args)
     front_phase("tokenizer_processor_done")
 
     # Initialize templates
-    template_manager = TemplateManager()
+    from sglang.srt.parser.template_manager import TemplateManager as _TmplM
+
+    template_manager = _TmplM()
     template_manager.initialize_templates(
         tokenizer_manager=tokenizer_manager,
         model_path=get_model().model_path,
@@ -240,6 +281,7 @@ class Engine(EngineScoreMixin, EngineBase):
         The arguments of this function is the same as `sglang/srt/server_args.py::ServerArgs`.
         Please refer to `ServerArgs` for the documentation.
         """
+        _ensure_io_struct_loaded()
 
         # Ensure plugins are loaded before ServerArgs construction,
         # so hooks on ServerArgs.__post_init__ fire correctly.
@@ -1037,6 +1079,7 @@ class Engine(EngineScoreMixin, EngineBase):
         run_detokenizer_process_func: Callable,
         port_args: Optional[PortArgs] = None,
         placement_group=None,
+        on_workers_spawned: Optional[Callable[[], None]] = None,
     ) -> Tuple[
         TokenizerManager,
         TemplateManager,
@@ -1072,6 +1115,8 @@ class Engine(EngineScoreMixin, EngineBase):
         # pipeline; after the plugins, which may register the parser detected.
         parsers = resolving_view(server_args)
         if parsers.reasoning_parser == "auto" or parsers.tool_call_parser == "auto":
+            from sglang.srt.parser.template_detection import resolve_auto_parsers
+
             resolve_auto_parsers(server_args)
         front_phase("server_args_done")
 
@@ -1140,6 +1185,10 @@ class Engine(EngineScoreMixin, EngineBase):
             server_args.enable_elastic_expert_backup
             and server_args.elastic_ep_backend is not None
         ):
+            from sglang.srt.elastic_ep.expert_backup_manager import (
+                run_expert_backup_manager,
+            )
+
             run_expert_backup_manager(server_args, port_args)
 
         if server_args.node_rank >= 1:
@@ -1211,8 +1260,13 @@ class Engine(EngineScoreMixin, EngineBase):
             )
         else:
             # Launch multi-tokenizer router
+            from sglang.srt.managers.multi_tokenizer_mixin import MultiTokenizerRouter
+
             tokenizer_manager = MultiTokenizerRouter(server_args, port_args)
             template_manager = None
+
+        if on_workers_spawned is not None:
+            on_workers_spawned()
 
         startup_complete = False
         try:
@@ -1238,16 +1292,21 @@ class Engine(EngineScoreMixin, EngineBase):
             subprocess_watchdog.start()
             startup_complete = True
         finally:
-            if not startup_complete and isinstance(tokenizer_manager, TokenizerManager):
-                if (
-                    envs.SGLANG_MM_PREWARM_POOL.get()
-                    and tokenizer_manager.mm_processor is not None
-                ):
-                    try:
-                        tokenizer_manager.mm_processor.shutdown()
-                    except Exception:
-                        logger.exception("Failed to stop the multimodal processor")
-                tokenizer_manager.cuda_vmm_feature_transport.shutdown()
+            if not startup_complete:
+                from sglang.srt.managers.tokenizer_manager import (
+                    TokenizerManager as _TM,
+                )
+
+                if isinstance(tokenizer_manager, _TM):
+                    if (
+                        envs.SGLANG_MM_PREWARM_POOL.get()
+                        and tokenizer_manager.mm_processor is not None
+                    ):
+                        try:
+                            tokenizer_manager.mm_processor.shutdown()
+                        except Exception:
+                            logger.exception("Failed to stop the multimodal processor")
+                    tokenizer_manager.cuda_vmm_feature_transport.shutdown()
 
         return (
             tokenizer_manager,
@@ -1284,11 +1343,16 @@ class Engine(EngineScoreMixin, EngineBase):
 
             kill_process_tree(os.getpid(), include_parent=False, wait_timeout=60)
         finally:
-            if isinstance(self.tokenizer_manager, TokenizerManager):
-                mm_processor = getattr(self.tokenizer_manager, "mm_processor", None)
-                if mm_processor is not None:
-                    mm_processor.shutdown()
-                self.tokenizer_manager.cuda_vmm_feature_transport.shutdown()
+            if self.tokenizer_manager is not None:
+                from sglang.srt.managers.tokenizer_manager import (
+                    TokenizerManager as _TM,
+                )
+
+                if isinstance(self.tokenizer_manager, _TM):
+                    mm_processor = getattr(self.tokenizer_manager, "mm_processor", None)
+                    if mm_processor is not None:
+                        mm_processor.shutdown()
+                    self.tokenizer_manager.cuda_vmm_feature_transport.shutdown()
 
     def __enter__(self):
         return self

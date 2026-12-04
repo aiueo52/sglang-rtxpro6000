@@ -76,14 +76,27 @@ _is_npu = is_npu()
 _DEBUG_ASSERT = envs.SGLANG_IS_IN_CI.get()
 
 
-@torch.compile(dynamic=True, disable=_is_npu)
-def _assert_nonneg_and_invalidate(
+_compiled_assert_nonneg_and_invalidate = None
+
+
+def _assert_nonneg_and_invalidate_impl(
     values: torch.Tensor, buf: torch.Tensor, indices: torch.Tensor
 ) -> None:
     """Fused: assert all `values >= 0` and scatter -1 into `buf[indices]`.
     Compiled so the reduction + assert + scatter run as one kernel launch."""
     torch._assert_async((values >= 0).all())
     buf[indices] = -1
+
+
+def _assert_nonneg_and_invalidate(
+    values: torch.Tensor, buf: torch.Tensor, indices: torch.Tensor
+) -> None:
+    global _compiled_assert_nonneg_and_invalidate
+    if _compiled_assert_nonneg_and_invalidate is None:
+        _compiled_assert_nonneg_and_invalidate = torch.compile(
+            _assert_nonneg_and_invalidate_impl, dynamic=True, disable=_is_npu
+        )
+    _compiled_assert_nonneg_and_invalidate(values, buf, indices)
 
 
 def resolve_forward_inputs(batch: ScheduleBatch, future_map: FutureMap) -> None:

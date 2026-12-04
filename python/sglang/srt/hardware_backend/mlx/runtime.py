@@ -1,8 +1,9 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 """Runtime gate for the opt-in MLX backend on Apple silicon."""
 
 from functools import lru_cache
 
-import torch
 from packaging.version import InvalidVersion, Version
 
 from sglang.srt.environ import envs
@@ -29,6 +30,8 @@ def _is_stable_at_least(raw_version: object, minimum: Version) -> bool:
 
 @lru_cache(maxsize=1)
 def _validate_runtime() -> None:
+    import torch
+
     try:
         import mlx.core as mx
     except ImportError:

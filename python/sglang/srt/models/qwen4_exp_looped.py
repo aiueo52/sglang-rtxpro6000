@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 aiueo52 and contributors
-#
-# Recurrent-depth adapter math and checkpoint format adapted from
-# jasontitus/loopedqwen (MIT License, Copyright (c) 2026 Jason Titus;
-# see third_party_licenses/flash-next-fast/LICENSE.loopedqwen).
+
 """Looped Qwen3.8-Flash-Next (`qwen4_exp`) runtime for SGLang / Hyperburst.
 
 Implements frozen-trunk recurrent depth (`T = 1..8`) with:
@@ -1642,14 +1639,31 @@ class LoopedQwen4Runtime(nn.Module):
                             else None
                         ),
                     )
-            hidden_states = _materialize(hidden_states)
-
             if ple_side is not None and ple_side._rnd_side_state is not None:
                 raise RuntimeError("R3-PLE side stream was forked but never joined")
             _commit_ple_batch(ple_batch, forward_batch)
 
-            hc_hidden_states = hidden_states
-            hidden_states, _ = model.hyper_connection_mixer.mix(hidden_states)
+            from sglang.srt.layers.hyperconnection import GatedResidual
+            from sglang.srt.models.qwen4_exp import _HB_1K_DRAFT_MISC_FUSED
+
+            if (
+                _HB_1K_DRAFT_MISC_FUSED
+                and isinstance(hidden_states, _PendingHCCombine)
+                and isinstance(model.hyper_connection_mixer, GatedResidual)
+            ):
+                hidden_states, hc_hidden_states = (
+                    hidden_states.hc.combine_then_final_mix(
+                        hidden_states.block_output,
+                        hidden_states.residuals,
+                        model.hyper_connection_mixer,
+                        hidden_states.shared_output,
+                        hidden_states.shared_gate,
+                    )
+                )
+            else:
+                hidden_states = _materialize(hidden_states)
+                hc_hidden_states = hidden_states
+                hidden_states, _ = model.hyper_connection_mixer.mix(hidden_states)
             if not forward_batch.forward_mode.is_idle():
                 return hidden_states, hc_hidden_states
             if len(aux_hidden_states) == 0:

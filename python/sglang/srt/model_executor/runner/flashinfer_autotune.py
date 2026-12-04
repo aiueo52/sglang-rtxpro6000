@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 # Copyright 2023-2026 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -268,6 +270,10 @@ def flashinfer_autotune_context(model_runner: ModelRunner, *, run_lm_head: bool)
             autotune_cache,
         )
 
+    import os
+    import time
+
+    _t_at0 = time.perf_counter()
     # Run warmup on the non-default stream to avoid NCCL 2.29+ cudaMemcpyBatchAsync
     # calls on default stream (unsupported by CUDA) when --enable-symm-mem is used.
     mr.forward_stream.wait_stream(torch.cuda.current_stream())
@@ -282,13 +288,101 @@ def flashinfer_autotune_context(model_runner: ModelRunner, *, run_lm_head: bool)
         ), autotune_dummy_run_mode(run_lm_head=run_lm_head):
             yield
     torch.cuda.current_stream().wait_stream(mr.forward_stream)
+    if os.getenv("SGLANG_FRONT_TIMING") == "1":
+        logger.info(
+            "[hb-boot-prof] flashinfer_autotune is_draft=%s run_lm_head=%s elapsed=%.3fs",
+            mr.is_draft_worker,
+            run_lm_head,
+            time.perf_counter() - _t_at0,
+        )
     logger.info("FlashInfer autotune completed.")
+
+
+_FAST_AUTOTUNE_FILE_CACHE: dict[tuple[str, int], dict] = {}
+_FAST_AUTOTUNE_TR_LOADED = False
+
+
+def _try_fast_load_autotune_cache(model_runner: ModelRunner) -> bool:
+    """Load pre-tuned FlashInfer tactics straight from the validated JSON cache
+    when ``SGLANG_FAST_FRONT=1`` on single-rank TP=1, skipping redundant
+    dummy forwards across target/draft/adaptive passes."""
+    global _FAST_AUTOTUNE_TR_LOADED
+    import os
+    import time
+
+    if (
+        os.getenv("SGLANG_FAST_FRONT") != "1"
+        or os.getenv("SGLANG_FAST_AUTOTUNE_CACHE", "1") == "0"
+        or not envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.get()
+        or _autotune_tactic_sync_group(model_runner.tp_group) is not None
+    ):
+        return False
+
+    cache_path = flashinfer_autotune_cache_path(model_runner)
+    try:
+        st = cache_path.stat()
+    except OSError:
+        return False
+
+    t0 = time.perf_counter()
+    from flashinfer.autotuner import AutoTuner
+
+    tuner = AutoTuner.get()
+    cache_key = (str(cache_path), st.st_mtime_ns)
+    cached_configs = _FAST_AUTOTUNE_FILE_CACHE.get(cache_key)
+    if cached_configs is not None:
+        with tuner._lock:
+            tuner._file_configs.update(cached_configs)
+            tuner._logged_file_hits.clear()
+    else:
+        with tuner._lock:
+            prev_configs = dict(tuner._file_configs)
+            tuner._file_configs.clear()
+            tuner._logged_file_hits.clear()
+        ok = tuner.load_configs(str(cache_path))
+        with tuner._lock:
+            loaded_configs = dict(tuner._file_configs)
+            tuner._file_configs.clear()
+            tuner._file_configs.update(prev_configs)
+            if ok and loaded_configs:
+                tuner._file_configs.update(loaded_configs)
+                _FAST_AUTOTUNE_FILE_CACHE[cache_key] = loaded_configs
+            else:
+                return False
+
+    if not _FAST_AUTOTUNE_TR_LOADED and os.environ.get("SGLANG_TACTIC_ROWS") == "1":
+        try:
+            from flashinfer.fused_moe import tactic_rows_policy
+
+            tactic_rows_policy.load_policy(capturing=False)
+            _FAST_AUTOTUNE_TR_LOADED = True
+        except Exception:
+            pass
+
+    if os.getenv("SGLANG_FRONT_TIMING") == "1":
+        logger.info(
+            "[hb-boot-prof] flashinfer_autotune FAST_CACHE_HIT is_draft=%s entries=%d memo=%s elapsed=%.4fs cache=%s",
+            model_runner.is_draft_worker,
+            len(tuner._file_configs),
+            cached_configs is not None,
+            time.perf_counter() - t0,
+            cache_path,
+        )
+    else:
+        logger.info(
+            "FlashInfer autotune fast-loaded %d cached tactics from %s.",
+            len(tuner._file_configs),
+            cache_path,
+        )
+    return True
 
 
 def run_flashinfer_autotune_forward(
     model_runner: ModelRunner, forward_fn: Callable[[], None], *, run_lm_head: bool
 ) -> None:
     """Run flashinfer autotune forward."""
+    if _try_fast_load_autotune_cache(model_runner):
+        return
     with flashinfer_autotune_context(model_runner, run_lm_head=run_lm_head):
         forward_fn()
 

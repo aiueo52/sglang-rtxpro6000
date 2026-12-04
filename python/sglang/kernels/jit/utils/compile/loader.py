@@ -1,13 +1,17 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 """``load_jit``: resolve a request, reuse a cached build, or make one."""
 
 from __future__ import annotations
 
 import contextlib
 import fcntl
+import functools
 import logging
 import os
 import pathlib
 import shutil
+import sys
 import uuid
 from typing import TYPE_CHECKING, List, Tuple
 
@@ -28,6 +32,27 @@ if TYPE_CHECKING:
     from tvm_ffi import Module
 
     _DISABLE_TORCH_COMPILE = lambda f: f
+elif os.getenv("SGLANG_FAST_FRONT") == "1" and "torch._dynamo" not in sys.modules:
+
+    def _DISABLE_TORCH_COMPILE(fn):
+        _disabled_fn = None
+
+        @functools.wraps(fn)
+        def _lazy_disabled(*args, **kwargs):
+            nonlocal _disabled_fn
+            if "torch._dynamo" in sys.modules:
+                if _disabled_fn is None:
+                    _disabled_fn = torch.compiler.disable(fn)
+                return _disabled_fn(*args, **kwargs)
+            return fn(*args, **kwargs)
+
+        _lazy_disabled._torchdynamo_disable = True
+        _lazy_disabled._torchdynamo_disable_msg = None
+        _lazy_disabled._torchdynamo_orig_callable = fn
+        _lazy_disabled._torchdynamo_wrapper_id = id(_lazy_disabled)
+        _lazy_disabled._torchdynamo_disable_recursive = True
+        return _lazy_disabled
+
 else:
     # NOTE: this is not friendly to type checking
     _DISABLE_TORCH_COMPILE = torch.compiler.disable

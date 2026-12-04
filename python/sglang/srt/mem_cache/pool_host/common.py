@@ -87,7 +87,7 @@ class HostPinTask:
         return buffer, time.perf_counter() - started, duration
 
 
-def prepin_host_arena() -> None:
+def prepin_host_arena(device: int | None = None) -> None:
     """Start populating and registering the process-wide host arena."""
     global _prepin_task, _prepin_register_device, _prepin_pending_regions
     with _prepin_lock:
@@ -105,7 +105,8 @@ def prepin_host_arena() -> None:
         if n == 0:
             return
         if os.environ.get("SGLANG_HICACHE_PREPIN_ASYNC") == "1":
-            device = torch.cuda.current_device()
+            if device is None:
+                device = torch.cuda.current_device()
             # With SGLANG_HICACHE_PREPIN_LATE=1 the prepin starts after the
             # load and can still run during the CUDA graph captures. A cudaHostRegister
             # from another thread during a capture invalidates it, so the
@@ -569,12 +570,41 @@ def alloc_registered_memfd(
     # (default 0 = one register for the whole table, as before).
     populate_chunk = _ple_chunk_bytes("SGLANG_PLE_EARLY_POPULATE_CHUNK_MB", 1024, mmap.PAGESIZE)
     register_chunk = _ple_chunk_bytes("SGLANG_PLE_EARLY_REGISTER_CHUNK_MB", 0, mmap.PAGESIZE)
+    try:
+        pop_threads = max(
+            1,
+            min(
+                16,
+                int(
+                    os.environ.get(
+                        "SGLANG_PLE_EARLY_POPULATE_THREADS",
+                        "8" if release_gil else "1",
+                    )
+                ),
+            ),
+        )
+    except ValueError:
+        pop_threads = 8 if release_gil else 1
     if os.environ.get("SGLANG_PLE_EARLY_POPULATE", "write") == "write":
-        advise = partial(_madvise_without_gil, mm) if release_gil else mm.madvise
         chunk = populate_chunk
         try:
-            for offset in range(0, alloc_bytes, chunk):
-                advise(_MADV_POPULATE_WRITE, offset, min(chunk, alloc_bytes - offset))
+            if release_gil and pop_threads > 1 and alloc_bytes > chunk:
+                offsets = range(0, alloc_bytes, chunk)
+
+                def _pop_one(off: int) -> None:
+                    _madvise_without_gil(
+                        mm, _MADV_POPULATE_WRITE, off, min(chunk, alloc_bytes - off)
+                    )
+
+                with ThreadPoolExecutor(
+                    max_workers=pop_threads, thread_name_prefix="ple-pop"
+                ) as pool:
+                    for fut in [pool.submit(_pop_one, off) for off in offsets]:
+                        fut.result()
+            else:
+                advise = partial(_madvise_without_gil, mm) if release_gil else mm.madvise
+                for offset in range(0, alloc_bytes, chunk):
+                    advise(_MADV_POPULATE_WRITE, offset, min(chunk, alloc_bytes - offset))
         except OSError:
             pass  # Registration will fault in any pages that are still missing.
     populated = time.perf_counter()
@@ -604,6 +634,17 @@ def alloc_registered_memfd(
             n_bytes, populated - started, time.perf_counter() - populated,
             populate_chunk >> 20, pieces,
         )
+    if (
+        os.environ.get("SGLANG_FAST_FRONT") == "1"
+        and os.environ.get("SGLANG_HICACHE_PREPIN_LATE") == "1"
+        and os.environ.get("SGLANG_HICACHE_PREPIN_AFTER_PLE", "1") != "0"
+    ):
+        dev_idx = (
+            cuda_device.index
+            if isinstance(cuda_device, torch.device) and cuda_device.index is not None
+            else (cuda_device if isinstance(cuda_device, int) else None)
+        )
+        prepin_host_arena(device=dev_idx)
     return tensor
 
 

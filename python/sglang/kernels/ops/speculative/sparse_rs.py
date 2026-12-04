@@ -170,6 +170,128 @@ def _draft_finalize_kernel(
         tl.store(pointer=Positions + row, value=tl.load(Positions + row) + 1)
 
 
+@triton.jit
+def _block_pruned_topk_m1(
+    Logits, keys, VOCAB: tl.constexpr, KB: tl.constexpr, CTA_BN: tl.constexpr
+):
+    """Exact global top-KB via block-max pruning.
+
+    Because `_logit_keys` embeds `(0xFFFFFFFF - index)` in its low 32 bits, every key
+    across the vocabulary is strictly unique. Therefore, for any disjoint partition into
+    blocks of size `CTA_BN` with block maxima `keys[b]`, all global top-KB elements are
+    mathematically guaranteed to reside inside the KB blocks with the largest `keys[b]`.
+    We extract those KB blocks and run a single `tl.topk` over `KB * CTA_BN` logits.
+    """
+    MIN_I64: tl.constexpr = -9223372036854775807 - 1
+    top_blks = tl.topk(x=keys, k=KB)
+    valid_blk = top_blks > MIN_I64
+    blk_ids = (0xFFFFFFFF - (top_blks & 0xFFFFFFFF)) // CTA_BN
+    safe_blk = tl.where(valid_blk, blk_ids, 0)
+    sub_offs = tl.arange(start=0, end=CTA_BN)
+    cand_idx_2d = safe_blk[:, None] * CTA_BN + sub_offs[None, :]
+    cand_mask_2d = valid_blk[:, None] & (cand_idx_2d < VOCAB)
+    cand_idx = tl.reshape(cand_idx_2d, (KB * CTA_BN,))
+    cand_mask = tl.reshape(cand_mask_2d, (KB * CTA_BN,))
+    cand_vals = tl.load(
+        pointer=Logits + cand_idx, mask=cand_mask, other=-float("inf")
+    ).to(tl.float32)
+    cand_keys = _logit_keys(vals=cand_vals, indices=cand_idx.to(tl.int64))
+    cand_keys = tl.where(condition=cand_mask, x=cand_keys, y=MIN_I64)
+    return tl.topk(x=cand_keys, k=KB)
+
+
+@triton.jit
+def _draft_finalize_fused_m1_kernel(
+    Logits, Keys, Temps, TopKs, TopPs, MinPs, Uniforms, HotTokens,
+    Probs, Tokens, TopkP, TopkIndex, Positions, DraftTokens,
+    stride_q, stride_t, stride_u, stride_chain, column, temp_scale, onehot_above,
+    VOCAB: tl.constexpr, CANDIDATES: tl.constexpr, K: tl.constexpr, KB: tl.constexpr,
+    HAS_MIN_P: tl.constexpr, HAS_MAP: tl.constexpr,
+    HAS_TEMP_SCALE: tl.constexpr, HAS_ONEHOT: tl.constexpr, GREEDY_FAST: tl.constexpr,
+    WRITE_POSITION: tl.constexpr, WRITE_CHAIN: tl.constexpr, BLOCK: tl.constexpr,
+    CTA_BN: tl.constexpr,
+    Conf, PartialMax, PartialSum,
+    Product, Lengths, Predicate, Forwards, DL: tl.constexpr,
+    DL_COL: tl.constexpr, DL_STEPS: tl.constexpr, DL_TAU: tl.constexpr,
+    WRITE_PROB: tl.constexpr, SPLITS: tl.constexpr, SPLIT_BLOCK: tl.constexpr,
+):
+    """M=1 finalize consuming per-CTA partials directly (greedy) or exact block-pruned top-K (sampling)."""
+    row = tl.program_id(0).to(tl.int64)
+    if WRITE_PROB:
+        soffs = tl.arange(start=0, end=SPLIT_BLOCK)
+        pmax = tl.load(pointer=PartialMax + soffs, mask=soffs < SPLITS, other=-float("inf"))
+        psum = tl.load(pointer=PartialSum + soffs, mask=soffs < SPLITS, other=0.0)
+        gmax = tl.max(pmax, axis=0)
+        terms = tl.where(pmax == -float("inf"), 0.0, psum * tl.exp(pmax - gmax))
+        confidence = 1.0 / tl.sum(terms, axis=0)
+        tl.store(pointer=Conf + row, value=confidence)
+        if DL:
+            keep, product = dl_decision(confidence, tl.load(Product), DL_TAU)
+            tl.store(Product, product)
+            if keep:
+                tl.store(Lengths, DL_COL + 1)
+            tl.store(Predicate, keep & (DL_COL + 1 < DL_STEPS))
+            tl.store(Forwards, tl.load(Forwards) + 1)
+    offs = tl.arange(start=0, end=BLOCK)
+    keys = tl.load(
+        pointer=Keys + offs,
+        mask=offs < CANDIDATES,
+        other=-9223372036854775807 - 1,
+    )
+    if GREEDY_FAST:
+        if tl.load(pointer=TopKs + row) == 1:
+            best = tl.full(shape=(KB,), value=0, dtype=tl.int64) + tl.max(input=keys, axis=0)
+        else:
+            best = _block_pruned_topk_m1(Logits, keys, VOCAB, KB, CTA_BN)
+    else:
+        best = _block_pruned_topk_m1(Logits, keys, VOCAB, KB, CTA_BN)
+    indices = 0xFFFFFFFF - (best & 0xFFFFFFFF)
+    ordered = ((best >> 32) + 0x80000000).to(tl.uint32)
+    bits = tl.where(condition=ordered & 0x80000000 != 0, x=ordered ^ 0x80000000, y=ordered ^ 0xFFFFFFFF)
+    ranks = tl.arange(start=0, end=KB)
+    vals = tl.where(condition=ranks < K, x=bits.to(tl.float32, bitcast=True), y=-float("inf"))
+    maximum = tl.max(vals, axis=0)
+    temperature = tl.load(Temps + row).to(tl.float32)
+    if HAS_TEMP_SCALE:
+        temperature = tl.where(condition=temperature > 0, x=temperature * temp_scale, y=1.0)
+    else:
+        temperature = tl.where(condition=temperature > 0, x=temperature, y=1.0)
+    weights = tl.where(condition=vals == maximum, x=1.0, y=tl.exp((vals - maximum) / temperature))
+    top_k = tl.load(TopKs + row)
+    weights = tl.where(condition=(ranks < K) & ((ranks < top_k) | (top_k <= 0)), x=weights, y=0.0)
+    probs = weights / tl.sum(weights, axis=0)
+    prefix_hi, prefix_lo = tl.associative_scan(
+        input=(probs, tl.full(shape=(KB,), value=0.0, dtype=tl.float32)), axis=0, combine_fn=_sum_compensated,
+    )
+    exclusive = (prefix_hi + prefix_lo) - probs
+    probs = tl.where(condition=(exclusive < tl.load(TopPs + row)) | (ranks == 0), x=probs, y=0.0)
+    if HAS_MIN_P:
+        p0 = tl.sum(tl.where(condition=ranks == 0, x=probs, y=0.0), axis=0)
+        probs = tl.where(condition=probs >= p0 * tl.load(MinPs + row), x=probs, y=0.0)
+    probs = probs / tl.sum(probs, axis=0)
+    if HAS_ONEHOT:
+        p0 = tl.sum(tl.where(condition=ranks == 0, x=probs, y=0.0), axis=0)
+        probs = tl.where(condition=p0 >= onehot_above, x=(ranks == 0).to(tl.float32), y=probs)
+    cdf = tl.cumsum(probs, axis=0)
+    u = tl.load(Uniforms + row * stride_u) * tl.sum(probs, axis=0)
+    pick = tl.min(tl.where(condition=(cdf > u) & (probs > 0), x=ranks, y=KB), axis=0)
+    last = tl.max(tl.where(condition=probs > 0, x=ranks, y=0), axis=0)
+    pick = tl.where(condition=pick == KB, x=last, y=pick)
+    tokens = indices
+    if HAS_MAP:
+        tokens = tl.load(pointer=HotTokens + indices, mask=ranks < K, other=0)
+    draft_token = tl.sum(tl.where(condition=ranks == pick, x=indices, y=0), axis=0)
+    target_token = tl.sum(tl.where(condition=ranks == pick, x=tokens, y=0), axis=0)
+    tl.store(pointer=Probs + row * stride_q + ranks, value=probs, mask=ranks < K)
+    tl.store(pointer=Tokens + row * stride_t + ranks, value=tokens, mask=ranks < K)
+    tl.store(pointer=TopkP + row, value=tl.sum(tl.where(condition=ranks == pick, x=probs, y=0.0), axis=0))
+    tl.store(pointer=TopkIndex + row, value=target_token if WRITE_CHAIN else draft_token)
+    if WRITE_CHAIN and not DL:
+        tl.store(pointer=DraftTokens + row * stride_chain + column, value=target_token)
+    if WRITE_POSITION:
+        tl.store(pointer=Positions + row, value=tl.load(Positions + row) + 1)
+
+
 def _plain_row_args(*, dummy):
     # Disabled draft-extend operands get a valid dummy pointer; constexpr flags gate them off.
     return dict(
@@ -217,7 +339,7 @@ def _rs_proposal_sparse(
     *, next_token_logits, temperatures, top_ks, top_ps, uniforms, k, min_ps, hot_token_id,
     positions, draft_tokens, draft_token_column, draft_support_probs, draft_support_tokens,
     topk_impl, temp_scale, onehot_above, greedy_fast, accept_lens, num_tokens_per_req,
-    hidden_states, write_rows, write_prob, pb_state=None, pb_conf=None,
+    hidden_states, write_rows, write_prob, pb_state=None, pb_conf=None, hb_partials=None,
 ):
     assert temp_scale > 0 and 0 <= onehot_above <= 1
     assert next_token_logits.ndim == 2 and next_token_logits.stride(1) == 1
@@ -295,13 +417,45 @@ def _rs_proposal_sparse(
         assert hidden_states is None and not write_rows
         if write_prob:
             # Write scalar DL confidence directly to the caller's VT column.
-            _, splits = _proposal_split(vocab=vocab, k_block=k_block)
             conf = pb_conf if pb_state is not None else torch.empty(size=(n,), dtype=torch.float32, device=device)
-            partial_max = torch.empty(size=(n, splits), dtype=torch.float32, device=device)
-            partial_sum = torch.empty(size=(n, splits), dtype=torch.float32, device=device)
-            row_args = dict(_plain_row_args(dummy=next_token_logits), PartialMax=partial_max,
-                            PartialSum=partial_sum, WRITE_PROB=True)
+            if hb_partials is None:
+                _, splits = _proposal_split(vocab=vocab, k_block=k_block)
+                partial_max = torch.empty(size=(n, splits), dtype=torch.float32, device=device)
+                partial_sum = torch.empty(size=(n, splits), dtype=torch.float32, device=device)
+                row_args = dict(_plain_row_args(dummy=next_token_logits), PartialMax=partial_max,
+                                PartialSum=partial_sum, WRITE_PROB=True)
     if n == 0:
+        return probs, tokens, topk_p, topk_index, hidden_out, rows_out, conf
+    if hb_partials is not None and accept_lens is None and n == 1 and topk_impl == "triton":
+        pkeys, pmax, psum = hb_partials
+        splits = pmax.shape[1]
+        assert vocab % splits == 0, f"vocab={vocab} must be divisible by splits={splits}"
+        cta_bn = vocab // splits
+        if write_prob and conf is None:
+            conf = pb_conf if pb_state is not None else torch.empty(size=(n,), dtype=torch.float32, device=device)
+        _draft_finalize_fused_m1_kernel[(1,)](
+            Logits=next_token_logits, Keys=pkeys, Temps=temperatures, TopKs=top_ks,
+            TopPs=top_ps, MinPs=min_ps if min_ps is not None else top_ps,
+            Uniforms=uniforms, HotTokens=hot_token_id if hot_token_id is not None else tokens,
+            Probs=probs, Tokens=tokens, TopkP=topk_p, TopkIndex=topk_index,
+            Positions=positions if positions is not None else topk_index,
+            DraftTokens=draft_tokens if draft_tokens is not None else topk_index,
+            stride_q=probs.stride(0), stride_t=tokens.stride(0), stride_u=uniforms.stride(0),
+            stride_chain=draft_tokens.stride(0) if draft_tokens is not None else 0,
+            column=draft_token_column, temp_scale=temp_scale, onehot_above=onehot_above,
+            VOCAB=vocab, CANDIDATES=pkeys.shape[1], K=k, KB=k_block,
+            HAS_MIN_P=min_ps is not None, HAS_MAP=hot_token_id is not None,
+            HAS_TEMP_SCALE=temp_scale != 1.0, HAS_ONEHOT=onehot_above > 0, GREEDY_FAST=greedy_fast,
+            WRITE_POSITION=positions is not None, WRITE_CHAIN=draft_tokens is not None,
+            BLOCK=triton.next_power_of_2(pkeys.shape[1]), CTA_BN=cta_bn,
+            Conf=conf if conf is not None else topk_p, PartialMax=pmax, PartialSum=psum,
+            Product=pb_state[0] if pb_state else topk_p, Lengths=pb_state[1] if pb_state else topk_p,
+            Predicate=pb_state[2] if pb_state else topk_p, Forwards=pb_state[3] if pb_state else topk_p,
+            DL=pb_state is not None, DL_COL=draft_token_column if pb_state else 0,
+            DL_STEPS=pb_state[4] if pb_state else 0, DL_TAU=pb_state[5] if pb_state else 0.,
+            WRITE_PROB=conf is not None, SPLITS=splits, SPLIT_BLOCK=triton.next_power_of_2(splits),
+            num_warps=4,
+        )
         return probs, tokens, topk_p, topk_index, hidden_out, rows_out, conf
     keys = _proposal_topk_keys(
         logits=next_token_logits, top_ks=top_ks, k_block=k_block,
@@ -341,7 +495,7 @@ def rs_draft_proposal_sparse(
     draft_token_column: int = 0, draft_support_probs: torch.Tensor | None = None,
     draft_support_tokens: torch.Tensor | None = None, topk_impl: str = "triton",
     temp_scale: float = 1.0, onehot_above: float = 0.0, greedy_fast: bool = False,
-    conf_out: torch.Tensor | None = None, pb_state=None,
+    conf_out: torch.Tensor | None = None, pb_state=None, hb_partials=None,
 ):
     """``conf_out[n]`` (may be strided, e.g. a column of the VT buffer) receives each row's
     softmax max of the raw logits from this pass; fp32 order differs from torch top1_prob."""
@@ -353,6 +507,7 @@ def rs_draft_proposal_sparse(
         topk_impl=topk_impl, temp_scale=temp_scale, onehot_above=onehot_above,
         greedy_fast=greedy_fast, accept_lens=None, num_tokens_per_req=0, hidden_states=None,
         write_rows=False, write_prob=conf_out is not None, pb_state=pb_state, pb_conf=conf_out,
+        hb_partials=hb_partials,
     )
     if conf_out is not None and conf is not None and pb_state is None:
         conf_out.copy_(conf)

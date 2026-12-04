@@ -76,7 +76,7 @@ except ImportError:
 
 from huggingface_hub import HfApi, hf_hub_download
 from torch import nn
-from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoConfig
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
@@ -401,6 +401,15 @@ def _maybe_start_mtp_draft_prefetch(model_config, model_class, load_format) -> N
             or not envs.SGLANG_MTP_INDEX_PLAN.get()
             or load_format == LoadFormat.FASTSAFETENSORS
         ):
+            return
+        if (
+            envs.SGLANG_WEIGHT_DIRECT_READ.get()
+            and not get_model().weight_loader_disable_mmap
+            and os.environ.get("SGLANG_MTP_PREFETCH_WITH_DIRECT", "0") != "1"
+        ):
+            logger.info(
+                "MTP draft prefetch skipped: weight direct read bypasses page cache"
+            )
             return
         spec = get_spec()
         if spec.speculative_algorithm is None:
@@ -972,7 +981,20 @@ class DefaultModelLoader(BaseModelLoader):
         if gc_off:
             gc.disable()
         try:
-            plan = make_bulk_plan(model, source, device)
+            if (
+                os.environ.get("SGLANG_EXPERT_TIER_K", "0") != "0"
+                and os.environ.get("SGLANG_EXPERT_TIER_SOURCE", "mmap") == "pinned"
+            ):
+                from sglang.srt.layers.moe.expert_tier.bulk import (
+                    ExpertTierBulkLoader,
+                    make_expert_tier_bulk_plan,
+                )
+
+                plan = make_expert_tier_bulk_plan(model, model_config, source, device)
+                loader_cls = ExpertTierBulkLoader
+            else:
+                plan = make_bulk_plan(model, source, device)
+                loader_cls = BulkLoader
         except BulkRefused as error:
             log_bulk_refusal(str(error))
             return None, None
@@ -986,7 +1008,7 @@ class DefaultModelLoader(BaseModelLoader):
             ),
             keys_by_file=plan.keys_by_file,
         )
-        return BulkLoader(plan, device), source
+        return loader_cls(plan, device), source
 
     def resolve_model_weights(
         self,
@@ -1137,6 +1159,8 @@ class DefaultModelLoader(BaseModelLoader):
                 model_config.model_path,
                 trust_remote_code=True,
             )
+        from transformers import AutoModelForCausalLM
+
         with init_empty_weights():
             torch_dtype = getattr(hf_config, "torch_dtype", torch.float16)
             model = AutoModelForCausalLM.from_config(
@@ -1246,150 +1270,264 @@ class DefaultModelLoader(BaseModelLoader):
             # A pin task can claim the fd during model construction and the
             # reader can then remove its state directory before bulk planning.
             ple_early_enabled = ple_early.enabled()
-        with set_default_torch_dtype(model_config.dtype):
-            with target_device:
-                model = _initialize_model(
-                    model_config,
-                    self.load_config,
-                    quant_config,
-                    model_class=model_class,
+            if ple_early_enabled:
+                ple_early.reset_pin_gate()
+        time_phases = os.environ.get("HBN_TIME_LOG") == "1"
+        try:
+            with set_default_torch_dtype(model_config.dtype):
+                t_init0 = time.perf_counter()
+                with target_device:
+                    model = _initialize_model(
+                        model_config,
+                        self.load_config,
+                        quant_config,
+                        model_class=model_class,
+                    )
+                t_init_s = time.perf_counter() - t_init0
+
+                read_stats = (
+                    SafetensorsReadStats()
+                    if hasattr(model, "accepts_mtp_checkpoint_weight")
+                    else None
+                )
+                started_at = time.perf_counter()
+                bulk_loader, bulk_source = (
+                    self._prepare_bulk_load(model_config, model, target_device)
+                    if envs.SGLANG_MOE_BULK_LOAD.get()
+                    else (None, None)
+                )
+                t_plan_s = time.perf_counter() - started_at
+                if time_phases:
+                    logger.info(
+                        "[hbn-time] pre-load phases: init_model=%.3fs bulk_plan=%.3fs",
+                        t_init_s,
+                        t_plan_s,
+                    )
+                ple_early_taken = False
+                ple_early_deferred_claim = False
+                ple_early_requests = None
+                orig_bulk_source = bulk_source
+                if (
+                    ple_early_enabled
+                    and bulk_loader is not None
+                    and hasattr(model, "ple_early_requests")
+                    and not hasattr(model, "accepts_mtp_checkpoint_weight")
+                ):
+                    requests = model.ple_early_requests()
+                    timeout = ple_early.wait_seconds() + 5
+                    fast_plan = (
+                        os.getenv("SGLANG_FAST_FRONT") == "1"
+                        and hasattr(bulk_loader, "on_slots_ready")
+                    )
+                    if requests and fast_plan and all(
+                        req.wait_plan(timeout=min(timeout, 15.0)) for req in requests
+                    ):
+                        text_config = getattr(model.config, "text_config", model.config)
+                        num_sync_shards = int(
+                            getattr(
+                                text_config, "split_ngram_parts",
+                                getattr(model.config, "split_ngram_parts", 512),
+                            )
+                        )
+                        for req in requests:
+                            shard_size = (
+                                req.expect.org_vocab_size + num_sync_shards - 1
+                            ) // num_sync_shards
+                            if req.plan_info["shard_rows"] != shard_size:
+                                raise RuntimeError("PLE early read shard size disagrees with loader")
+                        bulk_source, n_keys, n_files = ple_early.filter_bulk_source(bulk_source)
+                        ple_early_taken = n_keys > 0
+                        ple_early_deferred_claim = ple_early_taken
+                        ple_early_requests = requests
+                        logger.info(
+                            "PLE early read (non-blocking plan): %d PLE keys (%d files) left out of the target read",
+                            n_keys, n_files,
+                        )
+                    elif requests and all(req.wait(timeout=timeout) for req in requests):
+                        text_config = getattr(model.config, "text_config", model.config)
+                        num_sync_shards = int(
+                            getattr(
+                                text_config, "split_ngram_parts",
+                                getattr(model.config, "split_ngram_parts", 512),
+                            )
+                        )
+                        for req in requests:
+                            shard_size = (
+                                req.expect.org_vocab_size + num_sync_shards - 1
+                            ) // num_sync_shards
+                            if req.info["shard_rows"] != shard_size:
+                                raise RuntimeError("PLE early read shard size disagrees with loader")
+                        bulk_source, n_keys, n_files = ple_early.filter_bulk_source(bulk_source)
+                        ple_early_taken = n_keys > 0
+                        logger.info(
+                            "PLE early read: %d PLE keys (%d files) left out of the target read",
+                            n_keys, n_files,
+                        )
+                if ple_early_enabled:
+                    if (
+                        bulk_loader is not None
+                        and hasattr(bulk_loader, "on_slots_ready")
+                        and ple_early.pin_late_enabled()
+                    ):
+                        bulk_loader.on_slots_ready = ple_early.release_pin_gate
+                    else:
+                        ple_early.release_pin_gate()
+
+                # Defer pinned PLE shard reads from the bulk-filtered stream.
+                from sglang.srt.model_loader import ple_defer
+
+                if ple_early_taken:
+                    ple_mode = 0
+                else:
+                    ple_mode = ple_defer.mode()
+                ple_checksum = os.environ.get("SGLANG_PLE_SAMPLE_CHECKSUM") == "1"
+                ple_job = ple_copier = None
+                if ple_mode or ple_checksum or ple_early_taken:
+                    make_copier = getattr(model, "make_deferred_ple_copier", None)
+                    if hasattr(model, "accepts_mtp_checkpoint_weight"):
+                        make_copier = None
+                    refusal = None
+                    if make_copier is None:
+                        refusal = "model is not a supported PLE target"
+                    elif ple_mode and bulk_loader is None:
+                        refusal = "MoE bulk loader is unavailable"
+                    elif ple_mode and not envs.SGLANG_WEIGHT_DIRECT_READ.get():
+                        refusal = "weight direct read is disabled"
+
+                    if make_copier is not None and (refusal is None or ple_checksum):
+                        ple_copier = make_copier()
+                    if ple_mode:
+                        if refusal is None and ple_copier is None:
+                            refusal = "target has no PLE tables or uses non-pinned storage"
+                        if refusal is None:
+                            main, deferred = ple_defer.split_keys(bulk_source.keys_by_file)
+                            deferred_files = tuple(
+                                path for path in bulk_source.weight_files if deferred[path]
+                            )
+                            if deferred_files:
+                                from sglang.srt.model_loader.weight_utils import (
+                                    _direct_read_safetensors_weights,
+                                )
+
+                                bulk_source = dataclasses.replace(
+                                    bulk_source,
+                                    weight_files=tuple(
+                                        path
+                                        for path in bulk_source.weight_files
+                                        if main[path]
+                                    ),
+                                    keys_by_file=main,
+                                )
+                                copy, tables = ple_copier
+                                ple_job = ple_defer.DeferredPleLoad(
+                                    copy,
+                                    tables,
+                                    deferred_files,
+                                    deferred,
+                                    read=lambda files, keys: _direct_read_safetensors_weights(
+                                        list(files), keys, None, False, False, sparse=True
+                                    ),
+                                    mode=ple_mode,
+                                    load_begin=started_at,
+                                )
+                            else:
+                                refusal = "checkpoint has no PLE shard keys"
+                        if refusal is not None:
+                            logger.info("PLE deferred load refused: %s", refusal)
+
+                from sglang.srt.layers.quantization.nvfp4_dense import (
+                    dense_nvfp4_cache_scope,
                 )
 
-            read_stats = (
-                SafetensorsReadStats()
-                if hasattr(model, "accepts_mtp_checkpoint_weight")
-                else None
-            )
-            started_at = time.perf_counter()
-            bulk_loader, bulk_source = (
-                self._prepare_bulk_load(model_config, model, target_device)
-                if envs.SGLANG_MOE_BULK_LOAD.get()
-                else (None, None)
-            )
-            ple_early_taken = False
-            if (
-                ple_early_enabled
-                and bulk_loader is not None
-                and hasattr(model, "ple_early_requests")
-                and not hasattr(model, "accepts_mtp_checkpoint_weight")
-            ):
-                requests = model.ple_early_requests()
-                timeout = ple_early.wait_seconds() + 5
-                if requests and all(req.wait(timeout=timeout) for req in requests):
-                    text_config = getattr(model.config, "text_config", model.config)
-                    num_sync_shards = int(
-                        getattr(
-                            text_config, "split_ngram_parts",
-                            getattr(model.config, "split_ngram_parts", 512),
+                dense_scope = (
+                    "draft" if hasattr(model, "accepts_mtp_checkpoint_weight") else "target"
+                )
+                with dense_nvfp4_cache_scope(model_config.model_path, scope=dense_scope):
+                    if bulk_loader is not None:
+                        weights = self._get_all_weights(
+                            model_config,
+                            model,
+                            read_stats=read_stats,
+                            bulk_source=bulk_source,
                         )
-                    )
-                    for req in requests:
-                        shard_size = (
-                            req.expect.org_vocab_size + num_sync_shards - 1
-                        ) // num_sync_shards
-                        if req.info["shard_rows"] != shard_size:
-                            raise RuntimeError("PLE early read shard size disagrees with loader")
-                    bulk_source, n_keys, n_files = ple_early.filter_bulk_source(bulk_source)
-                    ple_early_taken = n_keys > 0
-                    logger.info(
-                        "PLE early read: %d PLE keys (%d files) left out of the target read",
-                        n_keys, n_files,
-                    )
+                        if ple_job is not None and ple_mode == 2:
 
-            # Defer pinned PLE shard reads from the bulk-filtered stream.
-            from sglang.srt.model_loader import ple_defer
+                            def start_ple_after_weights(iterator):
+                                yield from iterator
+                                ple_job.start()
 
-            if ple_early_taken:
-                ple_mode = 0
-            else:
-                ple_mode = ple_defer.mode()
-            ple_checksum = os.environ.get("SGLANG_PLE_SAMPLE_CHECKSUM") == "1"
-            ple_job = ple_copier = None
-            if ple_mode or ple_checksum or ple_early_taken:
-                make_copier = getattr(model, "make_deferred_ple_copier", None)
-                if hasattr(model, "accepts_mtp_checkpoint_weight"):
-                    make_copier = None
-                refusal = None
-                if make_copier is None:
-                    refusal = "model is not a supported PLE target"
-                elif ple_mode and bulk_loader is None:
-                    refusal = "MoE bulk loader is unavailable"
-                elif ple_mode and not envs.SGLANG_WEIGHT_DIRECT_READ.get():
-                    refusal = "weight direct read is disabled"
-
-                if make_copier is not None and (refusal is None or ple_checksum):
-                    ple_copier = make_copier()
-                if ple_mode:
-                    if refusal is None and ple_copier is None:
-                        refusal = "target has no PLE tables or uses non-pinned storage"
-                    if refusal is None:
-                        main, deferred = ple_defer.split_keys(bulk_source.keys_by_file)
-                        deferred_files = tuple(
-                            path for path in bulk_source.weight_files if deferred[path]
+                            weights = start_ple_after_weights(weights)
+                        self.load_weights_and_postprocess(
+                            model,
+                            weights,
+                            target_device,
+                            bulk_loader=bulk_loader,
                         )
-                        if deferred_files:
+                    else:
+                        self.load_weights_and_postprocess(
+                            model,
+                            self._get_all_weights(
+                                model_config, model, read_stats=read_stats
+                            ),
+                            target_device,
+                        )
+                if ple_job is not None:
+                    ple_job.start()
+                elif (ple_early_taken or ple_checksum) and ple_copier is not None:
+                    copy_fn, tables = ple_copier
+                    if ple_early_deferred_claim and ple_early_requests is not None:
+                        claim_timeout = ple_early.wait_seconds() + 5
+                        t_join0 = time.perf_counter()
+                        claim_ok = all(
+                            req.wait(timeout=claim_timeout) for req in ple_early_requests
+                        )
+                        logger.info(
+                            "PLE early deferred claim join: ok=%s wait=%.3fs",
+                            claim_ok,
+                            time.perf_counter() - t_join0,
+                        )
+                        if not claim_ok:
+                            logger.warning(
+                                "PLE early reader failed during overlapped load; falling back to direct PLE read"
+                            )
                             from sglang.srt.model_loader.weight_utils import (
                                 _direct_read_safetensors_weights,
                             )
 
-                            bulk_source = dataclasses.replace(
-                                bulk_source,
-                                weight_files=tuple(
-                                    path
-                                    for path in bulk_source.weight_files
-                                    if main[path]
-                                ),
-                                keys_by_file=main,
+                            _, deferred_keys = ple_defer.split_keys(
+                                orig_bulk_source.keys_by_file
                             )
-                            copy, tables = ple_copier
-                            ple_job = ple_defer.DeferredPleLoad(
-                                copy,
-                                tables,
+                            deferred_files = [
+                                p
+                                for p in orig_bulk_source.weight_files
+                                if deferred_keys[p]
+                            ]
+                            ple_tables_fb = tables()
+                            for k, w in _direct_read_safetensors_weights(
                                 deferred_files,
-                                deferred,
-                                read=lambda files, keys: _direct_read_safetensors_weights(
-                                    list(files), keys, None, False, False, sparse=True
-                                ),
-                                mode=ple_mode,
-                                load_begin=started_at,
-                            )
+                                deferred_keys,
+                                None,
+                                False,
+                                False,
+                                sparse=True,
+                            ):
+                                copy_fn(k, w)
+                            if ple_checksum:
+                                ple_defer.log_sample_checksum(ple_tables_fb, "target load end")
+                            ple_tables = ple_tables_fb
                         else:
-                            refusal = "checkpoint has no PLE shard keys"
-                    if refusal is not None:
-                        logger.info("PLE deferred load refused: %s", refusal)
-
-            if bulk_loader is not None:
-                weights = self._get_all_weights(
-                    model_config, model, read_stats=read_stats, bulk_source=bulk_source
-                )
-                if ple_job is not None and ple_mode == 2:
-
-                    def start_ple_after_weights(iterator):
-                        yield from iterator
-                        ple_job.start()
-
-                    weights = start_ple_after_weights(weights)
-                self.load_weights_and_postprocess(
-                    model,
-                    weights,
-                    target_device,
-                    bulk_loader=bulk_loader,
-                )
-            else:
-                self.load_weights_and_postprocess(
-                    model,
-                    self._get_all_weights(model_config, model, read_stats=read_stats),
-                    target_device,
-                )
-            if ple_job is not None:
-                ple_job.start()
-            elif (ple_early_taken or ple_checksum) and ple_copier is not None:
-                _, tables = ple_copier
-                ple_tables = tables()  # Join any early PLE registration before graph capture.
-                if ple_checksum:
-                    ple_defer.log_sample_checksum(ple_tables, "target load end")
+                            ple_tables = tables()  # Join any early PLE registration before graph capture.
+                            if ple_checksum:
+                                ple_defer.log_sample_checksum(ple_tables, "target load end")
+                    else:
+                        ple_tables = tables()  # Join any early PLE registration before graph capture.
+                        if ple_checksum:
+                            ple_defer.log_sample_checksum(ple_tables, "target load end")
+                if ple_early_enabled:
+                    ple_early.release("target load end")
+        finally:
             if ple_early_enabled:
-                ple_early.release("target load end")
+                ple_early.release_pin_gate()
 
         self.counter_after_loading_weights = time.perf_counter()
         if read_stats is not None:
@@ -3676,6 +3814,8 @@ class GGUFModelLoader(BaseModelLoader):
             raise RuntimeError(f"Unknown gguf model_type: {model_type}")
         num_layers = config.num_hidden_layers
         name_map = gguf.get_tensor_name_map(arch, num_layers)
+        from transformers import AutoModelForCausalLM
+
         with torch.device("meta"):
             dummy_model = AutoModelForCausalLM.from_config(config)
         state_dict = dummy_model.state_dict()
@@ -4470,6 +4610,8 @@ class ModelOptModelLoader(DefaultModelLoader):
         quantized_ckpt_save_path = (
             modelopt_config.checkpoint_save_path if modelopt_config else None
         )
+        from transformers import AutoTokenizer
+
         export_path = modelopt_config.export_path if modelopt_config else None
         tokenizer = AutoTokenizer.from_pretrained(
             model_config.model_path, use_fast=True

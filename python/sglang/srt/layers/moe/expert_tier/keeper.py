@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 aiueo52 and contributors
 """Keep read-only expert file pages young; executable without package imports."""
 import argparse
 import ctypes

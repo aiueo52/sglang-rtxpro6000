@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 from dataclasses import dataclass
 from typing import List, Optional
 
@@ -5,9 +7,14 @@ import torch
 
 from sglang.srt.batch_overlap import operations
 from sglang.srt.batch_overlap.operations import Operation
-from sglang.srt.layers.moe.token_dispatcher import DeepEPConfig
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.utils import is_hip
+
+
+def _get_deepep_num_sms() -> int:
+    from sglang.srt.layers.moe.token_dispatcher import DeepEPConfig
+
+    return DeepEPConfig.get_instance().num_sms
 
 _is_hip = is_hip()
 
@@ -106,7 +113,7 @@ def _compute_moe_deepseek_blog_prefill(layer):
     total_num_sms = device_properties.multi_processor_count
     deep_gemm_num_sms = None
     if not _is_hip:
-        deep_gemm_num_sms = total_num_sms - DeepEPConfig.get_instance().num_sms
+        deep_gemm_num_sms = total_num_sms - _get_deepep_num_sms()
 
     return OperationsStrategy(
         deep_gemm_num_sms=deep_gemm_num_sms,
@@ -271,7 +278,7 @@ def _compute_moe_qwen3_prefill(layer):
     total_num_sms = device_properties.multi_processor_count
     deep_gemm_num_sms = None
     if not _is_hip:
-        deep_gemm_num_sms = total_num_sms - DeepEPConfig.get_instance().num_sms
+        deep_gemm_num_sms = total_num_sms - _get_deepep_num_sms()
 
     return OperationsStrategy(
         deep_gemm_num_sms=deep_gemm_num_sms,
@@ -346,7 +353,7 @@ def _compute_moe_mimov2_layer_operations_strategy_tbo(
 def _compute_moe_mimov2_prefill(layer):
     device_properties = torch.cuda.get_device_properties(device="cuda")
     total_num_sms = device_properties.multi_processor_count
-    deep_gemm_num_sms = total_num_sms - DeepEPConfig.get_instance().num_sms
+    deep_gemm_num_sms = total_num_sms - _get_deepep_num_sms()
 
     return OperationsStrategy(
         deep_gemm_num_sms=deep_gemm_num_sms,

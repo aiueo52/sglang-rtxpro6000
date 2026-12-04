@@ -1,5 +1,8 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -15,6 +18,8 @@ if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
 _FAST_TOPK_SUPPORTED_K = (512, 2048)
+_REUSE_ROW_STARTS = os.environ.get("SGLANG_QSA_MQA_REUSE_LOGITS", "1") == "1"
+_ZERO_ROW_STARTS: dict[torch.device, torch.Tensor] = {}
 
 
 @cache_once
@@ -62,7 +67,18 @@ def fast_topk(
     """
     batch = score.shape[0]
     if row_starts is None:
-        row_starts = torch.zeros(batch, dtype=torch.int32, device=score.device)
+        if _REUSE_ROW_STARTS and score.is_cuda:
+            buf = _ZERO_ROW_STARTS.get(score.device)
+            if buf is not None and buf.numel() >= batch:
+                row_starts = buf[:batch]
+            elif not torch.cuda.is_current_stream_capturing():
+                buf = torch.zeros(max(64, batch), dtype=torch.int32, device=score.device)
+                _ZERO_ROW_STARTS[score.device] = buf
+                row_starts = buf[:batch]
+            else:
+                row_starts = torch.zeros(batch, dtype=torch.int32, device=score.device)
+        else:
+            row_starts = torch.zeros(batch, dtype=torch.int32, device=score.device)
     indices = score.new_empty((batch, topk), dtype=torch.int32)
 
     module = _jit_fast_topk_module(topk)

@@ -5,6 +5,7 @@
 """Direct safetensors loading for Qwen4's serialized NVFP4 expert parameters."""
 
 import ctypes
+import hashlib
 import json
 import logging
 import math
@@ -82,6 +83,8 @@ class Destination:
 
 
 def _validate_layer(layer, num_experts, metadata):
+    if os.environ.get("SGLANG_EXPERT_TIER_K", "0") != "0":
+        raise BulkRefused("expert tiering is active")
     if layer.moe_tp_size != 1 or layer.moe_ep_size != 1 or layer.moe_tp_rank != 0:
         raise BulkRefused("MoE TP and EP must both be one")
     if (
@@ -235,6 +238,7 @@ class BulkPlan:
     check: int
     total_bytes: int
     padded_loading_layers: set
+    tensor_count: int = 0
 
 
 def _align_up(nbytes):
@@ -424,6 +428,218 @@ def _plan_extents(tensors, block_bytes):
     return extents
 
 
+_BULK_PLAN_CACHE_MAGIC = b"HBBULK01"
+_BULK_PLAN_CACHE_VERSION = "bulk_plan_v1"
+
+
+def _bulk_plan_cache_dir():
+    d = os.environ.get("SGLANG_MOE_BULK_PLAN_CACHE_DIR", "").strip()
+    if d:
+        return d
+    base = os.environ.get("SGLANG_CACHE_DIR", "").strip()
+    if base:
+        return os.path.join(base, "bulk_plan")
+    return ""
+
+
+def _path_identity(path):
+    st = os.stat(path)
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _bulk_plan_cache_key(
+    files, identities, wanted, block, plan_block, budget, threads, model, metadata
+):
+    parts = [
+        _BULK_PLAN_CACHE_VERSION,
+        f"block={block}",
+        f"plan_block={plan_block}",
+        f"budget={budget}",
+        f"threads={threads}",
+        f"model={type(model).__module__}.{type(model).__qualname__}",
+        f"num_experts={getattr(model.config, 'num_experts', None)}",
+        f"quant={model.quant_config.get_name() if getattr(model, 'quant_config', None) else None}",
+        f"tier_k={os.environ.get('SGLANG_EXPERT_TIER_K', '0')}",
+        f"meta={metadata is not None}",
+    ]
+    if files:
+        idx_path = os.path.join(os.path.dirname(files[0]), "model.safetensors.index.json")
+        if os.path.isfile(idx_path):
+            parts.append(f"idx={_path_identity(idx_path)}")
+    for p, ident in zip(files, identities):
+        w_sig = ""
+        if wanted is not None:
+            names = wanted[p]
+            w_sig = f":{len(names)}:{names[0] if names else ''}:{names[-1] if names else ''}"
+        parts.append(f"{p}|{ident}{w_sig}")
+    return hashlib.sha256("\n".join(parts).encode()).hexdigest()[:32]
+
+
+def _try_load_bulk_plan_cache(
+    cache_path, cache_key, files, identities, model, params, modules, storage_counts, metadata, device, check
+):
+    if not os.path.isfile(cache_path):
+        return None
+    t0 = time.perf_counter()
+    try:
+        with open(cache_path, "rb") as fh:
+            magic = fh.read(8)
+            if magic != _BULK_PLAN_CACHE_MAGIC:
+                return None
+            (meta_len,) = struct.unpack("<Q", fh.read(8))
+            meta = json.loads(fh.read(meta_len))
+            raw_tables = fh.read()
+        if (
+            meta.get("version") != _BULK_PLAN_CACHE_VERSION
+            or meta.get("cache_key") != cache_key
+            or meta.get("files") != list(files)
+            or [tuple(x) for x in meta.get("identities", ())] != identities
+        ):
+            return None
+
+        # Re-validate every live FusedMoE layer and destination parameter against the model.
+        layers = set()
+        live_dests = []
+        for spec in meta["dest_specs"]:
+            mapped, shard_id, exp_off, exp_stride, exp_shape, exp_dtype, exp_in_scale = spec
+            owner = modules.get(mapped.rpartition(".")[0])
+            param = params.get(mapped)
+            if type(owner) is not FusedMoE or param is None:
+                return None
+            if owner not in layers:
+                _validate_layer(owner, model.config.num_experts, metadata)
+                layers.add(owner)
+            if storage_counts[param.untyped_storage()._cdata] != 1:
+                return None
+            dest = _destination(owner, param, mapped, shard_id, device)
+            if (
+                dest.offset != exp_off
+                or dest.expert_stride != exp_stride
+                or dest.shape != tuple(exp_shape)
+                or str(dest.param.dtype) != exp_dtype
+                or dest.input_scale != exp_in_scale
+            ):
+                return None
+            live_dests.append(dest)
+
+        extents = []
+        raw_len = len(raw_tables)
+        for em in meta["extents"]:
+            shard, offset, nbytes, needed, t_off, t_len, sc_list = em
+            if t_off < 0 or t_off + t_len > raw_len:
+                return None
+            table = raw_tables[t_off : t_off + t_len]
+            scatters = [
+                Scatter(live_dests[d_idx], s_off, s_rows, s_max)
+                for d_idx, s_off, s_rows, s_max in sc_list
+            ]
+            extents.append(Extent(shard, offset, nbytes, needed, table, scatters))
+
+        padded_loading_layers = {
+            dest.layer
+            for dest in live_dests
+            if dest.name.endswith(("_weight", "_weight_scale"))
+        }
+        plan = BulkPlan(
+            keys_by_file=meta["keys_by_file"],
+            files=files,
+            identities=identities,
+            tensors=[],
+            extents=extents,
+            slot_bytes=meta["slot_bytes"],
+            num_slots=meta["num_slots"],
+            threads=meta["threads"],
+            check=check,
+            total_bytes=meta["total_bytes"],
+            padded_loading_layers=padded_loading_layers,
+            tensor_count=meta["tensor_count"],
+        )
+        logger.info(
+            "MoE bulk plan cache HIT: %d tensors, %d extents, %.1f MiB tables in %.3fs <- %s",
+            plan.tensor_count,
+            len(extents),
+            raw_len / MIB,
+            time.perf_counter() - t0,
+            os.path.basename(cache_path),
+        )
+        return plan
+    except Exception as exc:
+        logger.warning("MoE bulk plan cache unreadable (%s), rebuilding: %s", os.path.basename(cache_path), exc)
+        return None
+
+
+def _save_bulk_plan_cache(cache_path, cache_key, plan, destinations):
+    t0 = time.perf_counter()
+    cache_dir = os.path.dirname(cache_path)
+    os.makedirs(cache_dir, exist_ok=True)
+    dest_list = list(destinations.values())
+    dest_index = {id(dest): idx for idx, dest in enumerate(dest_list)}
+    dest_specs = [
+        [
+            dest.name,
+            shard_id,
+            dest.offset,
+            dest.expert_stride,
+            list(dest.shape),
+            str(dest.param.dtype),
+            dest.input_scale,
+        ]
+        for (_, shard_id), dest in destinations.items()
+    ]
+    tables_buf = bytearray()
+    extents_meta = []
+    for ext in plan.extents:
+        t_off = len(tables_buf)
+        tables_buf.extend(ext.table)
+        sc_list = [
+            [dest_index[id(sc.destination)], sc.table_offset, sc.rows, sc.max_bytes]
+            for sc in ext.scatters
+        ]
+        extents_meta.append(
+            [ext.shard, ext.offset, ext.nbytes, ext.needed, t_off, len(ext.table), sc_list]
+        )
+    meta = {
+        "version": _BULK_PLAN_CACHE_VERSION,
+        "cache_key": cache_key,
+        "files": list(plan.files),
+        "identities": [list(x) for x in plan.identities],
+        "keys_by_file": plan.keys_by_file,
+        "dest_specs": dest_specs,
+        "extents": extents_meta,
+        "slot_bytes": plan.slot_bytes,
+        "num_slots": plan.num_slots,
+        "threads": plan.threads,
+        "total_bytes": plan.total_bytes,
+        "tensor_count": plan.tensor_count,
+    }
+    meta_bytes = json.dumps(meta, separators=(",", ":")).encode()
+    tmp = f"{cache_path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    try:
+        with open(tmp, "wb") as fh:
+            fh.write(_BULK_PLAN_CACHE_MAGIC)
+            fh.write(struct.pack("<Q", len(meta_bytes)))
+            fh.write(meta_bytes)
+            fh.write(tables_buf)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, cache_path)
+        logger.info(
+            "MoE bulk plan cache MISS -> saved: %d tensors, %d extents (%.1f MiB) in %.3fs -> %s",
+            plan.tensor_count,
+            len(plan.extents),
+            (16 + len(meta_bytes) + len(tables_buf)) / MIB,
+            time.perf_counter() - t0,
+            os.path.basename(cache_path),
+        )
+    except Exception as exc:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        logger.warning("MoE bulk plan cache save failed (%s): %s", cache_path, exc)
+
+
 def make_bulk_plan(model, resolved_source, device):
     if (
         sys.byteorder != "little"
@@ -441,6 +657,13 @@ def make_bulk_plan(model, resolved_source, device):
     if threads < 1 or not 0 < block <= budget <= GIB or check < 0:
         raise BulkRefused("invalid bulk reader settings")
 
+    plan_block = block
+    if os.environ.get("SGLANG_MOE_BULK_LOAD_EXACT_SLOT", "1") != "0" and block >= 8 * MIB:
+        # Reserve headroom for scatter table + alignment so (slot_bytes + ALIGNMENT - 1)
+        # stays <= block and avoids PyTorch's caching pinned allocator rounding up 2x.
+        headroom = min(block // 8, MIB)
+        plan_block = max(ALIGNMENT, (block - headroom) // ALIGNMENT * ALIGNMENT)
+
     files = resolved_source.weight_files
     params = dict(model.named_parameters(remove_duplicate=False))
     modules = dict(model.named_modules())
@@ -448,8 +671,49 @@ def make_bulk_plan(model, resolved_source, device):
     for tensor in (*params.values(), *model.buffers()):
         if tensor.layout == torch.strided:
             storage_counts[tensor.untyped_storage()._cdata] += 1
-    route = model._bulk_expert_weight_router(params)
     metadata = get_global_expert_location_metadata()
+
+    cache_path = None
+    cache_key = None
+    cache_dir = _bulk_plan_cache_dir()
+    if (
+        check == 0
+        and cache_dir
+        and os.environ.get("SGLANG_MOE_BULK_PLAN_CACHE", "1") != "0"
+    ):
+        try:
+            stat_identities = [_path_identity(p) for p in files]
+            cache_key = _bulk_plan_cache_key(
+                files,
+                stat_identities,
+                resolved_source.keys_by_file,
+                block,
+                plan_block,
+                budget,
+                threads,
+                model,
+                metadata,
+            )
+            cache_path = os.path.join(cache_dir, f"bulk_plan.{cache_key}.bin")
+            cached = _try_load_bulk_plan_cache(
+                cache_path,
+                cache_key,
+                files,
+                stat_identities,
+                model,
+                params,
+                modules,
+                storage_counts,
+                metadata,
+                device,
+                check,
+            )
+            if cached is not None:
+                return cached
+        except OSError:
+            cache_path = None
+
+    route = model._bulk_expert_weight_router(params)
     layers = set()
     destinations = {}
     tensors = []
@@ -520,7 +784,7 @@ def make_bulk_plan(model, resolved_source, device):
     if not tensors:
         raise BulkRefused("no supported expert tensors")
     _resolve_overwrites(tensors)
-    extents = _plan_extents(tensors, block)
+    extents = _plan_extents(tensors, plan_block)
     slot_bytes = max(extent.transfer_bytes for extent in extents)
     # PyTorch's pinned allocator can round requests up to the next power of two.
     slot_cost = 1 << (slot_bytes + ALIGNMENT - 2).bit_length()
@@ -532,7 +796,7 @@ def make_bulk_plan(model, resolved_source, device):
         for destination in destinations.values()
         if destination.name.endswith(("_weight", "_weight_scale"))
     }
-    return BulkPlan(
+    plan = BulkPlan(
         keys_by_file=keys_by_file,
         files=files,
         identities=identities,
@@ -544,7 +808,11 @@ def make_bulk_plan(model, resolved_source, device):
         check=check,
         total_bytes=sum(entry.placement.nbytes for entry in tensors),
         padded_loading_layers=padded_loading_layers,
+        tensor_count=len(tensors),
     )
+    if cache_path is not None and cache_key is not None:
+        _save_bulk_plan_cache(cache_path, cache_key, plan, destinations)
+    return plan
 
 
 @triton.jit
@@ -632,8 +900,10 @@ class BulkLoader:
         self.cancel = threading.Event()
         self.reader_wait = 0.0
         self.h2d_wait = 0.0
+        self.slot_alloc_s = 0.0
         self.launches = 0
         self.elapsed = 0.0
+        self.on_slots_ready = None
 
     @contextmanager
     def load(self):
@@ -659,9 +929,12 @@ class BulkLoader:
         gib = self.plan.total_bytes / GIB
         logger.info(
             "MoE bulk load: %d tensors, %.3f GiB, %.3f s, %.3f GiB/s, "
-            "reader wait %.3f s, H2D wait %.3f s, scatter launches %d",
-            len(self.plan.tensors), gib, elapsed, gib / elapsed,
-            self.reader_wait, self.h2d_wait, self.launches,
+            "reader wait %.3f s, H2D wait %.3f s, slot alloc %.3f s, "
+            "scatter launches %d (threads=%d slots=%d slot=%.1fMiB extents=%d)",
+            self.plan.tensor_count or len(self.plan.tensors), gib, elapsed, gib / elapsed,
+            self.reader_wait, self.h2d_wait, self.slot_alloc_s, self.launches,
+            self.plan.threads, self.plan.num_slots, self.plan.slot_bytes / MIB,
+            len(self.plan.extents),
         )
         if self.plan.check:
             _check_slices(self.plan)
@@ -689,16 +962,32 @@ class BulkLoader:
             if _file_identity(fd) != plan.identities[shard]:
                 raise RuntimeError("Checkpoint changed after planning")
             fd_by_shard[shard] = fd
-        available = deque(
-            _Slot(plan.slot_bytes, self.device) for _ in range(plan.num_slots)
-        )
+        t_alloc0 = time.perf_counter()
+        try:
+            available = deque(
+                _Slot(plan.slot_bytes, self.device) for _ in range(plan.num_slots)
+            )
+            self.slot_alloc_s = time.perf_counter() - t_alloc0
+        finally:
+            if self.on_slots_ready is not None:
+                try:
+                    self.on_slots_ready()
+                except Exception:
+                    pass
         inflight = deque()
         pending = {}
         views = {}
-        for entry in plan.tensors:
-            param = entry.destination.param
-            if id(param) not in views:
-                views[id(param)] = _storage_bytes(param)
+        if plan.tensors:
+            for entry in plan.tensors:
+                param = entry.destination.param
+                if id(param) not in views:
+                    views[id(param)] = _storage_bytes(param)
+        else:
+            for extent in plan.extents:
+                for work in extent.scatters:
+                    param = work.destination.param
+                    if id(param) not in views:
+                        views[id(param)] = _storage_bytes(param)
         try:
             with ThreadPoolExecutor(max_workers=plan.threads) as readers:
                 self._pump(readers, fd_by_shard, available, inflight, pending, views)

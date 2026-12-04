@@ -53,14 +53,12 @@ from sglang.srt.arg_groups.overrides import (
     resolved_view,
     resolving_view,
 )
-from sglang.srt.configs.embedding_model_spec import BCGPrefillPolicy
 from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_spec_by_arch
 from sglang.srt.connector import ConnectorType
 from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import (
     parse_ib_device_config,
 )
 from sglang.srt.environ import envs
-from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.hardware_backend.mlx.runtime import use_mlx
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.model_executor.cuda_graph_config import (
@@ -71,7 +69,6 @@ from sglang.srt.model_executor.cuda_graph_config import (
     default_cuda_graph_config,
     parse_cuda_graph_config_arg,
 )
-from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.platforms import current_platform
 from sglang.srt.qwen4_exp_dense_fp8 import (
     QWEN4_EXP_DENSE_FP8_DEFAULT,
@@ -110,7 +107,19 @@ from sglang.srt.utils.common import (
     parse_connector_type,
     torch_release,
 )
-from sglang.srt.utils.hf_transformers_utils import check_gguf_file
+if os.getenv("SGLANG_FAST_FRONT") == "1":
+
+    def check_gguf_file(model: Union[str, os.PathLike]) -> bool:
+        p = Path(model)
+        if not p.is_file():
+            return False
+        if p.suffix == ".gguf":
+            return True
+        with open(p, "rb") as f:
+            return f.read(4) == b"GGUF"
+
+else:
+    from sglang.srt.utils.hf_transformers_utils import check_gguf_file
 from sglang.srt.utils.network import NetworkAddress, get_free_port, wait_port_available
 from sglang.srt.utils.runai_utils import ObjectStorageModel, is_runai_obj_uri
 from sglang.utils import is_in_ci
@@ -4220,11 +4229,13 @@ class ServerArgs:
                 "Embedding architecture detected: enabling embedding mode automatically."
             )
 
-        is_embedding_gemma = (
-            embedding_model_spec is not None
-            and embedding_model_spec.bcg_prefill_policy == BCGPrefillPolicy.FULL_ENCODER
-        )
-        if embedding_model_spec is None:
+        if embedding_model_spec is not None:
+            from sglang.srt.configs.embedding_model_spec import BCGPrefillPolicy
+
+            is_embedding_gemma = (
+                embedding_model_spec.bcg_prefill_policy == BCGPrefillPolicy.FULL_ENCODER
+            )
+        else:
             is_embedding_gemma = getattr(model_config, "is_embedding_gemma", False)
         if is_embedding_gemma:
             # This is an encoder-only model even though its HF architecture is
@@ -8290,6 +8301,13 @@ class ServerArgs:
     def _resolve_hf_gguf_model_path(self):
         """Turn a Hub reference to a .gguf into a local file path."""
         cfg = resolving_view(self)
+        if os.getenv("SGLANG_FAST_FRONT") == "1":
+            need_target = bool(cfg.model_path) and not os.path.exists(cfg.model_path)
+            need_draft = bool(cfg.speculative_draft_model_path) and not os.path.exists(
+                cfg.speculative_draft_model_path
+            )
+            if not need_target and not need_draft:
+                return
         from sglang.srt.utils.hf_transformers_utils import resolve_hf_gguf_reference
 
         resolved = resolve_hf_gguf_reference(cfg.model_path, revision=cfg.revision)
@@ -8324,6 +8342,11 @@ class ServerArgs:
                 )
 
     def _handle_expert_pack(self):
+        if (
+            os.getenv("SGLANG_FAST_FRONT") == "1"
+            and resolving_view(self).load_format != "expert_pack"
+        ):
+            return
         from sglang.srt.arg_groups.expert_pack_hook import handle_expert_pack
 
         handle_expert_pack(self)
@@ -9565,26 +9588,51 @@ class ServerArgs:
         add_cli_args_from_dataclass(parser, ServerArgs)
 
         # --- Fields with dynamic choices (computed at add_cli_args time) ---
-        reasoning_parser_choices = list(ReasoningParser.DetectorMap.keys())
-        parser.add_argument(
-            "--reasoning-parser",
-            type=str,
-            choices=["auto"] + reasoning_parser_choices,
-            default=ServerArgs.reasoning_parser,
-            help=f"Specify the parser for reasoning models. "
-            f"Use 'auto' to detect from chat template. "
-            f"Options include: {reasoning_parser_choices}.",
-        )
-        tool_call_parser_choices = list(FunctionCallParser.ToolCallParserEnum.keys())
-        parser.add_argument(
-            "--tool-call-parser",
-            type=str,
-            choices=["auto"] + tool_call_parser_choices,
-            default=ServerArgs.tool_call_parser,
-            help=f"Specify the parser for handling tool-call interactions. "
-            f"Use 'auto' to detect from chat template. "
-            f"Options include: {tool_call_parser_choices}.",
-        )
+        import sys
+
+        if os.getenv("SGLANG_FAST_FRONT") == "1" and not any(
+            a in sys.argv for a in ("-h", "--help")
+        ):
+            parser.add_argument(
+                "--reasoning-parser",
+                type=str,
+                default=ServerArgs.reasoning_parser,
+                help="Specify the parser for reasoning models. Use 'auto' to detect from chat template.",
+            )
+            parser.add_argument(
+                "--tool-call-parser",
+                type=str,
+                default=ServerArgs.tool_call_parser,
+                help="Specify the parser for handling tool-call interactions. Use 'auto' to detect from chat template.",
+            )
+        else:
+            from sglang.srt.function_call.function_call_parser import (
+                FunctionCallParser,
+            )
+            from sglang.srt.parser.reasoning_parser import ReasoningParser
+
+            reasoning_parser_choices = list(ReasoningParser.DetectorMap.keys())
+            parser.add_argument(
+                "--reasoning-parser",
+                type=str,
+                choices=["auto"] + reasoning_parser_choices,
+                default=ServerArgs.reasoning_parser,
+                help=f"Specify the parser for reasoning models. "
+                f"Use 'auto' to detect from chat template. "
+                f"Options include: {reasoning_parser_choices}.",
+            )
+            tool_call_parser_choices = list(
+                FunctionCallParser.ToolCallParserEnum.keys()
+            )
+            parser.add_argument(
+                "--tool-call-parser",
+                type=str,
+                choices=["auto"] + tool_call_parser_choices,
+                default=ServerArgs.tool_call_parser,
+                help=f"Specify the parser for handling tool-call interactions. "
+                f"Use 'auto' to detect from chat template. "
+                f"Options include: {tool_call_parser_choices}.",
+            )
         parser.add_argument(
             "--kv-canary-real-data",
             type=str,

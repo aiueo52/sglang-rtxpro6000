@@ -6,10 +6,17 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from typing import Optional, Tuple
 
 import torch
+
+logger = logging.getLogger(__name__)
+_MQA_FAST_TOPK_LOGGED = False
+_HB_1K_QSA_OPT = os.environ.get("HB_1K_QSA_OPT", "0") == "1"
+_QSA_INDEX_QK_GEMV = os.environ.get("SGLANG_QSA_INDEX_QK_GEMV", "1") == "1"
+_LOGGED_INDEX_QK_GEMV = False
 
 from sglang.srt.layers.attention.qsa.kernel import (
     average_pool_qsa_keys,
@@ -111,6 +118,18 @@ class QSAIndexer(MultiPlatformOp):
             self.index_head_dim, eps=getattr(config, "rms_norm_eps", 1e-6)
         )
         self._rope_axis_map_cache = None
+        self._row_starts_zeros_cache = None
+
+    def _get_row_starts_zeros(self, rows: int, device) -> torch.Tensor | None:
+        cache = self._row_starts_zeros_cache
+        if cache is not None and cache.device == device and cache.numel() >= rows:
+            return cache[:rows]
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        cap = max(4096, rows)
+        cache = torch.zeros(cap, dtype=torch.int32, device=device)
+        self._row_starts_zeros_cache = cache
+        return cache[:rows]
 
     @staticmethod
     def _validate_config(config) -> None:
@@ -184,6 +203,8 @@ class QSAIndexer(MultiPlatformOp):
                 axis_map[s0 : s0 + s1] = 1
                 axis_map[s0 + s1 :] = 2
         self._rope_axis_map_cache = axis_map.to(device)
+        if _HB_1K_QSA_OPT and self._row_starts_zeros_cache is None and not torch.cuda.is_current_stream_capturing():
+            self._row_starts_zeros_cache = torch.zeros(4096, dtype=torch.int32, device=device)
         return self._rope_axis_map_cache
 
     def project_qk(
@@ -194,7 +215,41 @@ class QSAIndexer(MultiPlatformOp):
         cache_loc: torch.Tensor | None = None,
         q_heads_padded: int | None = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, bool]:
-        qk, _ = self.index_qk_proj(hidden_states)
+        weight = getattr(self.index_qk_proj, "weight", None)
+        bias = getattr(self.index_qk_proj, "bias", None)
+        if (
+            _QSA_INDEX_QK_GEMV
+            and weight is not None
+            and bias is None
+            and hidden_states.is_cuda
+            and hidden_states.dim() == 2
+            and 1 <= hidden_states.shape[0] <= 16
+            and hidden_states.dtype == torch.bfloat16
+            and weight.dtype == torch.bfloat16
+            and hidden_states.is_contiguous()
+            and weight.is_contiguous()
+            and weight.shape[1] == hidden_states.shape[1]
+            and weight.shape[1] % 128 == 0
+            and weight.shape[0] % 32 == 0
+        ):
+            from sglang.srt.layers.quantization.w8a16_gemv import (
+                bf16_gemv,
+                scratch_slot as _gemv_scratch_slot,
+            )
+
+            global _LOGGED_INDEX_QK_GEMV
+            if not _LOGGED_INDEX_QK_GEMV and not torch.cuda.is_current_stream_capturing():
+                _LOGGED_INDEX_QK_GEMV = True
+                logger.info(
+                    "[hb-normal-exact] QSA index_qk_proj via bf16_gemv active (M=%d, N=%d, K=%d)",
+                    hidden_states.shape[0],
+                    weight.shape[0],
+                    weight.shape[1],
+                )
+            with _gemv_scratch_slot(1):
+                qk = bf16_gemv(hidden_states, weight)
+        else:
+            qk, _ = self.index_qk_proj(hidden_states)
         token_k = qk[:, self.index_n_heads * self.index_head_dim :].reshape(
             -1, self.index_kv_heads, self.index_head_dim
         )
@@ -500,6 +555,19 @@ class QSAIndexer(MultiPlatformOp):
         row_chunk_size = _qsa_prefill_row_chunk_size(
             rows, max_row_keys if relative else compressed_keys.shape[0], q.shape[1]
         )
+        fast_topk_logits = (
+            q.is_cuda
+            and self.block_topk == 512
+            and os.environ.get("SGLANG_QSA_PREFILL_OPT", "1").strip().lower()
+            not in ("", "0", "false", "off", "none")
+        )
+        global _MQA_FAST_TOPK_LOGGED
+        if fast_topk_logits and not _MQA_FAST_TOPK_LOGGED:
+            _MQA_FAST_TOPK_LOGGED = True
+            logger.info(
+                "[hb-prefill-fast] QSA_MQA_PREFILL_FAST_TOPK active: rows=%d keys=%d",
+                rows, compressed_keys.shape[0],
+            )
         for row_start in range(0, rows, row_chunk_size):
             row_end = min(row_start + row_chunk_size, rows)
             chunk_slice = slice(row_start, row_end)
@@ -522,8 +590,11 @@ class QSAIndexer(MultiPlatformOp):
                     topk_ends = row_ends[chunk_slice] - chunk_starts
                 else:
                     logits = qsa_mqa_prefill(
-                        q[chunk_slice], compressed_keys, chunk_starts,
+                        q[chunk_slice],
+                        compressed_keys,
+                        chunk_starts,
                         row_ends[chunk_slice],
+                        for_topk_only=fast_topk_logits,
                     )
                     topk_starts = chunk_starts
                     topk_ends = row_ends[chunk_slice]
@@ -553,13 +624,19 @@ class QSAIndexer(MultiPlatformOp):
         max_model_len: int,
         query_positions: torch.Tensor,
         sequence_lengths: torch.Tensor,
+        vt_lens: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        use_fast_qsa = _HB_1K_QSA_OPT and q.is_cuda and self.block_topk == 512
         logits = qsa_mqa_decode(
             q,
             compressed_cache,
             compressed_page_table,
             compressed_lengths,
             max_model_len,
+            vt_lens=vt_lens,
+            skip_fill=use_fast_qsa,
+            skip_le_topk=self.block_topk if use_fast_qsa else 0,
+            num_real_heads=self.index_n_heads if use_fast_qsa else None,
         )
         if logits.is_cuda and self.block_topk == 512:
             # Decode rows start at zero, so lengths are the compressed lengths
@@ -567,11 +644,16 @@ class QSAIndexer(MultiPlatformOp):
             # fill + subtract of the generic path.
             from sglang.kernels.ops.elementwise.fast_topk import fast_topk
 
+            row_starts = (
+                self._get_row_starts_zeros(q.shape[0], q.device)
+                if use_fast_qsa
+                else None
+            )
             block_indices = fast_topk(
                 logits,
                 compressed_lengths.to(torch.int32),
                 topk=self.block_topk,
-                row_starts=None,
+                row_starts=row_starts,
             )
         else:
             row_starts = torch.zeros_like(compressed_lengths, dtype=torch.int32)
@@ -671,6 +753,9 @@ class QSAIndexer(MultiPlatformOp):
             compressed_cache, page_table, compressed_lengths, max_model_len = (
                 indexer_metadata.get_decode_mqa_inputs(self.layer_id)
             )
+            from sglang.srt.speculative.vt_kernels import dense_verify_lengths
+
+            vt_lens = dense_verify_lengths(forward_batch, q.shape[0], q.device)
             return self.select_decode_tokens(
                 q,
                 compressed_cache,
@@ -679,6 +764,7 @@ class QSAIndexer(MultiPlatformOp):
                 max_model_len,
                 logical_positions,
                 indexer_metadata.get_seqlens_int32(),
+                vt_lens=vt_lens,
             )
 
         compressed_keys, row_starts, row_ends, sequence_lengths = (

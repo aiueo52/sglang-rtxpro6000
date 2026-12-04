@@ -1120,6 +1120,10 @@ class Envs:
     # GDN verify front, stream placement only: the MOVED combine gate forks onto the
     # GDN alt stream after HC mix K0, and qkvz takes the alt stream so b/a launches first.
     SGLANG_OPT_GDN_FRONT_OVERLAP = EnvBool(False)
+    # Extend MOVED combine-gate alt-stream fork (same bit-identical overlap as
+    # SGLANG_OPT_GDN_FRONT_OVERLAP) to the remaining 48 MLP seams and 12 Full
+    # Attention (+ MTP) seams whose downstream block already joins alt_stream.
+    SGLANG_HC_SIDE_GATE_ALL = EnvBool(False)
     SGLANG_DEEPGEMM_STANDARD_LAYOUT = EnvStr("auto")
     SGLANG_DEEPGEMM_MASKED_MEMORY_BUDGET_FRACTION = EnvFloat(0.25)
     # Cap the DeepGEMM masked grouped-GEMM per-expert padded capacity at
@@ -1134,6 +1138,15 @@ class Envs:
     # colliding pad top-ks also inflate the DeepGEMM masked-GEMM workspace to
     # OOM at saturation.  Capture-safe (reads only global_num_tokens_gpu).
     SGLANG_OPT_MASK_DP_PAD_MOE = EnvBool(False)
+    # Skip dead target-verify rows (row > L, live rows = min(W, max(L,0)+1))
+    # outside MoE (QSA decode attn, QSA indexer scan, GDN conv)
+    # with deterministic zero / -inf dead-row output contracts.
+    SGLANG_RND_VT_DENSE = EnvBool(False)
+    # Minimum verify width W to activate dense dead-row skip. Default 16:
+    # on SM120 (188 SMs), W=8 fits in 1 SM wave so skipping dead rows adds
+    # dispatch overhead (+2-6 us), whereas W=16 collapses 2 waves -> 1 wave
+    # (-70 to -157 us/update). Set 8 for long-context (32k+) indexer sweeps.
+    SGLANG_RND_VT_DENSE_MIN_ROWS = EnvInt(16)
     SGLANG_JIT_DEEPGEMM_PRECOMPILE = EnvBool(True)
     SGLANG_JIT_DEEPGEMM_FAST_WARMUP = EnvBool(False)
     SGLANG_JIT_DEEPGEMM_COMPILE_WORKERS = EnvInt(4)

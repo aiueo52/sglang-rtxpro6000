@@ -137,6 +137,32 @@ def active_lengths():
     return _ACTIVE_LENGTHS
 
 
+def dense_verify_lengths(forward_batch, rows: int, device):
+    """Return stable pre-capture int32[1] VT length buffer for dense dead-row skip.
+
+    Active only when SGLANG_RND_VT_DENSE=1, rows >= SGLANG_RND_VT_DENSE_MIN_ROWS
+    (default 16), VT is enabled (vt_tau > 0), target verify, batch_size == 1,
+    and CUDA. Returns None otherwise so callers dispatch to the unmodified
+    kernel with strictly zero overhead.
+    """
+    from sglang.srt.environ import envs
+
+    if not envs.SGLANG_RND_VT_DENSE.get():
+        return None
+    if forward_batch is None or rows < envs.SGLANG_RND_VT_DENSE_MIN_ROWS.get():
+        return None
+    if not forward_batch.forward_mode.is_target_verify():
+        return None
+    if getattr(forward_batch, "batch_size", 0) != 1:
+        return None
+    if vt_tau() <= 0:
+        return None
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        return None
+    return length_buffer(dev)[:1]
+
+
 def mask_verify_tail_(ids, weights):
     if _ACTIVE_LENGTHS is None:
         return

@@ -1,6 +1,10 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 from __future__ import annotations
 
 import logging
+import os
+import sys
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -96,7 +100,6 @@ def _jit_qknorm_across_heads_module(dtype: torch.dtype) -> Module:
     )
 
 
-@torch.compiler.assume_constant_result
 @cache_once
 def can_use_fused_inplace_qknorm(head_dim: int, dtype: torch.dtype) -> bool:
     if head_dim not in [64, 128, 256, 512, 1024]:
@@ -108,6 +111,16 @@ def can_use_fused_inplace_qknorm(head_dim: int, dtype: torch.dtype) -> bool:
     except Exception as e:
         logger.warning(f"Failed to load JIT QK-Norm kernel: {e}")
         return False
+
+
+if (
+    os.getenv("SGLANG_FAST_FRONT") != "1"
+    or "torch._dynamo" in sys.modules
+    or "--enable-torch-compile" in sys.argv
+):
+    can_use_fused_inplace_qknorm = torch.compiler.assume_constant_result(
+        can_use_fused_inplace_qknorm
+    )
 
 
 @debug_kernel_api

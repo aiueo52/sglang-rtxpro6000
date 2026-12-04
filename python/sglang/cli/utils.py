@@ -1,10 +1,10 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 import json
 import logging
 import os
 import subprocess
 from functools import lru_cache
-
-from huggingface_hub import HfApi
 
 from sglang.srt.environ import envs
 from sglang.utils import (
@@ -49,6 +49,8 @@ def _is_diffusers_model_dir(model_dir: str) -> bool:
 def _is_gated_diffusion_repo(repo_id: str) -> bool:
     """Query HF model card metadata to check if a gated repo is a diffusers model."""
     try:
+        from huggingface_hub import HfApi
+
         info = HfApi().model_info(repo_id)
         return getattr(info, "library_name", None) == "diffusers"
     except Exception:
@@ -69,6 +71,24 @@ def get_is_diffusion_model(model_path: str) -> bool:
     if _is_overlay_diffusion_model(model_path):
         # short-circuit, if applicable for the overlay mechanism (diffusion-only)
         return True
+
+    if os.getenv("SGLANG_FAST_FRONT") == "1" and os.path.isdir(model_path):
+        if _is_diffusers_model_dir(model_path):
+            return True
+        cfg_path = os.path.join(model_path, "config.json")
+        if os.path.isfile(cfg_path):
+            try:
+                with open(cfg_path) as f:
+                    cfg = json.load(f)
+                if (
+                    isinstance(cfg, dict)
+                    and "_diffusers_version" not in cfg
+                    and cfg.get("model_type")
+                    and cfg.get("architectures")
+                ):
+                    return False
+            except Exception:
+                pass
 
     # the diffusion registry is authoritative for native models, including
     # local directories without a top-level model_index.json

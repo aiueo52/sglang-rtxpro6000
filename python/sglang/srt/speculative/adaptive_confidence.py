@@ -394,9 +394,12 @@ class ConfidenceStepSlot:
             if any(s not in times for s in candidates):
                 raise ValueError(error)
             self.step_time_table = times
+        slot_initial = cfg.get("initial_steps", initial_steps)
+        if not isinstance(slot_initial, int) or isinstance(slot_initial, bool):
+            raise ValueError("initial_steps must be an int")
         self.current_steps = (
-            initial_steps
-            if initial_steps in candidates
+            slot_initial
+            if slot_initial in candidates
             else candidates[len(candidates) // 2]
         )
 

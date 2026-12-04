@@ -24,6 +24,8 @@ import triton.language as tl
 from torch import nn
 
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+
+_HB_1K_DRAFT_MISC_FUSED = os.environ.get("HB_1K_DRAFT_MISC_FUSED", "0") == "1"
 from sglang.srt.configs.qwen4_exp import Qwen4ExpConfig, Qwen4ExpTextConfig
 from sglang.srt.distributed import get_tp_group, tensor_model_parallel_all_reduce
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
@@ -66,6 +68,7 @@ from sglang.srt.model_executor.forward_context import (
     forward_batch_context,
     get_attn_backend,
     get_req_to_token_pool,
+    get_token_to_kv_pool,
 )
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_loader.weight_utils import default_weight_loader
@@ -81,6 +84,24 @@ from sglang.srt.speculative.vt_policy import validate_environment
 from sglang.srt.utils import logger
 
 _VT_TAU = validate_environment()
+_QSA_EARLY_KV_STORE = os.environ.get("SGLANG_QSA_EARLY_KV_STORE", "1") == "1"
+_QSA_HIGH_PRIO_ALT = os.environ.get("SGLANG_QSA_HIGH_PRIO_ALT", "1") == "1"
+_QSA_HI_STREAMS: dict[int, torch.cuda.Stream] = {}
+_LOGGED_QSA_EARLY_KV = False
+_LOGGED_QSA_HI_ALT = False
+
+
+def _get_qsa_hi_stream(device: torch.device) -> torch.cuda.Stream:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    s = _QSA_HI_STREAMS.get(idx)
+    if s is None:
+        s = torch.cuda.Stream(device=device, priority=-1)
+        _QSA_HI_STREAMS[idx] = s
+        global _LOGGED_QSA_HI_ALT
+        if not _LOGGED_QSA_HI_ALT:
+            _LOGGED_QSA_HI_ALT = True
+            logger.info("[hb-normal-exact] QSA high-priority alt_stream active (priority=-1)")
+    return s
 
 
 class _ExpertMapIndex:
@@ -125,6 +146,7 @@ def _copy_ple_rows_threaded(dst, src, pool, num_threads):
 # Decode/verify-sized batches only: at prefill sizes both chains are compute
 # bound and serializing them on one stream is faster than contending.
 _QSA_INDEXER_OVERLAP_TOKEN_THRESHOLD = 1024
+_HC_MIX2_MAX_ROWS = min(32, max(16, int(os.environ.get("SGLANG_HC_MIX2_MAX_ROWS", "16"))))
 
 # PLE side-stream and full-row verify switches.  Inert unless the process starts with
 # SGLANG_RND_PLE_SIDE=1; with it unset every path below is the unmodified one
@@ -1865,9 +1887,13 @@ class Qwen4ExpLayerExtensionMixin:
         # the PLE query reads the combined residual, so the apply cannot move
         # past it. (The draft backbone is one layer, so it never defers.)
         next_layer_id = layer_id + 1
-        self._hc_defer_to_next_layer = next_layer_id < int(
-            config.num_hidden_layers
-        ) and (next_layer_id + 1) not in config.ple_layer_ids
+        self._hc_defer_to_next_layer = (
+            next_layer_id < int(config.num_hidden_layers)
+            and (next_layer_id + 1) not in config.ple_layer_ids
+        ) or (
+            _HB_1K_DRAFT_MISC_FUSED
+            and next_layer_id == int(config.num_hidden_layers)
+        )
 
         self.attn_hyper_connection = GatedResidual(
             hc_config,
@@ -1949,25 +1975,54 @@ class Qwen4ExpLayerExtensionMixin:
         )
         return hidden_states, residual
 
+    def _mlp_gate_stream(
+        self,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> Optional[torch.cuda.Stream]:
+        """Side stream for the MLP combine gate, joined by `self.mlp` dual-stream path."""
+        if not envs.SGLANG_HC_SIDE_GATE_ALL.get():
+            return None
+        if forward_batch.forward_mode.is_idle() or not self.config.num_experts:
+            return None
+        alt_stream = getattr(self.mlp, "alt_stream", None)
+        if alt_stream is None or not get_is_capture_mode() or torch.compiler.is_compiling():
+            return None
+        if get_moe_a2a_backend().is_deepep() or get_moe_a2a_backend().is_mori():
+            return None
+        if self._qwen4_exp_use_dp_moe_gather() or self._qwen4_exp_use_attn_tp_a2a_scatter():
+            return None
+        num_tokens = hidden_states.shape[0]
+        if not (0 < num_tokens <= _HC_MIX2_MAX_ROWS):
+            return None
+        return alt_stream
+
     def _prepare_qwen4_exp_mlp(
         self,
         hidden_states: torch.Tensor,
         residual: Optional[torch.Tensor],
         forward_batch: ForwardBatch,
     ):
+        gate_stream = self._mlp_gate_stream(hidden_states, forward_batch)
         if (
             _HC_FUSED
             or getattr(self.attn_hyper_connection, "_apply_mix_fused", False)
+            or getattr(self.attn_hyper_connection, "_prefill_w_down_inj", None) is not None
         ) and get_parallel().attn_tp_size == 1:
             # `combine_then_mix` falls back to combine + mix when neither
             # fusion applies to this shape.
             return self.attn_hyper_connection.combine_then_mix(
-                hidden_states, residual, self.mlp_hyper_connection
+                hidden_states,
+                residual,
+                self.mlp_hyper_connection,
+                gate_stream=gate_stream,
             )
         if not forward_batch.forward_mode.is_idle():
             hidden_states = attn_tp_all_reduce(hidden_states)
         hidden_states = self.attn_hyper_connection.combine(hidden_states, residual)
-        hidden_states, residual = self.mlp_hyper_connection.mix(hidden_states)
+        hidden_states, residual = self.mlp_hyper_connection.mix(
+            hidden_states, gate_stream=gate_stream
+        )
         return hidden_states, residual
 
     def _qwen4_exp_use_dp_moe_gather(self) -> bool:
@@ -2051,12 +2106,14 @@ class Qwen4ExpLayerExtensionMixin:
         hc = self.mlp_hyper_connection
         if (
             self._hc_defer_to_next_layer
-            and getattr(hc, "_layer_apply_fused", False)
             and get_parallel().attn_tp_size == 1
             and residual is not None
             and len(residual) > 2
             and residual[2] is not None
-            and 0 < hidden_states.shape[0] <= 16
+            and (
+                (getattr(hc, "_layer_apply_fused", False) and 0 < hidden_states.shape[0] <= _HC_MIX2_MAX_ROWS)
+                or (residual[2].dim() == 2 and hidden_states.shape[0] >= 129)
+            )
         ):
             # H2: hand the combine to the next layer's mix instead of
             # launching it. Nothing between here and that mix reads the
@@ -2218,17 +2275,22 @@ class Qwen4ExpAttentionDecoderLayer(
             and hidden_states.shape[0] < _QSA_INDEXER_OVERLAP_TOKEN_THRESHOLD
         )
         attention_kwargs = {}
+        qsa_stream = (
+            _get_qsa_hi_stream(hidden_states.device)
+            if (_QSA_HIGH_PRIO_ALT and overlap_indexer and hidden_states.is_cuda)
+            else self.alt_stream
+        )
         if overlap_indexer:
             # The indexer chain reads only hidden_states/positions and writes
             # QSA-private pool buffers, so it runs concurrently with the main
             # qkv projection + norm/rope chain.
             current_stream = torch.cuda.current_stream()
             pending = getattr(forward_batch, "_pb_qsa_copies", None)
-            self.alt_stream.wait_stream(current_stream)
+            qsa_stream.wait_stream(current_stream)
             if pending is not None:
-                pending[self.alt_stream] = None
-                _rnd_record_stream((hidden_states, positions), self.alt_stream)
-            with torch.cuda.stream(self.alt_stream):
+                pending[qsa_stream] = None
+                _rnd_record_stream((hidden_states, positions), qsa_stream)
+            with torch.cuda.stream(qsa_stream):
                 topk_indices = self._compute_qsa_topk_indices(
                     hidden_states, positions, forward_batch, pending
                 )
@@ -2239,14 +2301,44 @@ class Qwen4ExpAttentionDecoderLayer(
             forward_batch=forward_batch,
         )
 
+        save_kv_cache = True
+        kv_pool = (
+            get_token_to_kv_pool()
+            if (
+                _QSA_EARLY_KV_STORE
+                and overlap_indexer
+                and not forward_batch.forward_mode.is_idle()
+                and forward_batch.out_cache_loc is not None
+            )
+            else None
+        )
+        if (
+            kv_pool is not None
+            and k is not None
+            and v is not None
+            and not getattr(kv_pool, "_packed_mxfp4_active", False)
+            and not getattr(kv_pool, "_fakequant_active", False)
+        ):
+            global _LOGGED_QSA_EARLY_KV
+            if not _LOGGED_QSA_EARLY_KV:
+                _LOGGED_QSA_EARLY_KV = True
+                logger.info("[hb-normal-exact] QSA early fp8_kv_store before alt_stream sync active")
+            kv_pool.set_kv_buffer(
+                self.attn,
+                forward_batch.out_cache_loc,
+                k.view(-1, self.attn.tp_k_head_num, self.attn.qk_head_dim),
+                v.view(-1, self.attn.tp_v_head_num, self.attn.v_head_dim),
+            )
+            save_kv_cache = False
+
         if overlap_indexer:
-            ready = pending[self.alt_stream] if pending is not None else None
+            ready = pending[qsa_stream] if pending is not None else None
             if ready is not None:
                 current_stream.wait_event(ready)
             else:
-                current_stream.wait_stream(self.alt_stream)
-            # Allocated on alt_stream, consumed by attention on the current
-            # stream; tell the caching allocator before alt_stream is reused.
+                current_stream.wait_stream(qsa_stream)
+            # Allocated on qsa_stream, consumed by attention on the current
+            # stream; tell the caching allocator before qsa_stream is reused.
             topk_indices.record_stream(current_stream)
             attention_kwargs["topk_indices"] = topk_indices
         elif self.is_qsa:
@@ -2254,7 +2346,47 @@ class Qwen4ExpAttentionDecoderLayer(
                 hidden_states, positions, forward_batch
             )
 
-        attn_output = self.attn(q, k, v, forward_batch, **attention_kwargs)
+        attn_output = self.attn(
+            q, k, v, forward_batch, save_kv_cache=save_kv_cache, **attention_kwargs
+        )
+        o_rht_signs = (
+            None
+            if getattr(self.o_proj, "_has_loop_lora", False)
+            else getattr(self.o_proj, "_rht_signs_256", None)
+        )
+        if (
+            gate is not None
+            and o_rht_signs is not None
+            and attn_output.is_cuda
+            and getattr(self.o_proj, "tp_size", 1) == 1
+            and not getattr(self.o_proj, "use_decode_attn_tp", False)
+            and hasattr(self.o_proj.quant_method, "apply_pre_rotated")
+        ):
+            from sglang.srt.layers.quantization.rht_4bit_gemv import (
+                fused_sigmoid_mul_rht256,
+            )
+
+            attn_output = fused_sigmoid_mul_rht256(
+                attn_output, gate, o_rht_signs, inplace=True
+            )
+            return self.o_proj.quant_method.apply_pre_rotated(
+                self.o_proj, attn_output, self.o_proj.bias
+            )
+        if (
+            _HB_1K_DRAFT_MISC_FUSED
+            and gate is not None
+            and o_rht_signs is None
+            and not getattr(self.o_proj, "_has_loop_lora", False)
+            and attn_output.is_cuda
+            and getattr(self.o_proj, "tp_size", 1) == 1
+            and not getattr(self.o_proj, "use_decode_attn_tp", False)
+            and hasattr(self.o_proj.quant_method, "apply_sigmoid_gated")
+        ):
+            fused_out = self.o_proj.quant_method.apply_sigmoid_gated(
+                self.o_proj, attn_output, gate, self.o_proj.bias
+            )
+            if fused_out is not None:
+                return fused_out
         if gate is not None:
             if attn_output.is_cuda:
                 # The strided 3D gate view feeds the kernel directly, so the
@@ -2265,6 +2397,30 @@ class Qwen4ExpAttentionDecoderLayer(
                 attn_output = attn_output * torch.sigmoid(gate)
         output, _ = self.o_proj(attn_output)
         return output
+
+    def _attn_gate_stream(
+        self,
+        hidden_states,
+        forward_batch: ForwardBatch,
+    ) -> Optional[torch.cuda.Stream]:
+        """Side stream for the full-attention combine gate, joined by `overlap_indexer`."""
+        if not envs.SGLANG_HC_SIDE_GATE_ALL.get():
+            return None
+        if forward_batch.forward_mode.is_idle():
+            return None
+        if not (self.is_qsa and self.alt_stream is not None and get_is_capture_mode()):
+            return None
+        if isinstance(hidden_states, _PendingHCCombine):
+            num_tokens = hidden_states.block_output.shape[0]
+        else:
+            num_tokens = hidden_states.shape[0]
+        if not (0 < num_tokens <= _HC_MIX2_MAX_ROWS and num_tokens < _QSA_INDEXER_OVERLAP_TOKEN_THRESHOLD):
+            return None
+        if _QSA_HIGH_PRIO_ALT:
+            t = hidden_states.block_output if isinstance(hidden_states, _PendingHCCombine) else hidden_states
+            if t.is_cuda:
+                return _get_qsa_hi_stream(t.device)
+        return self.alt_stream
 
     def forward(
         self,
@@ -2279,6 +2435,7 @@ class Qwen4ExpAttentionDecoderLayer(
             residual,
             forward_batch,
             ple_batch=kwargs.get("ple_batch"),
+            gate_stream=self._attn_gate_stream(hidden_states, forward_batch),
         )
 
         if not forward_batch.forward_mode.is_idle():
@@ -2529,17 +2686,32 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 if _RND_PLE_TEST is not None and getattr(layer, "ple", None) is not None:
                     _RND_PLE_TEST.keep("h1", hidden_states, residual)
 
-            if isinstance(hidden_states, _PendingHCCombine):
-                # Safety net: the last executed layer has nothing to fuse into
-                # (and `hc_hidden_states` below is read bitwise by the MTP head).
-                hidden_states = hidden_states.materialize()
-
             if ple_side is not None and ple_side._rnd_side_state is not None:
                 raise RuntimeError("PLE side stream was forked but never joined")
             _commit_ple_batch(ple_batch, forward_batch)
 
-            hc_hidden_states = hidden_states
-            hidden_states, _ = self.hyper_connection_mixer.mix(hidden_states)
+            if (
+                _HB_1K_DRAFT_MISC_FUSED
+                and isinstance(hidden_states, _PendingHCCombine)
+                and isinstance(self.hyper_connection_mixer, GatedResidual)
+            ):
+                hidden_states, hc_hidden_states = (
+                    hidden_states.hc.combine_then_final_mix(
+                        hidden_states.block_output,
+                        hidden_states.residuals,
+                        self.hyper_connection_mixer,
+                        hidden_states.shared_output,
+                        hidden_states.shared_gate,
+                    )
+                )
+            else:
+                if isinstance(hidden_states, _PendingHCCombine):
+                    # Safety net: the last executed layer has nothing to fuse into
+                    # (and `hc_hidden_states` below is read bitwise by the MTP head).
+                    hidden_states = hidden_states.materialize()
+
+                hc_hidden_states = hidden_states
+                hidden_states, _ = self.hyper_connection_mixer.mix(hidden_states)
             if not forward_batch.forward_mode.is_idle():
                 return hidden_states, hc_hidden_states
 

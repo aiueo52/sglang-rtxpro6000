@@ -172,6 +172,11 @@ _MTP_LMHEAD_NVFP4 = os.environ.get("SGLANG_MTP_LMHEAD_NVFP4", "0").lower() in (
 _LMHEAD_NVFP4 = os.environ.get("SGLANG_LMHEAD_NVFP4", "0").lower() in (
     "1", "true", "yes", "on"
 )
+#: Pillar 2 (hb-c1-band) H22 Hybrid Target LM Head: hot-32K bit-exact FP8 +
+#: cold-216K RHT-256 4-bit ("nvfp4" or "mxfp4"). Off by default.
+_LMHEAD_H22 = os.environ.get("SGLANG_LMHEAD_H22", "").strip().lower()
+if _LMHEAD_H22 in ("0", "false", "off", "none"):
+    _LMHEAD_H22 = ""
 
 
 _PB_TRIM4 = os.environ.get("HBMTP_PB_TRIM4", "0") == "1"
@@ -207,19 +212,25 @@ def _validate_hostw_startup(server_args, *hf_configs):
     )
 
 
-def _validate_vt_startup():
+def _validate_vt_startup(disable_padding: bool = False):
     max_bs = get_schedule().max_running_requests
     if max_bs == 1:
         return
     decode = get_exec().graph.cuda_graph_config.decode
+    bs_set = set(decode.bs or ())
     if (
         not max_bs
         or decode.backend != Backend.FULL
-        or not set(range(1, max_bs + 1)).issubset(decode.bs or ())
+        or 1 not in bs_set
+        or (
+            not set(range(1, max_bs + 1)).issubset(bs_set)
+            if disable_padding
+            else max(bs_set) < max_bs
+        )
     ):
         raise ValueError(
-            "VT with concurrent requests requires full CUDA graphs capturing every "
-            "batch size from 1 through --max-running-requests"
+            "VT with concurrent requests requires full CUDA graphs capturing "
+            "batch size 1 and covering up to --max-running-requests"
         )
 
 
@@ -260,7 +271,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         if self._vt_enabled and (self.topk != 1 or not _is_cuda):
             raise ValueError("VT requires CUDA and speculative_eagle_topk=1")
         if self._vt_enabled:
-            _validate_vt_startup()
+            _validate_vt_startup(disable_padding=server_args.disable_cuda_graph_padding)
         if get_spec().speculative_use_rejection_sampling:
             assert self.topk == 1, "Chain speculative sampling supports only topk=1"
         self.speculative_num_steps = get_spec().speculative_num_steps
@@ -619,10 +630,40 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             # target's own logits. Doing it earlier would change both at once.
             if _LMHEAD_NVFP4 and target_lm_head is not None:
                 self._install_nvfp4_target_head(target_lm_head)
+            elif _LMHEAD_H22 and target_lm_head is not None:
+                self._install_h22_target_head(target_lm_head, _LMHEAD_H22)
 
     def _install_recur_head(self, target_lm_head):
         path = os.environ.get("SGLANG_RND_MTP_RECUR_HEAD")
         if not path:
+            if os.environ.get("HB_1K_DRAFT_HEAD_FUSED", "0") == "1":
+                from sglang.srt.speculative.mtp_recur_head import (
+                    RecurrentHeadLogitsProcessor,
+                )
+
+                model = self.draft_runner.model
+                if (
+                    type(model).__name__ == "Qwen4ExpForCausalLMMTP"
+                    and self.speculative_algorithm == SpeculativeAlgorithm.EAGLE
+                    and self.topk == 1
+                    and not getattr(self.server_args, "enable_multi_layer_eagle", False)
+                    and not getattr(self.server_args, "enable_lora", False)
+                    and _is_cuda
+                    and get_parallel().tp_size == 1
+                    and get_parallel().pp_size == 1
+                    and get_parallel().attn_dp_size == 1
+                    and not isinstance(model.logits_processor, RecurrentHeadLogitsProcessor)
+                    and getattr(model.lm_head, "_rnd_ctx_vocab", None) is not None
+                    and hasattr(model.lm_head, "nvfp4_wq")
+                ):
+                    processor = RecurrentHeadLogitsProcessor(
+                        model.logits_processor, model.lm_head
+                    )
+                    if getattr(processor, "_hb_fused_ready", False):
+                        model.logits_processor = processor
+                        logger.info(
+                            "[hb-1k-kernel] unified draft head 4-in-1 fused wrapper active (reusing primary NVFP4+FIFO head)"
+                        )
             return
         from sglang.srt.speculative.mtp_recur_head import (
             RecurrentHeadLogitsProcessor,
@@ -807,6 +848,113 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             wq.shape[0],
             (wq.numel() + bs.numel()) / 1e6,
             wq.shape[0] * wq.shape[1] * 2 / 1e6,
+        )
+
+    def _install_h22_target_head(self, target_lm_head, mode: str):
+        """Replace target lm_head with H22 Hybrid: hot-32K FP8 + cold-216K RHT-256 4-bit."""
+        from sglang.srt.layers.quantization.nvfp4_dense import (
+            H22_DEFAULT_HOT_MAP,
+            H22HybridLMHeadLinearMethod,
+            build_or_load_h22_cold,
+        )
+        from sglang.srt.layers.quantization.rht_4bit_gemv import get_rht_signs
+        from sglang.srt.layers.quantization.w8a16_gemv import prealloc
+
+        if mode not in ("nvfp4", "mxfp4"):
+            logger.warning("SGLANG_LMHEAD_H22=%r unsupported (expected nvfp4|mxfp4)", mode)
+            return
+        head = target_lm_head.weight
+        if head.dtype != torch.float8_e4m3fn or getattr(target_lm_head, "weight_scale", None) is None:
+            logger.warning("SGLANG_LMHEAD_H22=%s requires FP8 target_lm_head; skipping", mode)
+            return
+        device = head.device
+        # Target FP8 lm_head is stored transposed [K, V]
+        vocab_size = head.shape[1]
+        hot_map_path = os.environ.get("SGLANG_LMHEAD_H22_HOT_MAP", H22_DEFAULT_HOT_MAP)
+        try:
+            hot_obj = torch.load(hot_map_path, map_location="cpu", weights_only=False)
+            hot_ids_list = sorted(set(int(x) for x in (hot_obj if isinstance(hot_obj, list) else hot_obj.tolist())))
+            hot_set = set(hot_ids_list)
+            cold_ids_list = [i for i in range(vocab_size) if i not in hot_set]
+            hot_idx_cpu = torch.tensor(hot_ids_list, dtype=torch.int32)
+            cold_idx_cpu = torch.tensor(cold_ids_list, dtype=torch.int32)
+
+            # Hot 32K rows: bit-exact FP8 sliced straight from loaded target head
+            weight_scale = target_lm_head.weight_scale.reshape(-1).float()
+            hot_idx_dev = hot_idx_cpu.to(device)
+            hot_w = head.t()[hot_idx_dev.long()].contiguous()  # [V_hot, K] fp8
+            hot_scale = weight_scale[hot_idx_dev.long()].contiguous()  # [V_hot] fp32
+
+            # Cold 216K rows: packed from BF16 checkpoint (RHT-256 + MSE-opt 4-bit) with disk cache
+            model_dir = self.target_worker.model_runner.model_config.model_path
+            blob = build_or_load_h22_cold(
+                model_dir,
+                "lm_head.weight",
+                cold_idx_cpu,
+                mode=mode,
+                device=str(device),
+                rht_dim=256,
+            )
+        except Exception:
+            logger.exception("SGLANG_LMHEAD_H22=%s failed; keeping FP8 target lm_head", mode)
+            return
+
+        prealloc(device)
+        cold_idx_dev = cold_idx_cpu.to(device)
+        target_lm_head.h22_hot_w = hot_w
+        target_lm_head.h22_hot_scale = hot_scale
+        target_lm_head.h22_hot_idx = hot_idx_dev
+        target_lm_head.h22_cold_idx = cold_idx_dev
+        target_lm_head.h22_rht_signs = get_rht_signs(256, device)
+        target_lm_head.h22_cold_wq = blob["wq"]
+        if mode == "nvfp4":
+            target_lm_head.h22_cold_bs = blob["bs"]
+            target_lm_head.h22_cold_gs = blob["gs"]
+            # Blackwell-tuned tile configs for cold-216K indexed NVFP4 GEMV
+            def _h22_nv4_cfg(m: int, out_dt):
+                if out_dt == torch.float32:
+                    return (64, 256, m > 1, 4, 2) if m <= 12 else (128, 256, True, 4, 2)
+                return (64, 256, m > 1, 8, 3)
+
+            target_lm_head.h22_cold_cfg = _h22_nv4_cfg
+            cold_mb = (blob["wq"].numel() + blob["bs"].numel()) / 1e6
+        else:
+            target_lm_head.h22_cold_e8 = blob["e8"]
+            # Blackwell-tuned tile configs for cold-216K indexed MXFP4 GEMV
+            def _h22_mx4_cfg(m: int, out_dt):
+                if out_dt == torch.float32:
+                    return (64, 256, 1, m > 1, 4, 2) if m <= 12 else (64, 256, 1, True, 4, 3)
+                return (128, 256, 1, m > 1, 8, 2) if m <= 12 else (64, 256, 1, True, 4, 3)
+
+            target_lm_head.h22_cold_cfg = _h22_mx4_cfg
+            cold_mb = (blob["wq"].numel() + blob["e8"].numel()) / 1e6
+
+        try:
+            del target_lm_head.weight
+        except AttributeError:
+            pass
+        target_lm_head.weight = blob["wq"]
+        target_lm_head.weight_scale = None
+        target_lm_head.input_scale = None
+        target_lm_head.quant_method = H22HybridLMHeadLinearMethod(
+            mode=mode, vocab_size=vocab_size
+        )
+        if os.environ.get("HB_1K_H22_OPT", "0") == "1":
+            target_lm_head._h22_stream = torch.cuda.Stream(device=device)
+            logger.info("[hb-1k-kernel] H22 dual-stream + hot-tile (64,256,w4,s3) active")
+        torch.cuda.empty_cache()
+        hot_mb = hot_w.numel() / 1e6
+        full_fp8_mb = vocab_size * hot_w.shape[1] / 1e6
+        logger.info(
+            "H22_LMHEAD installed (%s): hot=%d FP8 (%.1f MB) + cold=%d RHT256-%s (%.1f MB) = %.1f MB vs %.1f MB FP8",
+            mode,
+            len(hot_ids_list),
+            hot_mb,
+            len(cold_ids_list),
+            mode.upper(),
+            cold_mb,
+            hot_mb + cold_mb,
+            full_fp8_mb,
         )
 
     def init_attention_backend(self):
@@ -1529,6 +1677,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                         # RS truncation, temperature scaling, or one-hot conversion.
                         step_conf.copy_(top1_prob(logits_output.next_token_logits))
                     if self.sparse_rs:
+                        hb_partials = getattr(logits_output, "_hb_recur_partials", None)
                         _, _, topk_p, topk_index = rs_draft_proposal_sparse(
                             next_token_logits=logits_output.next_token_logits,
                             temperatures=forward_batch.sampling_info.temperatures,
@@ -1546,6 +1695,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                             # SGLANG_OPT_RS_EXTEND_FUSED_CONF), not torch top1_prob.
                             **({"conf_out": step_conf} if fused_step_conf else {}),
                             **({"pb_state": pb_state} if pb_fused else {}),
+                            **({"hb_partials": hb_partials} if hb_partials is not None else {}),
                         )
                     elif get_spec().speculative_use_rejection_sampling:
                         _, topk_p, topk_index = self._rs_draft_proposal(

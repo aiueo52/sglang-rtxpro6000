@@ -58,8 +58,8 @@ def pack_layers(owners, dequantize, quantize, *, shape=SHAPE, count=LAYERS, devi
     return pending
 
 
-def dispatch(packed, mode, bias, x, out, out2, split_n, kernel, max_m=16):
-    if (packed is None or bias is not None or not 0 < len(x) <= min(16, max_m) or mode is None
+def dispatch(packed, mode, bias, x, out, out2, split_n, kernel, max_m=32):
+    if (packed is None or bias is not None or not 0 < len(x) <= min(32, max_m) or mode is None
             or not (mode.is_decode() or mode.is_target_verify())):
         return False
     kernel(x, *packed, out=out, out2=out2, split_n=split_n)
@@ -142,6 +142,10 @@ def prepare(runner, enabled, check):
         LOG.warning("GDN qkvz stays FP8: found no target GDN layers")
         return
     if getattr(owners[0], "_nvfp4_prepared", False):
+        return
+    if getattr(owners[0].in_proj_qkvz, "nvfp4_wq", None) is not None:
+        owners[0]._nvfp4_prepared = True
+        LOG.info("GDN qkvz already packed in-place via NVFP4DenseLinearMethod; skipping duplicate copy")
         return
     counts = RouteCounts() if check else None
     if check:

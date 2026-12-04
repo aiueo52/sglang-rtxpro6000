@@ -1,3 +1,7 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
+import os
+
 import torch
 
 from sglang.srt.sampling.penaltylib.orchestrator import _BatchedPenalizer
@@ -6,13 +10,32 @@ from sglang.srt.utils import get_compiler_backend, is_npu
 _is_npu = is_npu()
 
 
-@torch.compile(dynamic=True, backend=get_compiler_backend(), disable=_is_npu)
-def apply_scaling_penalties(logits, scaling_penalties):
+def _apply_scaling_penalties_impl(logits, scaling_penalties):
     logits[:] = torch.where(
         logits < 0,
         logits * scaling_penalties,
         logits / scaling_penalties,
     )
+
+
+if os.getenv("SGLANG_FAST_FRONT") == "1":
+    _compiled_apply_scaling_penalties = None
+
+    def apply_scaling_penalties(logits, scaling_penalties):
+        global _compiled_apply_scaling_penalties
+        if _compiled_apply_scaling_penalties is None:
+            _compiled_apply_scaling_penalties = torch.compile(
+                _apply_scaling_penalties_impl,
+                dynamic=True,
+                backend=get_compiler_backend(),
+                disable=_is_npu,
+            )
+        _compiled_apply_scaling_penalties(logits, scaling_penalties)
+
+else:
+    apply_scaling_penalties = torch.compile(
+        dynamic=True, backend=get_compiler_backend(), disable=_is_npu
+    )(_apply_scaling_penalties_impl)
 
 
 class BatchedRepetitionPenalizer(_BatchedPenalizer):

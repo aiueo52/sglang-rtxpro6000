@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 aiueo52 and contributors
 """Small SGLang hooks; all SGLang imports are local to integration functions."""
 import atexit
+from collections import Counter
+from functools import cache
 import json
 import logging
 import math
@@ -15,7 +18,8 @@ from types import SimpleNamespace
 
 import torch
 
-from . import kernels, predict, trace
+from . import hostcopy, kernels, pin, predict, trace
+from .reference import slru_protected_capacity
 from .source import SourceIndex, load_router_weights
 from .state import SLOT_BYTES, TierState, allocate_slots
 
@@ -24,6 +28,13 @@ _BIG = ('w13_weight', 'w2_weight', 'w13_weight_scale', 'w2_weight_scale')
 _COUNTERS = ('calls', 'demand', 'hits', 'misses', 'overflows', 'arena_calls',
              'arena_source', 'arena_slots')
 _RUNTIME = None
+_PRELOADED_HOSTCOPY = None
+
+
+def set_preloaded_hostcopy(weights_dir, source, base, offsets, copy_result, pin_api):
+    """Stash hostcopy artifacts from ExpertTierBulkLoader for finalize_layer(layer 0)."""
+    global _PRELOADED_HOSTCOPY
+    _PRELOADED_HOSTCOPY = (weights_dir, source, base, offsets, copy_result, pin_api)
 
 
 def conditional_nodes_available():
@@ -76,6 +87,35 @@ def configured_k():
     return k
 
 
+@cache
+def _read_k_table(path):
+    try:
+        data = json.loads(Path(path).read_text())
+    except (OSError, ValueError) as exc:
+        raise ValueError(f'SGLANG_EXPERT_TIER_K_TABLE cannot be read: {path}') from exc
+    if not isinstance(data, dict) or type(data.get('K')) is not int:
+        raise ValueError('SGLANG_EXPERT_TIER_K_TABLE requires an integer K')
+    layers = data.get('layers')
+    if (not isinstance(layers, list) or len(layers) != 48
+            or any(type(k) is not int or not 8 <= k <= 512 for k in layers)):
+        raise ValueError('SGLANG_EXPERT_TIER_K_TABLE requires 48 integers in 8..512')
+    if sum(layers) > 48 * data['K']:
+        raise ValueError('SGLANG_EXPERT_TIER_K_TABLE exceeds the 48 * K slot budget')
+    return data['K'], tuple(layers)
+
+
+def _configured_k_table(k):
+    path = os.environ.get('SGLANG_EXPERT_TIER_K_TABLE')
+    if not path:
+        return None
+    if k == 0:
+        raise ValueError('SGLANG_EXPERT_TIER_K_TABLE requires SGLANG_EXPERT_TIER_K > 0')
+    table_k, layers = _read_k_table(path)
+    if table_k != k:
+        raise ValueError('SGLANG_EXPERT_TIER_K_TABLE K must match SGLANG_EXPERT_TIER_K')
+    return layers
+
+
 def layer_number(layer):
     name = getattr(layer, 'layer_name', '')
     match = _PREFIX.fullmatch(name)
@@ -85,15 +125,30 @@ def layer_number(layer):
 
 
 def is_tier_layer(layer):
-    return configured_k() > 0 and layer_number(layer) is not None
+    k = configured_k()
+    _configured_k_table(k)
+    return k > 0 and layer_number(layer) is not None
+
+
+def layer_k(layer):
+    k = configured_k()
+    table = _configured_k_table(k)
+    if table is None:
+        return k
+    number = layer_number(layer)
+    if number is None or number not in range(48):
+        raise ValueError('expert tier requires layer number in 0..47')
+    return table[number]
 
 
 def hot_experts(layer):
-    k = configured_k()
+    k = layer_k(layer)
     path = os.environ.get('SGLANG_EXPERT_TIER_HOT')
     if path:
+        table = _configured_k_table(configured_k())
+        required = max(table) if table is not None else k
         data = json.loads(Path(path).read_text())
-        if data['K'] < k or len(data['layers']) != 48:
+        if data['K'] < required or len(data['layers']) != 48:
             raise ValueError('hot initialization requires 48 layers and at least K entries')
         hot = data['layers'][layer_number(layer)][:k]
     else:
@@ -134,7 +189,8 @@ def validate_layer(layer, *, backend=None, method_type=None, in_prologue=None, a
         (getattr(layer, 'num_fused_shared_experts', 0) == 0, 'fused shared experts are unsupported'),
         (getattr(layer.quant_method, 'draft_moe_gemv', None) is None, 'draft_moe_gemv must be None'),
         (not getattr(layer, 'inference_moe_w13_interleaved', False), 'interleaved w13 is unsupported'),
-        (os.environ.get('SGLANG_EXPERT_TIER_SOURCE', 'mmap') == 'mmap', 'integration requires mmap source; pinned is benchmark-only'),
+        (os.environ.get('SGLANG_EXPERT_TIER_SOURCE', 'mmap') in ('mmap', 'pinned'),
+         'SGLANG_EXPERT_TIER_SOURCE must be mmap or pinned'),
     )
     for ok, message in checks:
         if not ok:
@@ -144,10 +200,13 @@ def validate_layer(layer, *, backend=None, method_type=None, in_prologue=None, a
 class Runtime:
     """Shared source and arenas; optional prefill copy stream, no worker threads."""
     def __init__(self, source, base, offsets, arena, *, k, variant=None):
+        self.k_table = _configured_k_table(k)
         if variant is None:
             variant = os.environ.get('SGLANG_EXPERT_TIER_DECIDE', 'matrix')
         self.keeper_period = keeper_period()
         self.keeper = None
+        self.pin_result = None
+        self.source_mode = 'mmap'
         timing = os.environ.get('SGLANG_EXPERT_TIER_TIMING', '0')
         if timing not in ('0', '1'):
             raise ValueError('SGLANG_EXPERT_TIER_TIMING must be 0 or 1')
@@ -197,8 +256,14 @@ class Runtime:
         self.gather_chunk = integer('SGLANG_EXPERT_TIER_GATHER_CHUNK', 16384, 4096, 65536, True)
         self.gather_ctas = integer('SGLANG_EXPERT_TIER_GATHER_CTAS', 376, 1, 4096)
         self.policy = os.environ.get('SGLANG_EXPERT_TIER_POLICY', 'lru')
-        if self.policy not in ('lru', 'lfu'):
-            raise ValueError('SGLANG_EXPERT_TIER_POLICY must be lru or lfu')
+        if self.policy not in ('lru', 'lfu', 'slru'):
+            raise ValueError('SGLANG_EXPERT_TIER_POLICY must be lru, lfu or slru')
+        if self.policy == 'slru':
+            try:
+                self.slru_frac = float(os.environ.get('SGLANG_EXPERT_TIER_SLRU_PROT', '.75'))
+            except ValueError:
+                raise ValueError('SGLANG_EXPERT_TIER_SLRU_PROT must be a number') from None
+            slru_protected_capacity(k, self.slru_frac)
         self.lfu_half = integer('SGLANG_EXPERT_TIER_LFU_HALF', 256, 1, 65536)
         self.lfu_inc = integer('SGLANG_EXPERT_TIER_LFU_INC', 16, 1, 4096)
         if self.lfu_half * self.lfu_inc > 4096:
@@ -209,6 +274,8 @@ class Runtime:
         if fused not in ('0', '1'):
             raise ValueError('SGLANG_EXPERT_TIER_FUSED must be 0 or 1')
         self.fused = fused == '1'
+        if self.policy == 'slru' and self.fused:
+            raise ValueError('SGLANG_EXPERT_TIER_POLICY=slru requires SGLANG_EXPERT_TIER_FUSED=0')
         skip_empty = os.environ.get('SGLANG_EXPERT_TIER_SKIP_EMPTY', '0')
         if skip_empty not in ('0', '1'):
             raise ValueError('SGLANG_EXPERT_TIER_SKIP_EMPTY must be 0 or 1')
@@ -246,6 +313,11 @@ class Runtime:
             logging.getLogger(__name__).info('expert tier prefetch extra_arena_bytes=%d',
                                            self.extra_arena_bytes)
         self.pretouch_enabled = integer('SGLANG_EXPERT_TIER_PRETOUCH', 1, 0, 1)
+        self.dyn_fast_enabled = integer('SGLANG_EXPERT_TIER_DYN_FAST', 0, 0, 1) == 1
+        self.dyn_max_numel = integer('SGLANG_EXPERT_TIER_DYN_MAX_NUMEL', 1024, 64, 4096)
+        if self.dyn_fast_enabled and not conditional_nodes_available():
+            raise RuntimeError('SGLANG_EXPERT_TIER_DYN_FAST=1 requires torch CUDA conditional node APIs')
+        self._dyn_warmed_shapes = set()
         self.pretouch_seconds = None
         experts = torch.arange(source.experts, dtype=torch.int32, device=base.device)
         self.pretouch_copies = torch.stack((experts, experts), dim=1)
@@ -283,12 +355,25 @@ class Runtime:
             if self.timing_enabled:
                 self.measure_startup()
             self.checked = True
+            slot_count = 48 * self.k
+            table_summary = ''
+            if self.k_table is not None:
+                slot_count = sum(self.k_table)
+                counts = sorted(Counter(self.k_table).items())
+                table_summary = ' k_table=' + ','.join(f'{k}x{n}' for k, n in counts)
+            policy_summary = f' policy={self.policy}'
+            if self.policy == 'lfu':
+                policy_summary += f' half={self.lfu_half} inc={self.lfu_inc}'
+            elif self.policy == 'slru':
+                policy_summary += f' frac={self.slru_frac:.2f}'
+            if self.pin_result is not None:
+                policy_summary += ' pin=1'
             logging.getLogger(__name__).info(
-                'expert tier K=%d layers=%d slot_bytes=%d arena_bytes=%d source=mmap files=%d decide=%s '
-                'gather=%s chunk=%d ctas=%d pretouch_seconds=%s',
-                self.k, len(self.layers), 48*self.k*SLOT_BYTES, 512*SLOT_BYTES,
-                len(self.source.files), self.variant, self.gather_variant, self.gather_chunk,
-                self.gather_ctas, self.pretouch_seconds)
+                'expert tier K=%d layers=%d slot_bytes=%d arena_bytes=%d source=%s files=%d decide=%s '
+                'gather=%s chunk=%d ctas=%d pretouch_seconds=%s%s%s',
+                self.k, len(self.layers), slot_count*SLOT_BYTES, 512*SLOT_BYTES,
+                self.source_mode, len(self.source.files), self.variant, self.gather_variant, self.gather_chunk,
+                self.gather_ctas, self.pretouch_seconds, table_summary, policy_summary)
         if state.layer_number == 0 and not capturing and hasattr(self, 'trace'):
             self.trace.flush(self.layers)
         if state.layer_number == 0 and not capturing and self.stats_path:
@@ -303,10 +388,17 @@ class Runtime:
             self.resolve_timing()
         rows = {str(l): dict(zip(_COUNTERS, s.stats.cpu().tolist())) for l,s in self.layers.items()}
         totals = {n:sum(row[n] for row in rows.values()) for n in _COUNTERS}
-        data = dict(layers=rows, totals=totals, K=self.k, source='mmap', decide=self.variant,
+        data = dict(layers=rows, totals=totals, K=self.k, source=self.source_mode, decide=self.variant,
                     uptime_seconds=now-self.started, writes=self.writes+1)
-        data['policy'] = (dict(name='lfu', half=self.lfu_half, inc=self.lfu_inc)
-                          if self.policy == 'lfu' else dict(name='lru'))
+        if self.k_table is not None:
+            data['K_table'] = list(self.k_table)
+            for l, state in self.layers.items():
+                rows[str(l)]['k'] = state.k
+        data['policy'] = dict(name=self.policy)
+        if self.policy == 'lfu':
+            data['policy'].update(half=self.lfu_half, inc=self.lfu_inc)
+        elif self.policy == 'slru':
+            data['policy']['frac'] = self.slru_frac
         if self.skip_empty:
             data['skip_empty'] = 1
         if hasattr(self, 'trace'):
@@ -457,10 +549,12 @@ class Runtime:
             self.pending = None
         return used
 
-    def issue_prefetch(self, layer, tokens):
+    def issue_prefetch(self, layer, tokens, *, numel=None):
         if tokens < self.prefetch_min or layer+1 >= self.source.layers:
             return
         next_state = self.layers[layer+1]
+        if self.k_table is not None and numel is not None and numel <= next_state.k:
+            return
         # All copy-stream tensors are owned by Runtime or TierState. In
         # particular, neither this route's IDs nor its marks escape to it.
         proxy = SimpleNamespace(slot_of=next_state.slot_of, stats=self.prefetch_stats)
@@ -535,7 +629,7 @@ def finalize_layer(layer, *, runtime=None, validation=None):
     if not is_tier_layer(layer):
         return None
     validate_layer(layer, **(validation or {}))
-    global _RUNTIME
+    global _RUNTIME, _PRELOADED_HOSTCOPY
     k = configured_k()
     device = layer.w13_weight.device
     if runtime is None:
@@ -544,24 +638,71 @@ def finalize_layer(layer, *, runtime=None, validation=None):
             if weights is None:
                 from sglang.srt.server_args import get_global_server_args
                 weights = get_global_server_args().model_path
-            source = SourceIndex(weights)
-            base, offsets = source.bind(device=device, mode='mmap')
-            _RUNTIME = Runtime(source, base, offsets, allocate_slots(512, device), k=k,
-                               variant=os.environ.get('SGLANG_EXPERT_TIER_DECIDE', 'matrix'))
+            preloaded = _PRELOADED_HOSTCOPY
+            _PRELOADED_HOSTCOPY = None
+            pin_api = pin_result = copy_result = None
+            if (preloaded is not None
+                    and os.path.realpath(preloaded[0]) == os.path.realpath(weights)
+                    and preloaded[2].device == device):
+                _, source, base, offsets, copy_result, pin_api = preloaded
+            else:
+                source = SourceIndex(weights)
+                copy_settings = hostcopy.hostcopy_settings()
+                if copy_settings is not None:
+                    pin_api = pin.CudaApi()
+                    base, offsets, copy_result = hostcopy.load(source, copy_settings, pin_api, device=device)
+                else:
+                    base, offsets = source.bind(device=device, mode='mmap')
+                    settings = pin.pin_settings()
+                    if settings is not None:
+                        pin_api = pin.CudaApi()
+                        pin_result = pin.register_views(source.pin_ranges(), settings, pin_api)
+            if pin_api is not None:
+                # Register first so the keeper, if started, stops before unpinning.
+                atexit.register(pin.unregister_all, pin_api)
+            try:
+                _RUNTIME = Runtime(source, base, offsets, allocate_slots(512, device), k=k,
+                                   variant=os.environ.get('SGLANG_EXPERT_TIER_DECIDE', 'matrix'))
+            except BaseException:
+                if pin_api is not None:
+                    atexit.unregister(pin.unregister_all)
+                    pin.unregister_all(pin_api)
+                raise
+            if copy_result is not None:
+                _RUNTIME.source_mode = 'pinned'
+                logging.getLogger(__name__).info(
+                    'expert tier pinned source files=%(files)d bytes=%(bytes)d '
+                    'read_seconds=%(read_seconds).6f read_sleep_seconds=%(read_sleep_seconds).6f '
+                    'register_seconds=%(register_seconds).6f '
+                    'max_register_seconds=%(max_register_seconds).6f '
+                    'sleep_seconds=%(sleep_seconds).6f chunks=%(chunks)d chunk_mb=%(chunk_mb)d '
+                    'memavail_before_kb=%(memavail_before_kb)d memavail_after_kb=%(memavail_after_kb)d',
+                    copy_result)
+            if pin_result is not None:
+                _RUNTIME.pin_result = pin_result
+                logging.getLogger(__name__).info(
+                    'expert tier pin views=%(views)d chunks=%(chunks)d bytes=%(bytes)d '
+                    'register_seconds=%(register_seconds).6f '
+                    'max_register_seconds=%(max_register_seconds).6f '
+                    'sleep_seconds=%(sleep_seconds).6f chunk_mb=%(chunk_mb)d', pin_result)
         runtime = _RUNTIME
     if runtime.k != k:
         raise ValueError('expert tier K changed within one process')
+    if runtime.k_table != _configured_k_table(k):
+        raise ValueError('expert tier K table changed within one process')
     number = layer_number(layer)
     if number not in range(48) or number in runtime.layers:
         raise ValueError('expert tier duplicate or out-of-range layer')
+    k = layer_k(layer)
+    slru_options = dict(frac=runtime.slru_frac) if runtime.policy == 'slru' else {}
     state = TierState(k, hot_experts(layer), layer.g1_alphas, layer.g2_alphas, device,
                       policy=runtime.policy, half=runtime.lfu_half, inc=runtime.lfu_inc,
-                      skip_empty=runtime.skip_empty)
+                      skip_empty=runtime.skip_empty, **slru_options)
     state.runtime, state.layer_number = runtime, number
     state.slots = (layer.w13_weight, layer.w2_weight,
                    layer.w13_blockscale_swizzled, layer.w2_blockscale_swizzled)
     state.marks = torch.empty(512, dtype=torch.int32, device=device)
-    state.slot_ids = torch.empty(k, dtype=torch.int32, device=device)
+    state.slot_ids = torch.empty(max(k, runtime.dyn_max_numel), dtype=torch.int32, device=device)
     runtime.layers[number] = state
     layer.expert_tier = state
     return state
@@ -574,6 +715,91 @@ def apply_quant_info(layer, quant_info):
     quant_info.expert_tier = state
 
 
+def needs_dyn_fast(state, topk_ids):
+    """True when numel > K can use the conditional-IF fast path (nd <= K -> slots, else arena)."""
+    if topk_ids.shape[0] == 0:
+        return False
+    runtime = state.runtime
+    if not getattr(runtime, 'dyn_fast_enabled', False):
+        return False
+    numel = topk_ids.numel()
+    return state.k < numel <= runtime.dyn_max_numel
+
+
+def run_dyn_fast(state, topk_ids, w13_weight, w2_weight, quant_scales, run_moe_fn,
+                 hidden=None, topk_weights=None):
+    """Execute MoE on the fast slot path whenever distinct demand nd <= K, with bit-exact
+    conditional-IF fallback to the 512-expert arena whenever nd > K (CUDA-graph safe)."""
+    capturing = topk_ids.is_cuda and torch.cuda.is_current_stream_capturing()
+    runtime = state.runtime
+    runtime.before_route(state, capturing)
+
+    numel = topk_ids.numel()
+    ids = state.slot_ids[:numel].view(topk_ids.shape)
+
+    scales_fast = list(quant_scales)
+    w13_fast, w2_fast, scales_fast[1], scales_fast[4] = state.slots
+    scales_fast[2], scales_fast[5] = state.g1_slot, state.g2_slot
+
+    scales_arena = list(quant_scales)
+    w13_arena, w2_arena, scales_arena[1], scales_arena[4] = runtime.arena
+    scales_arena[2], scales_arena[5] = state.g1_alphas, state.g2_alphas
+
+    if not capturing and getattr(runtime, 'prefetch_enabled', False) and runtime.pending is not None:
+        runtime.wait_prefetch(state.layer_number, 0)
+
+    kernels.decide(topk_ids, state, ids, variant=runtime.variant, write_flags=True)
+
+    if capturing:
+        graph = torch.cuda.CUDAGraph.get_currently_capturing_graph()
+        graph.begin_capture_to_if_node(state.not_overflow)
+        try:
+            kernels.gather(runtime.base, runtime.offsets, state.layer_number,
+                           state.copy_list, state.n_copy, state.slots,
+                           variant=runtime.gather_variant, chunk=runtime.gather_chunk,
+                           ctas=runtime.gather_ctas)
+            run_moe_fn(ids, w13_fast, w2_fast, scales_fast)
+        finally:
+            graph.end_capture_to_conditional_node()
+
+        graph.begin_capture_to_if_node(state.did_overflow)
+        try:
+            kernels.presence(topk_ids, state.marks)
+            kernels.arena_gather(runtime.base, runtime.offsets, state.layer_number,
+                                 state, state.marks, state.slots, runtime.arena,
+                                 **runtime.arena_options())
+            run_moe_fn(topk_ids, w13_arena, w2_arena, scales_arena)
+        finally:
+            graph.end_capture_to_conditional_node()
+        return
+
+    # Eager execution: branch directly on did_overflow, and warm up the overflow
+    # CUTLASS shape once per M so subsequent CUDA graph capture never triggers lazy init.
+    shape_key = (int(topk_ids.shape[0]), int(topk_ids.shape[1]))
+    if state.did_overflow.item():
+        kernels.presence(topk_ids, state.marks)
+        kernels.arena_gather(runtime.base, runtime.offsets, state.layer_number,
+                             state, state.marks, state.slots, runtime.arena,
+                             **runtime.arena_options())
+        run_moe_fn(topk_ids, w13_arena, w2_arena, scales_arena)
+        runtime._dyn_warmed_shapes.add(shape_key)
+    else:
+        if shape_key not in runtime._dyn_warmed_shapes:
+            # One-time warmup of the 512-expert CUTLASS shape into a throwaway buffer
+            # (does not mutate output or tier state).
+            kernels.presence(topk_ids, state.marks)
+            kernels.arena_gather(runtime.base, runtime.offsets, state.layer_number,
+                                 state, state.marks, state.slots, runtime.arena,
+                                 **runtime.arena_options())
+            run_moe_fn(topk_ids, w13_arena, w2_arena, scales_arena, warmup_throwaway=True)
+            runtime._dyn_warmed_shapes.add(shape_key)
+        kernels.gather(runtime.base, runtime.offsets, state.layer_number,
+                       state.copy_list, state.n_copy, state.slots,
+                       variant=runtime.gather_variant, chunk=runtime.gather_chunk,
+                       ctas=runtime.gather_ctas)
+        run_moe_fn(ids, w13_fast, w2_fast, scales_fast)
+
+
 def route(state, topk_ids, w13_weight, w2_weight, quant_scales, hidden=None, topk_weights=None):
     """Choose solely by shape, using preallocated device buffers in capture."""
     if topk_ids.shape[0] == 0:
@@ -582,7 +808,12 @@ def route(state, topk_ids, w13_weight, w2_weight, quant_scales, hidden=None, top
     runtime = state.runtime
     runtime.before_route(state, capturing)
     scales = list(quant_scales)
-    if topk_ids.numel() <= state.k:
+    numel = topk_ids.numel()
+    if numel <= state.k:
+        if (not capturing and getattr(runtime, 'prefetch_enabled', False)
+                and runtime.k_table is not None and runtime.pending is not None):
+            # Finish any prefetch before decide can mutate its source slots.
+            runtime.wait_prefetch(state.layer_number, 0)
         if hasattr(runtime, 'trace'):
             runtime.trace.record(state.layer_number, topk_ids, hidden, runtime.router_weights, topk_weights)
         counting = False
@@ -595,7 +826,7 @@ def route(state, topk_ids, w13_weight, w2_weight, quant_scales, hidden=None, top
                 runtime.predict_warned = True
         if counting:
             wanted = predict.before(runtime, state, topk_ids)
-        ids = state.slot_ids[:topk_ids.numel()].view(topk_ids.shape)
+        ids = state.slot_ids[:numel].view(topk_ids.shape)
         if getattr(runtime, 'fused', False):
             kernels.decide_gather(topk_ids, state, ids, runtime.base, runtime.offsets,
                                   state.layer_number, state.slots,
@@ -639,7 +870,7 @@ def route(state, topk_ids, w13_weight, w2_weight, quant_scales, hidden=None, top
             runtime.timing_ring[timing[5]].copy_(state.stats, non_blocking=True)
             runtime.timing_records.append(timing)
         if prefetch:
-            runtime.issue_prefetch(state.layer_number, topk_ids.shape[0])
+            runtime.issue_prefetch(state.layer_number, topk_ids.shape[0], numel=numel)
         w13, w2, scales[1], scales[4] = arena
         scales[2], scales[5] = state.g1_alphas, state.g2_alphas
     return ids, w13, w2, scales

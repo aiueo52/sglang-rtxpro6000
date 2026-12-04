@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 _lock = threading.Lock()
 _claim_started = False
 _taken = False
+_pin_gate = threading.Event()
 _PAGE = 4096
 _DTYPES = {"torch.float8_e4m3fn": "F8_E4M3", "torch.bfloat16": "BF16"}
 
@@ -45,6 +46,24 @@ def enabled():
     return bool(state and os.path.isdir(state))
 
 
+def pin_late_enabled():
+    """Defer memfd populate+cudaHostRegister until after model init, bulk plan & slot alloc."""
+    return os.environ.get("SGLANG_PLE_EARLY_PIN_LATE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def reset_pin_gate():
+    _pin_gate.clear()
+
+
+def release_pin_gate():
+    _pin_gate.set()
+
+
 def wait_seconds():
     try:
         value = float(os.environ.get("SGLANG_PLE_EARLY_WAIT_S", "120"))
@@ -66,11 +85,11 @@ def _unavailable(reason):
     return None, {"reason": reason}
 
 
-def _read_status(state, pid, deadline):
+def _read_json_file(state, filename, pid, deadline):
     process = Path(f"/proc/{pid}/stat")
     while True:
         try:
-            with (state / "status.json").open() as status:
+            with (state / filename).open() as status:
                 return json.load(status)
         except FileNotFoundError:
             pass
@@ -85,16 +104,22 @@ def _read_status(state, pid, deadline):
             raise _Refused("reader released")
         if time.monotonic() >= deadline:
             raise _Refused("timed out waiting for reader")
-        time.sleep(0.01)
+        time.sleep(0.005)
 
 
-def _validate(info, expect, pid):
+def _read_status(state, pid, deadline):
+    return _read_json_file(state, "status.json", pid, deadline)
+
+
+def _validate_layout(info, expect, pid, *, require_fd=True):
     if not info["ok"]:
         reason = info.get("reason", "")
         if not isinstance(reason, str) or not re.fullmatch(r"[A-Za-z0-9 _-]+", reason):
             reason = "reader reported failure"
         raise _Refused(reason)
-    if info["pid"] != pid or type(info["fd"]) is not int or info["fd"] < 0:
+    if info["pid"] != pid:
+        raise _Refused("invalid reader pid")
+    if require_fd and (type(info.get("fd")) is not int or info["fd"] < 0):
         raise _Refused("invalid reader descriptor")
     dtype = _DTYPES.get(str(expect.dtype), expect.dtype)
     if info["dtype"] != dtype:
@@ -114,6 +139,29 @@ def _validate(info, expect, pid):
         raise _Refused("table byte extent mismatch")
     if info["memfd_bytes"] != _round_page(size):
         raise _Refused("invalid memfd size")
+
+
+def _validate(info, expect, pid):
+    _validate_layout(info, expect, pid, require_fd=True)
+
+
+def check_plan(expect, timeout_s=10.0):
+    started = time.monotonic()
+    try:
+        state_dir = os.environ.get("SGLANG_PLE_EARLY_DIR")
+        if os.environ.get("SGLANG_PLE_EARLY_READ") != "1" or not state_dir:
+            raise _Refused("reader unavailable")
+        state = Path(state_dir)
+        pid = int(os.environ["SGLANG_PLE_EARLY_PID"])
+        if pid <= 0:
+            raise _Refused("invalid reader pid")
+        info = _read_json_file(state, "plan.json", pid, started + timeout_s)
+        _validate_layout(info, expect, pid, require_fd=False)
+        return info
+    except Exception as exc:
+        reason = str(exc) if isinstance(exc, _Refused) else type(exc).__name__
+        logger.info("PLE early plan check not used: %s", reason)
+        return None
 
 
 def _round_page(size):
@@ -160,10 +208,11 @@ def claim(expect, timeout_s=None):
             _taken = True
         logger.info(
             "PLE early read taken: shards=%d bytes=%d read=%.2fs "
-            "(%.2f GiB/s threads=%d direct=%s) reader +%.2fs..+%.2fs after "
+            "(%.2f GiB/s threads=%d chunk=%dMiB direct=%s mmap=%s) reader +%.2fs..+%.2fs after "
             "the launcher hook, claim wait %.3fs",
             info["shards"], info["extent_bytes"], info["seconds"], info["gib_s"],
-            info["threads"], info["direct"], *timings,
+            info["threads"], info.get("chunk_bytes", 0) >> 20, info["direct"],
+            info.get("mmap", False), *timings,
         )
         return fd, info
     except Exception as exc:
@@ -190,6 +239,7 @@ class Request:
     def __init__(self, expect):
         self.expect = expect
         self.info = {}
+        self.plan_info = {}
         self.taken = None
         self._event = threading.Event()
 
@@ -201,6 +251,18 @@ class Request:
         finally:
             self.taken = fd is not None
             self._event.set()
+
+    def wait_plan(self, timeout=10.0):
+        if self._event.is_set():
+            if self.taken is True:
+                self.plan_info = self.info
+                return True
+            return False
+        info = check_plan(self.expect, timeout_s=timeout)
+        if info is None:
+            return False
+        self.plan_info = info
+        return True
 
     def wait(self, timeout):
         return self._event.wait(timeout) and self.taken is True
@@ -240,6 +302,15 @@ def wrap_allocate(
         fd = request.claim_fd()
         if fd is None:
             return base_allocate()
+        if release_gil and pin_late_enabled():
+            t_wait0 = time.perf_counter()
+            _pin_gate.wait(timeout=30.0)
+            waited = time.perf_counter() - t_wait0
+            if waited >= 0.01:
+                logger.info(
+                    "PLE early pin late: waited %.3fs for model init & bulk plan before populate+register",
+                    waited,
+                )
         return alloc_registered_memfd(
             fd, shape, dtype, cuda_device=cuda_device, release_gil=release_gil
         )

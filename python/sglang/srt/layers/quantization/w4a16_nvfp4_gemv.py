@@ -70,6 +70,213 @@ def _env_flag(name: str, default: str = "0") -> bool:
     return os.environ.get(name, default).lower() in ("1", "true", "yes", "on")
 
 
+def _default_ptx_flag() -> str:
+    """Native Blackwell sm_120a PTX `cvt.rn.bf16x2.e2m1x2` unpack (default on cc >= 12)."""
+    try:
+        if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 12:
+            return "1"
+    except Exception:
+        pass
+    return "0"
+
+
+#: Native Blackwell sm_120a PTX e2m1->bf16x2 unpack (bit-exact with the bit trick,
+#: ~20-35% faster across M=1..32 and 1,350-1,613 GB/s on RTX PRO 6000).
+NVFP4_GEMV_PTX = _env_flag("SGLANG_NVFP4_GEMV_PTX", _default_ptx_flag())
+
+
+@triton.jit
+def _unpack_dequant_ptx(b, BLOCK_N: tl.constexpr, BLOCK_KB: tl.constexpr):
+    """[BLOCK_N, BLOCK_KB] packed uint8 -> [BLOCK_N, 2*BLOCK_KB] bf16 = true e2m1 value.
+
+    Uses Blackwell sm_120a single-instruction ``cvt.rn.bf16x2.e2m1x2``; returns true e2m1
+    values directly (no 2^-14 bit-trick factor, so callers omit ``_FP4_TRICK``).
+    """
+    bl, bh = tl.inline_asm_elementwise(
+        asm="""
+        {
+            .reg .b8 b0, b1, b2, b3;
+            .reg .b32 tmp;
+            mov.b32 {b0, b1, b2, b3}, $2;
+            cvt.rn.bf16x2.e2m1x2 tmp, b0;
+            mov.b32 {$0, $1}, tmp;
+        }
+        """,
+        constraints="=h,=h,r",
+        args=[b.to(tl.uint32)],
+        dtype=(tl.bfloat16, tl.bfloat16),
+        is_pure=True,
+        pack=1,
+    )
+    return tl.reshape(tl.join(bl, bh), (BLOCK_N, 2 * BLOCK_KB))
+
+
+@triton.jit
+def _dequant_nvfp4_bf16_kernel(
+    q_ptr,
+    s_ptr,
+    g_ptr,
+    out_ptr,
+    N,
+    K,
+    stride_qn,
+    stride_sn,
+    stride_on,
+    PER_CHANNEL: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    USE_PTX: tl.constexpr,
+):
+    pid_n = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    BLOCK_KB: tl.constexpr = BLOCK_K // 2
+    NB: tl.constexpr = BLOCK_K // _FP4_BLK
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    k0 = pid_k * BLOCK_K
+    n_mask = offs_n < N
+    qb = tl.load(
+        q_ptr + offs_n[:, None] * stride_qn + (k0 // 2 + tl.arange(0, BLOCK_KB))[None, :],
+        mask=n_mask[:, None],
+        other=0,
+    )
+    if USE_PTX:
+        w = _unpack_dequant_ptx(qb, BLOCK_N, BLOCK_KB)
+    else:
+        w = _unpack_dequant(qb, BLOCK_N, BLOCK_KB)
+    s = tl.load(
+        s_ptr + offs_n[:, None] * stride_sn + (k0 // _FP4_BLK + tl.arange(0, NB))[None, :],
+        mask=n_mask[:, None],
+        other=0.0,
+    ).to(tl.bfloat16)
+    s = tl.reshape(tl.broadcast_to(s[:, :, None], (BLOCK_N, NB, _FP4_BLK)), (BLOCK_N, BLOCK_K))
+    wf = (w * s).to(tl.float32)
+    if PER_CHANNEL:
+        g = tl.load(g_ptr + offs_n, mask=n_mask, other=0.0)[:, None]
+    else:
+        g = tl.load(g_ptr)
+    if not USE_PTX:
+        g = g * _FP4_TRICK
+    out = (wf * g).to(tl.bfloat16)
+    tl.store(
+        out_ptr + offs_n[:, None] * stride_on + (k0 + tl.arange(0, BLOCK_K))[None, :],
+        out,
+        mask=n_mask[:, None],
+    )
+
+
+def dequantize_nvfp4_bf16(
+    wq: torch.Tensor,
+    bs: torch.Tensor,
+    gscale: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Fast GPU Triton NVFP4 -> bf16 dequant (CUDA-graph safe, ~1.4-1.5 TB/s on sm_120)."""
+    N, KH = wq.shape
+    K = KH * 2
+    assert K % 256 == 0, f"K={K} must be a multiple of 256"
+    if out is None:
+        out = torch.empty((N, K), dtype=torch.bfloat16, device=wq.device)
+    g = gscale.reshape(-1)
+    if g.dtype != torch.float32 or not g.is_contiguous():
+        g = g.contiguous().float()
+    block_n, block_k = 32, 256
+    _dequant_nvfp4_bf16_kernel[(triton.cdiv(N, block_n), K // block_k)](
+        wq,
+        bs.view(torch.float8_e4m3fn),
+        g,
+        out,
+        N,
+        K,
+        wq.stride(0),
+        bs.stride(0),
+        out.stride(0),
+        PER_CHANNEL=g.numel() > 1,
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
+        USE_PTX=NVFP4_GEMV_PTX,
+        num_warps=4,
+        num_stages=2,
+    )
+    return out
+
+
+@triton.jit
+def _dequant_nvfp4_fp8_kernel(
+    q_ptr,
+    s_ptr,
+    out_ptr,
+    N,
+    K,
+    stride_qn,
+    stride_sn,
+    stride_on,
+    INV_DIV: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    USE_PTX: tl.constexpr,
+):
+    pid_n = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    BLOCK_KB: tl.constexpr = BLOCK_K // 2
+    NB: tl.constexpr = BLOCK_K // _FP4_BLK
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    k0 = pid_k * BLOCK_K
+    n_mask = offs_n < N
+    qb = tl.load(
+        q_ptr + offs_n[:, None] * stride_qn + (k0 // 2 + tl.arange(0, BLOCK_KB))[None, :],
+        mask=n_mask[:, None],
+        other=0,
+    )
+    if USE_PTX:
+        w = _unpack_dequant_ptx(qb, BLOCK_N, BLOCK_KB)
+    else:
+        w = _unpack_dequant(qb, BLOCK_N, BLOCK_KB) * _FP4_TRICK
+    s = tl.load(
+        s_ptr + offs_n[:, None] * stride_sn + (k0 // _FP4_BLK + tl.arange(0, NB))[None, :],
+        mask=n_mask[:, None],
+        other=0.0,
+    ).to(tl.bfloat16)
+    s = tl.reshape(tl.broadcast_to(s[:, :, None], (BLOCK_N, NB, _FP4_BLK)), (BLOCK_N, BLOCK_K))
+    # Max |w * s| <= 6 * 448 = 2688; scaling by 1/6 fits E4M3 without saturation.
+    out = ((w * s).to(tl.float32) * INV_DIV).to(tl.float8e4nv)
+    tl.store(
+        out_ptr + offs_n[:, None] * stride_on + (k0 + tl.arange(0, BLOCK_K))[None, :],
+        out,
+        mask=n_mask[:, None],
+    )
+
+
+def dequantize_nvfp4_fp8(
+    wq: torch.Tensor,
+    bs: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Fast GPU Triton NVFP4 -> float8_e4m3fn dequant (scaled by 1/6; multiply gscale by 6)."""
+    N, KH = wq.shape
+    K = KH * 2
+    assert K % 256 == 0, f"K={K} must be a multiple of 256"
+    if out is None:
+        out = torch.empty((N, K), dtype=torch.float8_e4m3fn, device=wq.device)
+    block_n, block_k = 32, 256
+    _dequant_nvfp4_fp8_kernel[(triton.cdiv(N, block_n), K // block_k)](
+        wq,
+        bs.view(torch.float8_e4m3fn),
+        out,
+        N,
+        K,
+        wq.stride(0),
+        bs.stride(0),
+        out.stride(0),
+        INV_DIV=1.0 / 6.0,
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
+        USE_PTX=NVFP4_GEMV_PTX,
+        num_warps=4,
+        num_stages=2,
+    )
+    return out
+
+
 @triton.jit
 def _unpack_dequant(b, BLOCK_N: tl.constexpr, BLOCK_KB: tl.constexpr):
     """[BLOCK_N, BLOCK_KB] packed uint8 -> [BLOCK_N, 2*BLOCK_KB] bf16 = e2m1 * 2^-14.
@@ -151,6 +358,7 @@ def _w4a16_nvfp4_gemv_kernel(
     USE_DOT: tl.constexpr,
     SCALE_GATHER: tl.constexpr = False,
     USE_PDL: tl.constexpr = False,
+    USE_PTX: tl.constexpr = False,
 ):
     pid_n = tl.program_id(0)
     pid_k = tl.program_id(1)
@@ -173,7 +381,10 @@ def _w4a16_nvfp4_gemv_kernel(
             mask=n_mask[:, None],
             other=0,
         )
-        w = _unpack_dequant(qb, BLOCK_N, BLOCK_KB)
+        if USE_PTX:
+            w = _unpack_dequant_ptx(qb, BLOCK_N, BLOCK_KB)
+        else:
+            w = _unpack_dequant(qb, BLOCK_N, BLOCK_KB)
         s = _load_block_scales(
             s_ptr, offs_n, k0 // _FP4_BLK, n_mask,
             BLOCK_N, BLOCK_K, stride_sn, NB, SCALE_GATHER,
@@ -192,9 +403,11 @@ def _w4a16_nvfp4_gemv_kernel(
 
     if SPLITS == 1:
         if PER_CHANNEL:
-            acc = acc * (tl.load(g_ptr + offs_n, mask=n_mask, other=0.0) * _FP4_TRICK)[None, :]
+            gs = tl.load(g_ptr + offs_n, mask=n_mask, other=0.0)
+            acc = acc * (gs if USE_PTX else gs * _FP4_TRICK)[None, :]
         else:
-            acc = acc * (tl.load(g_ptr) * _FP4_TRICK)
+            gs = tl.load(g_ptr)
+            acc = acc * (gs if USE_PTX else gs * _FP4_TRICK)
         _nvfp4_store(acc, y_ptr, y2_ptr, offs_m, offs_n, stride_ym, stride_yn,
                      stride_y2m, m_mask, n_mask, SPLIT_N)
         pdl_trigger(USE_PDL)
@@ -210,9 +423,11 @@ def _w4a16_nvfp4_gemv_kernel(
         for s_i in tl.static_range(SPLITS):
             tot += tl.load(base + s_i * (M_PAD * BLOCK_N) + slot, cache_modifier=".cg")
         if PER_CHANNEL:
-            tot = tot * (tl.load(g_ptr + offs_n, mask=n_mask, other=0.0) * _FP4_TRICK)[None, :]
+            gs = tl.load(g_ptr + offs_n, mask=n_mask, other=0.0)
+            tot = tot * (gs if USE_PTX else gs * _FP4_TRICK)[None, :]
         else:
-            tot = tot * (tl.load(g_ptr) * _FP4_TRICK)
+            gs = tl.load(g_ptr)
+            tot = tot * (gs if USE_PTX else gs * _FP4_TRICK)
         _nvfp4_store(tot, y_ptr, y2_ptr, offs_m, offs_n, stride_ym, stride_yn,
                      stride_y2m, m_mask, n_mask, SPLIT_N)
         tl.store(cnt_ptr + pid_n, 0)
@@ -265,18 +480,33 @@ from sglang.srt.layers.quantization.w8a16_gemv import (  # noqa: E402
 SCALE_GATHER = _env_flag("SGLANG_NVFP4_GEMV_SCALE_GATHER")
 
 NVFP4_GEMV_MAX_M = int(os.environ.get("SGLANG_NVFP4_GEMV_MAX_M", "16"))
-if NVFP4_GEMV_MAX_M > 32:
-    raise ValueError("SGLANG_NVFP4_GEMV_MAX_M must be <= 32")
+if NVFP4_GEMV_MAX_M > 64:
+    raise ValueError("SGLANG_NVFP4_GEMV_MAX_M must be <= 64")
+NVFP4_EXTEND_OPT = _env_flag("SGLANG_NVFP4_EXTEND_OPT", "0")
 
 
-def _m_limit() -> int:
+def _m_limit(n: int = 0) -> int:
+    if NVFP4_EXTEND_OPT:
+        # Part A microbench: NVFP4 has no FP8 cuBLAS fallback, so M<=32 (N>4096) and
+        # M<=64 (N<=4096) single-shot PTX GEMV strictly beats 16-row loops and dequant+mm.
+        return max(NVFP4_GEMV_MAX_M, 64 if (0 < n <= 4096) else 32)
     from sglang.srt.model_executor.forward_context import get_gemv_m_limit
 
     return get_gemv_m_limit(NVFP4_GEMV_MAX_M)
 
 
 def _m_bucket(M: int) -> int:
-    return 1 if M == 1 else (4 if M <= 4 else (16 if M <= 16 else 32))
+    if M == 1:
+        return 1
+    if M <= 4:
+        return 4
+    if M <= 8:
+        return 8
+    if M <= 16:
+        return 16
+    if M <= 32:
+        return 32
+    return 64
 
 
 # Measured with bench/n1/bench_nvfp4_gemv.py (CUPTI kernel-duration medians over a
@@ -298,11 +528,69 @@ _TUNED: dict = {
     # lm_head, 86.9 vs 105.0 us on the draft head); these tiles are 1.13x / 1.27x on it.
     (32, 248320, 2560): (128, 256, 1, True, 8, 2),
     (32, 49152, 2560): (64, 256, 1, True, 4, 2),
+    # Qwen3.8-Flash-Next dense shapes (SPLITS=1 for qkvz/attn_qkv so alt_stream overlap never touches split-K scratch)
+    (8, 16384, 2560): (128, 256, 1, True, 4, 2),
+    (16, 16384, 2560): (128, 256, 1, True, 4, 2),
+    (32, 16384, 2560): (128, 256, 1, True, 8, 3),
+    (8, 13312, 2560): (64, 128, 1, True, 4, 3),
+    (16, 13312, 2560): (64, 128, 1, True, 4, 3),
+    (32, 13312, 2560): (64, 128, 1, True, 4, 2),
+    # gdn_out / attn_o (2560, 6144): M=8..16 15.1->11.0us; M=32 19.8->13.6us (vs FP8 16.7us).
+    (8, 2560, 6144): (64, 128, 4, True, 4, 4),
+    (16, 2560, 6144): (64, 128, 4, True, 4, 4),
+    (32, 2560, 6144): (64, 256, 4, True, 4, 4),
+}
+
+# Swept 2026-12-01 with native Blackwell sm_120a PTX `cvt.rn.bf16x2.e2m1x2`
+# (L2-busting multi-copy CUDA graph on RTX PRO 6000 Blackwell):
+#   draft_49k: M=1 45.5us (1557 GB/s), M=4 46.9us, M=16 48.8us, M=32 63.6us
+#   draft_33k: M=1 31.3us (1520 GB/s), M=4 32.0us, M=16 33.5us, M=32 39.4us
+#   qkvz:      M=1 16.2us (1454 GB/s), M=8 17.0us, M=16 17.6us, M=32 20.5us
+#   attn_qkv:  M=1 13.6us (1408 GB/s), M=8 14.5us, M=16 14.6us, M=32 18.0us
+#   gdn_out/o: M=1  5.5us (1613 GB/s), M=4  6.1us, M=16  6.6us, M=32  9.6us, M=48 17.1us, M=64 18.7us
+_TUNED_PTX: dict = {
+    # draft lm_head (49152, 2560)
+    (1, 49152, 2560): (32, 256, 1, False, 4, 3),
+    (4, 49152, 2560): (32, 256, 1, True, 4, 3),
+    (8, 49152, 2560): (32, 512, 1, True, 4, 2),
+    (16, 49152, 2560): (128, 256, 1, True, 4, 2),
+    (32, 49152, 2560): (128, 256, 2, True, 4, 2),
+    # draft recurrent lm_head (33024, 2560)
+    (1, 33024, 2560): (16, 256, 1, False, 4, 2),
+    (4, 33024, 2560): (64, 256, 1, True, 4, 2),
+    (8, 33024, 2560): (64, 256, 1, True, 4, 2),
+    (16, 33024, 2560): (128, 256, 1, True, 8, 2),
+    (32, 33024, 2560): (64, 256, 1, True, 4, 3),
+    # target lm_head (248320, 2560)
+    (32, 248320, 2560): (128, 256, 1, True, 8, 2),
+    # GDN in_proj_qkvz (16384, 2560)
+    (1, 16384, 2560): (16, 256, 1, False, 4, 3),
+    (4, 16384, 2560): (32, 256, 1, True, 4, 3),
+    (8, 16384, 2560): (32, 256, 1, True, 4, 3),
+    (16, 16384, 2560): (128, 256, 1, True, 4, 3),
+    (32, 16384, 2560): (128, 256, 1, True, 8, 3),
+    # Attention qkv_proj (13312, 2560)
+    (1, 13312, 2560): (16, 256, 1, False, 4, 3),
+    (4, 13312, 2560): (32, 256, 1, True, 4, 3),
+    (8, 13312, 2560): (128, 256, 1, True, 8, 3),
+    (16, 13312, 2560): (128, 256, 1, True, 4, 3),
+    (32, 13312, 2560): (128, 256, 1, True, 8, 3),
+    # GDN out_proj / Attention o_proj (2560, 6144)
+    (1, 2560, 6144): (16, 512, 4, False, 4, 2),
+    (4, 2560, 6144): (64, 256, 4, True, 8, 3),
+    (8, 2560, 6144): (64, 512, 4, True, 8, 3),
+    (16, 2560, 6144): (64, 256, 4, True, 8, 3),
+    (32, 2560, 6144): (64, 256, 4, True, 4, 3),
+    (64, 2560, 6144): (64, 256, 4, True, 8, 3),
 }
 
 
-def _plan(M: int, N: int, K: int, sms: int):
-    tuned = _TUNED.get((_m_bucket(M), N, K))
+def _plan(M: int, N: int, K: int, sms: int, use_ptx: bool = NVFP4_GEMV_PTX):
+    bucket = _m_bucket(M)
+    table = _TUNED_PTX if use_ptx else _TUNED
+    tuned = table.get((bucket, N, K))
+    if tuned is None and bucket == 8:
+        tuned = table.get((16, N, K))
     if tuned is not None:
         return _fit(M, N, tuned)
     # A wide-N shape (both lm_heads) already fills the machine on N alone; a long
@@ -311,7 +599,7 @@ def _plan(M: int, N: int, K: int, sms: int):
     if triton.cdiv(N, 128) * 2 >= sms:
         if M == 1:
             return (32, 256, 1, False, 4, 3)
-        if _m_bucket(M) == 32:
+        if _m_bucket(M) >= 32:
             # Same conservative 48 KiB staged-bf16 operand bound as W8A16;
             # unpacked weights are bf16 too. Leave compiler headroom below 99 KiB.
             return (64, 128, 1, True, 4, 2)
@@ -375,12 +663,12 @@ def w4a16_nvfp4_gemv(
     """x: [M,K] bf16; wq: [N,K//2] uint8; bs: [N,K//16] e4m3; gscale: fp32 scalar or [N].
 
     ``gscale`` is the *plain* global scale; the 2^14 of the dequant bit trick is applied
-    here, not by the caller.
+    here when software unpack is active (and omitted for native sm_120 PTX unpack).
     """
     M, K = x.shape
     N = wq.shape[0]
     assert wq.shape[1] == K // 2 and bs.shape == (N, K // FP4_SCALE_BLOCK)
-    assert M <= _m_limit() and wq.stride(1) == 1 and bs.stride(1) == 1
+    assert M <= _m_limit(N) and (M <= 32 or N <= 4096) and wq.stride(1) == 1 and bs.stride(1) == 1
     if out2 is None:
         y, y2, split_n = _out_or_new(out, M, N, x.device), None, 0
     else:
@@ -393,7 +681,7 @@ def w4a16_nvfp4_gemv(
     if g.dtype != torch.float32 or not g.is_contiguous():
         g = g.contiguous().float()
     if cfg is None:
-        cfg = _plan(M, N, K, _num_sms(x.device))
+        cfg = _plan(M, N, K, _num_sms(x.device), use_ptx=NVFP4_GEMV_PTX)
     block_n, block_k, splits, use_dot, num_warps, num_stages = cfg
     assert K % block_k == 0, f"K={K} must be a multiple of BLOCK_K={block_k}"
     use_dot = use_dot or M > 1
@@ -417,6 +705,7 @@ def w4a16_nvfp4_gemv(
         USE_DOT=use_dot,
         SCALE_GATHER=SCALE_GATHER,
         USE_PDL=PDL,
+        USE_PTX=NVFP4_GEMV_PTX,
         launch_pdl=PDL,
         num_warps=num_warps,
         num_stages=num_stages,

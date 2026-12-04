@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 # Copyright 2025 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -41,7 +43,9 @@ from typing import Iterable, Optional
 import torch
 from torch import Tensor
 
-from sglang.srt.layers.quantization.kvfp4_tensor import E2M1_MAX
+# E2M1_MAX is defined as 6.0 in kvfp4_tensor; avoid importing kvfp4_tensor at
+# module load time because it triggers torch._inductor / torch._dynamo (~310ms).
+E2M1_MAX = 6.0
 from sglang.srt.utils.common import is_sm100_supported
 
 

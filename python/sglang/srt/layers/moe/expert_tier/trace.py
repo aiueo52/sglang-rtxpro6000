@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 aiueo52 and contributors
 """Device-only decode recording, with eager atomic NPZ snapshots."""
 import logging
 import os
@@ -87,8 +88,17 @@ class Recorder:
         lost = start-self.flushed
         indices = torch.arange(start, end, device=self.count.device).remainder(self.cap)
         data = {name: tensor.index_select(0, indices).cpu().numpy() for name, tensor in self.ring.items()}
+        states = [layers[l] for l in range(48)]
+        data['k_table'] = np.asarray([state.k for state in states], dtype=np.int32)
         for name in STATE:
-            data[name] = torch.stack([getattr(layers[l], name) for l in range(48)]).cpu().numpy()
+            values = [getattr(state, name) for state in states]
+            if name in ('slot_of', 'expert_of', 'key'):
+                width = max(value.numel() for value in values)
+                if any(value.numel() != width for value in values):
+                    fill = 0 if name == 'key' else -1
+                    values = [F.pad(value, (0, width - value.numel()), value=fill)
+                              for value in values]
+            data[name] = torch.stack(values).cpu().numpy()
         data['step'] = data['step'].reshape(48)
         data.update(seq_start=start, seq_end=end, lost=lost, time=time.time())
         path = self.directory / f'trace-{self.files:06d}.npz'

@@ -141,9 +141,12 @@ logger = logging.getLogger(__name__)
 # never materialized and the separate act_and_mul launch disappears (48/step at
 # W4, 62 at W16). Requires the W8A16 Triton GEMV path (SGLANG_FP8_W8A16_GEMV=1).
 _SHARED_GATEUP_FUSED = os.environ.get("SGLANG_SHARED_GATEUP_FUSED", "0") == "1"
+_SKIP_MOE_SHARED_CLONE = os.environ.get("SGLANG_SKIP_MOE_SHARED_CLONE", "1") == "1"
+_LOGGED_SKIP_SHARED_CLONE = False
 _SHARED_GATEUP_FUSED_MAX_M = int(os.environ.get("SGLANG_FP8_W8A16_GEMV_MAX_M", "16"))
-if _SHARED_GATEUP_FUSED_MAX_M > 32:
-    raise ValueError("SGLANG_FP8_W8A16_GEMV_MAX_M must be <= 32")
+if _SHARED_GATEUP_FUSED_MAX_M > 64:
+    raise ValueError("SGLANG_FP8_W8A16_GEMV_MAX_M must be <= 64")
+_SHARED_GATEUP_FUSED_MAX_M = min(32, _SHARED_GATEUP_FUSED_MAX_M)
 
 
 def _gateup_fused_layer_ok(layer: MergedColumnParallelLinear) -> bool:
@@ -803,9 +806,25 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         # wait for it; the shared expert next to it is the shorter branch.
         if gate_early:
             self._shared_expert_gate_early(hidden_states)
+        # When routed experts run with inplace=False, neither stream mutates
+        # hidden_states, so the per-layer D2D clone is bit-identically redundant.
+        if (
+            _SKIP_MOE_SHARED_CLONE
+            and self.shared_expert is not None
+            and not getattr(getattr(self.experts, "moe_runner_config", None), "inplace", True)
+        ):
+            global _LOGGED_SKIP_SHARED_CLONE
+            if not _LOGGED_SKIP_SHARED_CLONE and not torch.cuda.is_current_stream_capturing():
+                _LOGGED_SKIP_SHARED_CLONE = True
+                logger.info(
+                    "[hb-normal-exact] Skipping redundant hidden_states.clone() in MoE dual-stream (inplace=False)"
+                )
+            shared_in = hidden_states
+        else:
+            shared_in = hidden_states.clone() if self.shared_expert is not None else None
         shared_output = (
             self._forward_shared_experts(
-                hidden_states.clone(), apply_gate=not use_fused_gate
+                shared_in, apply_gate=not use_fused_gate
             )
             if self.shared_expert is not None
             else None

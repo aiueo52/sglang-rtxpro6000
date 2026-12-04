@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 # Adapted from https://github.com/fla-org/flash-linear-attention/blob/main/fla/ops/gated_delta_rule/chunk.py
 # -*- coding: utf-8 -*-
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
@@ -129,7 +131,12 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         return o.to(q.dtype), h
 
 
-@torch.compiler.disable
+from sglang.srt.utils.lazy_compile import (
+    lazy_torch_compiler_disable as _lazy_torch_compiler_disable,
+)
+
+
+@_lazy_torch_compiler_disable
 def chunk_gated_delta_rule(
     q: torch.Tensor,
     k: torch.Tensor,

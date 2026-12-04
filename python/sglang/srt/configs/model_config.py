@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 # Copyright 2023-2024 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -643,12 +645,16 @@ class ModelConfig:
     def _config_draft_model(self):
         is_draft_model = self.is_draft_model
 
-        from sglang.srt.configs.dots3 import Dots3Config
+        if (
+            is_draft_model
+            and getattr(self.hf_text_config, "model_type", None) == "dots3_note"
+        ):
+            from sglang.srt.configs.dots3 import Dots3Config
 
-        if is_draft_model and isinstance(self.hf_text_config, Dots3Config):
-            self.hf_config.architectures[0] = (
-                self.hf_text_config.configure_draft_model()
-            )
+            if isinstance(self.hf_text_config, Dots3Config):
+                self.hf_config.architectures[0] = (
+                    self.hf_text_config.configure_draft_model()
+                )
 
         if is_draft_model and self.hf_config.architectures[0] in [
             "DeepseekV3ForCausalLM",
@@ -904,8 +910,6 @@ class ModelConfig:
         self.hf_config.context_len = self.context_len
 
     def _derive_model_shapes(self):
-        from sglang.srt.configs.dots3 import Dots3Config
-
         # Unify the config keys for hf_text_config
         self.head_dim = getattr(self.hf_text_config, "head_dim", None)
         if self.head_dim is None:
@@ -959,7 +963,13 @@ class ModelConfig:
             self.qk_nope_head_dim = self.hf_text_config.qk_nope_head_dim
             self.qk_rope_head_dim = self.hf_text_config.qk_rope_head_dim
             self.v_head_dim = self.hf_text_config.v_head_dim
-            if isinstance(self.hf_text_config, Dots3Config):
+            if getattr(self.hf_text_config, "model_type", None) == "dots3_note":
+                from sglang.srt.configs.dots3 import Dots3Config
+
+                _is_dots3 = isinstance(self.hf_text_config, Dots3Config)
+            else:
+                _is_dots3 = False
+            if _is_dots3:
                 self.swa_kv_lora_rank = self.hf_text_config.swa_kv_lora_rank
                 self.swa_qk_rope_head_dim = self.hf_text_config.swa_qk_rope_head_dim
             else:
@@ -1601,14 +1611,49 @@ class ModelConfig:
 
                 # Detect which checkpoint is it
                 if not preserve_online_draft_quantization:
-                    for _, method in QUANTIZATION_METHODS.items():
-                        quantization_override = method.override_quantization_method(
-                            quant_cfg, self.quantization
+                    _fast_modelopt = (
+                        os.getenv("SGLANG_FAST_FRONT") == "1"
+                        and quant_method
+                        in ("modelopt", "modelopt_fp4", "modelopt_fp8", "modelopt_mixed")
+                        and self.quantization
+                        in ("modelopt_fp4", "modelopt_fp8", "modelopt_mixed")
+                        and not is_hip()
+                        and hasattr(QUANTIZATION_METHODS, "raw_entries")
+                        and all(
+                            isinstance(v, str)
+                            for v in QUANTIZATION_METHODS.raw_entries().values()
+                        )
+                    )
+                    if _fast_modelopt:
+                        from sglang.srt.layers.quantization.base_config import (
+                            QuantizationConfig,
+                        )
+
+                        quantization_override = (
+                            QuantizationConfig._modelopt_override_quantization_method(
+                                quant_cfg, self.quantization
+                            )
                         )
                         if quantization_override:
                             quant_method = quantization_override
                             self.quantization = quantization_override
-                            break
+                    else:
+                        from sglang.srt.layers.quantization import (
+                            iter_override_quantization_methods,
+                        )
+
+                        for method in iter_override_quantization_methods(
+                            preferred_keys=(self.quantization, quant_method)
+                        ):
+                            quantization_override = (
+                                method.override_quantization_method(
+                                    quant_cfg, self.quantization
+                                )
+                            )
+                            if quantization_override:
+                                quant_method = quantization_override
+                                self.quantization = quantization_override
+                                break
 
             # Verify quantization configurations.
             if self.quantization is None:

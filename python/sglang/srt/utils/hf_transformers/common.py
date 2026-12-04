@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 # Copyright 2023-2024 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -13,68 +15,16 @@
 # ==============================================================================
 """Shared helpers used by config, tokenizer, and processor modules."""
 
+import importlib
 import json
 import os
+from collections.abc import MutableMapping
 from pathlib import Path
 from typing import Any, Dict, Optional, Type, Union
 
 import torch
 from huggingface_hub import snapshot_download
 
-from sglang.srt.configs import (
-    AfmoeConfig,
-    BailingHybridConfig,
-    ChatGLMConfig,
-    DbrxConfig,
-    DeepseekVL2Config,
-    Dots3Config,
-    DotsOCRConfig,
-    DotsVLMConfig,
-    ExaoneConfig,
-    FalconH1Config,
-    GraniteMoeHybridConfig,
-    InklingAudioConfig,
-    InklingMMConfig,
-    InklingModelConfig,
-    InklingVisionConfig,
-    InternS2MobiusConfig,
-    InternS2MobiusTextConfig,
-    InternS2PreviewConfig,
-    JetNemotronConfig,
-    JetVLMConfig,
-    KimiK3Config,
-    KimiK25Config,
-    KimiLinearConfig,
-    KimiVLConfig,
-    LagunaConfig,
-    LocateAnythingConfig,
-    LongcatFlashConfig,
-    MiniCPMHybridConfig,
-    MiniCPMV4_6Config,
-    MiniCPMV4_6VisionConfig,
-    MiniMaxM3VLConfig,
-    MultiModalityConfig,
-    MuseGlimmerAssistantConfig,
-    MuseGlimmerConfig,
-    NemotronH_Nano_Omni_Reasoning_V3_Config,
-    NemotronH_Nano_VL_V2_Config,
-    NemotronHConfig,
-    NemotronHPuzzleConfig,
-    Olmo3Config,
-    Qwen3_5Config,
-    Qwen3_5MoeConfig,
-    Qwen3_5MoeTextConfig,
-    Qwen3_5TextConfig,
-    Qwen3NextConfig,
-    Qwen4ExpConfig,
-    Qwen4ExpTextConfig,
-    Spark2_5Config,
-    Step3p5Config,
-    Step3p7Config,
-    Step3VLConfig,
-)
-from sglang.srt.configs.deepseek_ocr import DeepseekVLV2Config
-from sglang.srt.configs.internvl import InternVLChatConfig
 from sglang.srt.utils import get_bool_env_var, logger, lru_cache_frozenset
 from sglang.srt.utils.runai_utils import ObjectStorageModel, is_runai_obj_uri
 
@@ -87,141 +37,351 @@ else:
 
 from transformers import PretrainedConfig
 
+_FAST_FRONT = os.getenv("SGLANG_FAST_FRONT") == "1"
+
 # ---------------------------------------------------------------------------
 # Config registry
 # ---------------------------------------------------------------------------
 
-_CONFIG_REGISTRY: Dict[str, Type[PretrainedConfig]] = {
-    cls.model_type: cls
-    for cls in [
-        AfmoeConfig,
-        BailingHybridConfig,
-        ChatGLMConfig,
-        DbrxConfig,
-        ExaoneConfig,
-        DeepseekVL2Config,
-        MultiModalityConfig,
-        KimiVLConfig,
-        LocateAnythingConfig,
-        InternVLChatConfig,
-        LagunaConfig,
-        Spark2_5Config,
-        Step3VLConfig,
-        LongcatFlashConfig,
-        Olmo3Config,
-        MuseGlimmerConfig,
-        MuseGlimmerAssistantConfig,
-        KimiK3Config,
-        KimiLinearConfig,
-        Qwen3NextConfig,
-        Qwen4ExpConfig,
-        Qwen4ExpTextConfig,
-        FalconH1Config,
-        GraniteMoeHybridConfig,
-        DotsVLMConfig,
-        DotsOCRConfig,
-        Dots3Config,
-        NemotronH_Nano_VL_V2_Config,
-        NemotronH_Nano_Omni_Reasoning_V3_Config,
-        NemotronHConfig,
-        NemotronHPuzzleConfig,
-        DeepseekVLV2Config,
-        Qwen3_5Config,
-        Qwen3_5MoeConfig,
-        Qwen3_5TextConfig,
-        Qwen3_5MoeTextConfig,
-        InternS2PreviewConfig,
-        InternS2MobiusConfig,
-        InternS2MobiusTextConfig,
-        JetNemotronConfig,
-        JetVLMConfig,
-        KimiK25Config,
-        Step3p5Config,
-        Step3p7Config,
-        MiniCPMHybridConfig,
-        MiniCPMV4_6Config,
-        MiniCPMV4_6VisionConfig,
-        InklingModelConfig,
-        InklingAudioConfig,
-        InklingVisionConfig,
-        InklingMMConfig,
-        MiniMaxM3VLConfig,
-    ]
+_CONFIG_SPECS: Dict[str, tuple[str, str]] = {
+    "NemotronH_Nano_Omni_Reasoning_V3": (
+        "sglang.srt.configs.nano_nemotron_vl",
+        "NemotronH_Nano_Omni_Reasoning_V3_Config",
+    ),
+    "NemotronH_Nano_VL_V2": (
+        "sglang.srt.configs.nano_nemotron_vl",
+        "NemotronH_Nano_VL_V2_Config",
+    ),
+    "afmoe": ("sglang.srt.configs.afmoe", "AfmoeConfig"),
+    "bailing_hybrid": ("sglang.srt.configs.bailing_hybrid", "BailingHybridConfig"),
+    "chatglm": ("sglang.srt.configs.chatglm", "ChatGLMConfig"),
+    "cohere2_moe": ("sglang.srt.configs.cohere2_moe", "Cohere2MoeConfig"),
+    "dbrx": ("sglang.srt.configs.dbrx", "DbrxConfig"),
+    "deepseek-ocr": ("sglang.srt.configs.deepseek_ocr", "DeepseekVLV2Config"),
+    "deepseek_vl_v2": ("sglang.srt.configs.deepseekvl2", "DeepseekVL2Config"),
+    "dots3_note": ("sglang.srt.configs.dots3", "Dots3Config"),
+    "dots_ocr": ("sglang.srt.configs.dots_ocr", "DotsOCRConfig"),
+    "dots_vlm": ("sglang.srt.configs.dots_vlm", "DotsVLMConfig"),
+    "exaone": ("sglang.srt.configs.exaone", "ExaoneConfig"),
+    "falcon_h1": ("sglang.srt.configs.falcon_h1", "FalconH1Config"),
+    "granitemoehybrid": (
+        "sglang.srt.configs.granitemoehybrid",
+        "GraniteMoeHybridConfig",
+    ),
+    "inkling_audio_model": ("sglang.srt.configs.inkling", "InklingAudioConfig"),
+    "inkling_mm_model": ("sglang.srt.configs.inkling", "InklingMMConfig"),
+    "inkling_model": ("sglang.srt.configs.inkling", "InklingModelConfig"),
+    "inkling_vision_model": ("sglang.srt.configs.inkling", "InklingVisionConfig"),
+    "intern_s2_preview": (
+        "sglang.srt.configs.interns2preview",
+        "InternS2PreviewConfig",
+    ),
+    "interns2_mobius": ("sglang.srt.configs.interns2_mobius", "InternS2MobiusConfig"),
+    "interns2_mobius_text": (
+        "sglang.srt.configs.interns2_mobius",
+        "InternS2MobiusTextConfig",
+    ),
+    "internvl_chat": ("sglang.srt.configs.internvl", "InternVLChatConfig"),
+    "jet_nemotron": ("sglang.srt.configs.jet_nemotron", "JetNemotronConfig"),
+    "jet_vlm": ("sglang.srt.configs.jet_vlm", "JetVLMConfig"),
+    "kimi_k25": ("sglang.srt.configs.kimi_k25", "KimiK25Config"),
+    "kimi_k3": ("sglang.srt.configs.kimi_k3", "KimiK3Config"),
+    "kimi_linear": ("sglang.srt.configs.kimi_linear", "KimiLinearConfig"),
+    "kimi_vl": ("sglang.srt.configs.kimi_vl", "KimiVLConfig"),
+    "laguna": ("sglang.srt.configs.laguna", "LagunaConfig"),
+    "lfm2": ("sglang.srt.configs.lfm2", "Lfm2Config"),
+    "lfm2_moe": ("sglang.srt.configs.lfm2_moe", "Lfm2MoeConfig"),
+    "lfm2_vl": ("sglang.srt.configs.lfm2_vl", "Lfm2VlConfig"),
+    "locateanything": ("sglang.srt.configs.locate_anything", "LocateAnythingConfig"),
+    "longcat_flash": ("sglang.srt.configs.longcat_flash", "LongcatFlashConfig"),
+    "minicpm_sala": ("sglang.srt.configs.minicpm", "MiniCPMHybridConfig"),
+    "minicpmv4_6": ("sglang.srt.configs.minicpmv4_6", "MiniCPMV4_6Config"),
+    "minicpmv4_6_vision": (
+        "sglang.srt.configs.minicpmv4_6",
+        "MiniCPMV4_6VisionConfig",
+    ),
+    "minimax_m3_vl": ("sglang.srt.configs.minimax_vl", "MiniMaxM3VLConfig"),
+    "multi_modality": ("sglang.srt.configs.janus_pro", "MultiModalityConfig"),
+    "muse_glimmer": ("sglang.srt.configs.muse_glimmer", "MuseGlimmerConfig"),
+    "muse_glimmer_assistant": (
+        "sglang.srt.configs.muse_glimmer",
+        "MuseGlimmerAssistantConfig",
+    ),
+    "nemotron_h": ("sglang.srt.configs.nemotron_h", "NemotronHConfig"),
+    "nemotron_h_puzzle": ("sglang.srt.configs.nemotron_h", "NemotronHPuzzleConfig"),
+    "olmo3": ("sglang.srt.configs.olmo3", "Olmo3Config"),
+    "qwen3_5": ("sglang.srt.configs.qwen3_5", "Qwen3_5Config"),
+    "qwen3_5_moe": ("sglang.srt.configs.qwen3_5", "Qwen3_5MoeConfig"),
+    "qwen3_5_moe_text": ("sglang.srt.configs.qwen3_5", "Qwen3_5MoeTextConfig"),
+    "qwen3_5_text": ("sglang.srt.configs.qwen3_5", "Qwen3_5TextConfig"),
+    "qwen3_asr": ("sglang.srt.configs.qwen3_asr", "Qwen3ASRConfig"),
+    "qwen3_asr_thinker": ("sglang.srt.configs.qwen3_asr", "Qwen3ASRThinkerConfig"),
+    "qwen3_next": ("sglang.srt.configs.qwen3_next", "Qwen3NextConfig"),
+    "qwen4_exp": ("sglang.srt.configs.qwen4_exp", "Qwen4ExpConfig"),
+    "qwen4_exp_text": ("sglang.srt.configs.qwen4_exp", "Qwen4ExpTextConfig"),
+    "spark2_5": ("sglang.srt.configs.spark2_5", "Spark2_5Config"),
+    "step3_vl": ("sglang.srt.configs.step3_vl", "Step3VLConfig"),
+    "step3p5": ("sglang.srt.configs.step3p5", "Step3p5Config"),
+    "step3p7": ("sglang.srt.configs.step3p7", "Step3p7Config"),
+    "unlimited-ocr": ("sglang.srt.configs.unlimited_ocr", "UnlimitedVLConfig"),
+    "zaya": ("sglang.srt.configs.zaya", "ZayaConfig"),
 }
 
 
-# DeepSeek V3.2 / V4 reuse the V3 config schema. Subclass the upstream
-# transformers class with each model_type so AutoConfig.register passes its
-# consistency check (which requires class.model_type == registered key).
-# Default-value divergences (e.g. V4's topk_group) are handled in
-# model_config.py post-load.
-try:
-    from transformers import DeepseekV3Config as _HFDeepseekV3Config
+def _build_alias_config(name: str):
+    if name in ("deepseek_v32", "deepseek_v4", "kimi_k2"):
+        from transformers import DeepseekV3Config as _HFDeepseekV3Config
 
-    class _DeepseekV32ConfigAlias(_HFDeepseekV3Config):
-        model_type = "deepseek_v32"
+        class _Alias(_HFDeepseekV3Config):
+            model_type = name
 
-    class _DeepseekV4ConfigAlias(_HFDeepseekV3Config):
-        model_type = "deepseek_v4"
+        _Alias.__name__ = f"_{name}ConfigAlias"
+        return _Alias
+    if name == "mellum":
+        import transformers as _hf_transformers
 
-    _CONFIG_REGISTRY["deepseek_v32"] = _DeepseekV32ConfigAlias
-    _CONFIG_REGISTRY["deepseek_v4"] = _DeepseekV4ConfigAlias
-
-    # For kimi_k25_eagle3
-    class _KimiK2ConfigAlias(_HFDeepseekV3Config):
-        model_type = "kimi_k2"
-
-    _CONFIG_REGISTRY["kimi_k2"] = _KimiK2ConfigAlias
-except ImportError:
-    pass
-
-# Newer transformers versions (>=5.10.2) expose MellumConfig directly,
-# but fallback to Qwen3MoeConfig for older versions.
-try:
-    import transformers as _hf_transformers
-
-    _HFMellumConfig = getattr(_hf_transformers, "MellumConfig", None)
-
-    if _HFMellumConfig is not None:
-        _CONFIG_REGISTRY["mellum"] = _HFMellumConfig
-    else:
+        cls = getattr(_hf_transformers, "MellumConfig", None)
+        if cls is not None:
+            return cls
         from transformers import Qwen3MoeConfig as _HFQwen3MoeConfig
 
         class _MellumConfigAlias(_HFQwen3MoeConfig):
             model_type = "mellum"
 
             def __post_init__(self, **kwargs):
-                # Qwen3MoeConfig.__post_init__ wipes sliding_window unless
-                # use_sliding_window=True. Mellum gates sliding attention
-                # per-layer via layer_types, so preserve sliding_window
-                # regardless of the legacy use_sliding_window flag.
                 sliding_window = getattr(self, "sliding_window", None)
                 super().__post_init__(**kwargs)
                 self.sliding_window = sliding_window
 
-        _CONFIG_REGISTRY["mellum"] = _MellumConfigAlias
+        return _MellumConfigAlias
+    if name == "gemma4_unified":
+        from transformers import Gemma4Config as _HFGemma4Config
 
-except ImportError:
-    pass
+        class _Gemma4UnifiedConfigAlias(_HFGemma4Config):
+            model_type = "gemma4_unified"
+
+        return _Gemma4UnifiedConfigAlias
+    raise KeyError(name)
 
 
-try:
-    from transformers import Gemma4Config as _HFGemma4Config
+_ALIAS_CONFIG_NAMES = frozenset(
+    ("deepseek_v32", "deepseek_v4", "kimi_k2", "mellum", "gemma4_unified")
+)
+_REGISTERED_MODEL_TYPES: set[str] = set()
 
-    class _Gemma4UnifiedConfigAlias(_HFGemma4Config):
-        model_type = "gemma4_unified"
 
-    _CONFIG_REGISTRY["gemma4_unified"] = _Gemma4UnifiedConfigAlias
-except ImportError:
-    pass
-
-for name, cls in _CONFIG_REGISTRY.items():
+def _register_auto_config(name: str, cls: Type[PretrainedConfig]) -> None:
+    if name in _REGISTERED_MODEL_TYPES:
+        return
+    _REGISTERED_MODEL_TYPES.add(name)
     try:
         AutoConfig.register(name, cls)
     except ValueError as e:
         err = str(e).lower()
         if "already registered" not in err and "already used" not in err:
             logger.warning("Failed to register config %s: %s", name, e)
+
+
+if _FAST_FRONT:
+
+    class _LazyConfigRegistry(MutableMapping):
+        def __init__(self):
+            self._resolved: Dict[str, Type[PretrainedConfig]] = {}
+            self._keys = set(_CONFIG_SPECS) | set(_ALIAS_CONFIG_NAMES)
+
+        def __getitem__(self, key: str) -> Type[PretrainedConfig]:
+            cls = self._resolved.get(key)
+            if cls is not None:
+                return cls
+            if key in _CONFIG_SPECS:
+                mod_name, attr_name = _CONFIG_SPECS[key]
+                cls = getattr(importlib.import_module(mod_name), attr_name)
+            elif key in _ALIAS_CONFIG_NAMES:
+                cls = _build_alias_config(key)
+            else:
+                raise KeyError(key)
+            self._resolved[key] = cls
+            _register_auto_config(key, cls)
+            return cls
+
+        def __setitem__(self, key: str, value: Type[PretrainedConfig]) -> None:
+            self._resolved[key] = value
+            self._keys.add(key)
+
+        def __delitem__(self, key: str) -> None:
+            self._resolved.pop(key, None)
+            self._keys.discard(key)
+
+        def __iter__(self):
+            return iter(self._keys)
+
+        def __len__(self) -> int:
+            return len(self._keys)
+
+        def __contains__(self, key) -> bool:
+            return key in self._keys
+
+    _CONFIG_REGISTRY: MutableMapping[str, Type[PretrainedConfig]] = (
+        _LazyConfigRegistry()
+    )
+
+    def ensure_config_registered(config_dict: Optional[Dict[str, Any]]) -> None:
+        """Lazily import & register only the model_type(s) present in config_dict."""
+        if not isinstance(config_dict, dict):
+            return
+        stack = [config_dict]
+        while stack:
+            cur = stack.pop()
+            mt = cur.get("model_type")
+            if isinstance(mt, str) and mt in _CONFIG_REGISTRY:
+                try:
+                    _ = _CONFIG_REGISTRY[mt]
+                except Exception as e:
+                    logger.warning("Failed to lazily register config %s: %s", mt, e)
+            for sub_key in (
+                "text_config",
+                "vision_config",
+                "audio_config",
+                "llm_config",
+                "thinker_config",
+                "language_config",
+            ):
+                sub = cur.get(sub_key)
+                if isinstance(sub, dict):
+                    stack.append(sub)
+
+    def __getattr__(name: str):
+        if name == "DeepseekVLV2Config":
+            from sglang.srt.configs.deepseek_ocr import DeepseekVLV2Config
+
+            globals()["DeepseekVLV2Config"] = DeepseekVLV2Config
+            return DeepseekVLV2Config
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+else:
+    from sglang.srt.configs import (
+        AfmoeConfig,
+        BailingHybridConfig,
+        ChatGLMConfig,
+        DbrxConfig,
+        DeepseekVL2Config,
+        Dots3Config,
+        DotsOCRConfig,
+        DotsVLMConfig,
+        ExaoneConfig,
+        FalconH1Config,
+        GraniteMoeHybridConfig,
+        InklingAudioConfig,
+        InklingMMConfig,
+        InklingModelConfig,
+        InklingVisionConfig,
+        InternS2MobiusConfig,
+        InternS2MobiusTextConfig,
+        InternS2PreviewConfig,
+        JetNemotronConfig,
+        JetVLMConfig,
+        KimiK3Config,
+        KimiK25Config,
+        KimiLinearConfig,
+        KimiVLConfig,
+        LagunaConfig,
+        LocateAnythingConfig,
+        LongcatFlashConfig,
+        MiniCPMHybridConfig,
+        MiniCPMV4_6Config,
+        MiniCPMV4_6VisionConfig,
+        MiniMaxM3VLConfig,
+        MultiModalityConfig,
+        MuseGlimmerAssistantConfig,
+        MuseGlimmerConfig,
+        NemotronH_Nano_Omni_Reasoning_V3_Config,
+        NemotronH_Nano_VL_V2_Config,
+        NemotronHConfig,
+        NemotronHPuzzleConfig,
+        Olmo3Config,
+        Qwen3_5Config,
+        Qwen3_5MoeConfig,
+        Qwen3_5MoeTextConfig,
+        Qwen3_5TextConfig,
+        Qwen3NextConfig,
+        Qwen4ExpConfig,
+        Qwen4ExpTextConfig,
+        Spark2_5Config,
+        Step3p5Config,
+        Step3p7Config,
+        Step3VLConfig,
+    )
+    from sglang.srt.configs.deepseek_ocr import DeepseekVLV2Config
+    from sglang.srt.configs.internvl import InternVLChatConfig
+
+    _CONFIG_REGISTRY: Dict[str, Type[PretrainedConfig]] = {
+        cls.model_type: cls
+        for cls in [
+            AfmoeConfig,
+            BailingHybridConfig,
+            ChatGLMConfig,
+            DbrxConfig,
+            ExaoneConfig,
+            DeepseekVL2Config,
+            MultiModalityConfig,
+            KimiVLConfig,
+            LocateAnythingConfig,
+            InternVLChatConfig,
+            LagunaConfig,
+            Spark2_5Config,
+            Step3VLConfig,
+            LongcatFlashConfig,
+            Olmo3Config,
+            MuseGlimmerConfig,
+            MuseGlimmerAssistantConfig,
+            KimiK3Config,
+            KimiLinearConfig,
+            Qwen3NextConfig,
+            Qwen4ExpConfig,
+            Qwen4ExpTextConfig,
+            FalconH1Config,
+            GraniteMoeHybridConfig,
+            DotsVLMConfig,
+            DotsOCRConfig,
+            Dots3Config,
+            NemotronH_Nano_VL_V2_Config,
+            NemotronH_Nano_Omni_Reasoning_V3_Config,
+            NemotronHConfig,
+            NemotronHPuzzleConfig,
+            DeepseekVLV2Config,
+            Qwen3_5Config,
+            Qwen3_5MoeConfig,
+            Qwen3_5TextConfig,
+            Qwen3_5MoeTextConfig,
+            InternS2PreviewConfig,
+            InternS2MobiusConfig,
+            InternS2MobiusTextConfig,
+            JetNemotronConfig,
+            JetVLMConfig,
+            KimiK25Config,
+            Step3p5Config,
+            Step3p7Config,
+            MiniCPMHybridConfig,
+            MiniCPMV4_6Config,
+            MiniCPMV4_6VisionConfig,
+            InklingModelConfig,
+            InklingAudioConfig,
+            InklingVisionConfig,
+            InklingMMConfig,
+            MiniMaxM3VLConfig,
+        ]
+    }
+    for _alias_name in _ALIAS_CONFIG_NAMES:
+        try:
+            _CONFIG_REGISTRY[_alias_name] = _build_alias_config(_alias_name)
+        except ImportError:
+            pass
+
+    for name, cls in _CONFIG_REGISTRY.items():
+        _register_auto_config(name, cls)
+
+    def ensure_config_registered(config_dict: Optional[Dict[str, Any]]) -> None:
+        return None
 
 
 # ---------------------------------------------------------------------------

@@ -141,7 +141,7 @@ from sglang.srt.utils import (
     set_weight_attrs,
     use_intel_amx_backend,
 )
-from sglang.srt.utils.hf_transformers_utils import get_processor, get_rope_config
+from sglang.srt.utils.hf_transformers_utils import get_rope_config
 
 logger = logging.getLogger(__name__)
 _is_cuda = is_cuda()
@@ -176,7 +176,11 @@ _GDN_FUSED_QKVZBA_RATIOS = (
     (1, 2, 4, 8) if _use_aiter else (1, 2, 3, 4) if _is_cuda else (1, 2, 4)
 )
 
-cached_get_processor = lru_cache(get_processor)
+@lru_cache()
+def cached_get_processor(*args, **kwargs):
+    from sglang.srt.utils.hf_transformers_utils import get_processor
+
+    return get_processor(*args, **kwargs)
 
 
 def _disable_shared_experts_fusion() -> bool:
@@ -808,7 +812,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             and ba_base.weight.dtype == torch.bfloat16
             and getattr(ba_base, "bias", None) is None
             and ba_base.weight.shape[0] == 2 * self.num_v_heads
-            # q/k/v/z: the W8A16 Triton GEMV behind Fp8LinearMethod.
+            # q/k/v/z: the W8A16/W4A16 Triton GEMV behind Fp8LinearMethod / Nvfp4DenseLinearMethod.
             and getattr(qkvz_base.quant_method, "apply_into_split", None)
             is not None
             and getattr(qkvz_base, "bias", None) is None

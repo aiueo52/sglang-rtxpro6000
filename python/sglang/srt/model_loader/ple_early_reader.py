@@ -257,7 +257,22 @@ class _ShardFile:
             raise OSError(errno.EIO, "short shard read")
 
 
-def _read_shards(state, parent_pid, memfd, plan, shards, threads, chunk, direct):
+def _load_memcpy():
+    libc = ctypes.CDLL(None)
+    fn = libc.memcpy
+    fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+    fn.restype = ctypes.c_void_p
+    return fn
+
+
+def _mmap_base_addr(mm):
+    ref = ctypes.c_char.from_buffer(mm)
+    addr = ctypes.addressof(ref)
+    del ref
+    return addr
+
+
+def _read_shards(state, parent_pid, memfd, plan, shards, threads, chunk, direct, use_mmap=True):
     stride = plan["dim"] * plan["itemsize"]
     items = []
     for idx, (path, offset, rows) in shards.items():
@@ -271,34 +286,63 @@ def _read_shards(state, parent_pid, memfd, plan, shards, threads, chunk, direct)
     lock = threading.Lock()
     errors = []
 
+    mm = None
+    mm_addr = 0
+    memcpy_fn = None
+    memfd_bytes = plan["memfd_bytes"]
+    if use_mmap:
+        try:
+            memcpy_fn = _load_memcpy()
+            mm = mmap.mmap(memfd, memfd_bytes, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+            mm_addr = _mmap_base_addr(mm)
+        except Exception:
+            if mm is not None:
+                mm.close()
+                mm = None
+            memcpy_fn = None
+            use_mmap = False
+
     def worker():
         try:
-            with mmap.mmap(-1, chunk + 8192) as bounce, memoryview(bounce) as view:
-                while not stop.is_set():
-                    if (state / "ack").exists():
-                        raise _PlanError("released before done")
-                    if os.getppid() != parent_pid:
-                        raise _PlanError("parent exited")
-                    with lock:
-                        item = next(items, None)
-                    if item is None:
-                        break
-                    path, src, length, dst = item
-                    source = inputs[path]
-                    a0 = src // _PAGE * _PAGE
-                    a1 = _round_page(src + length)
-                    lead = src - a0
-                    with view[:a1 - a0] as read_view:
-                        source.read(read_view, a0, lead + length)
-                    written = 0
-                    while written < length:
-                        with view[lead + written:lead + length] as payload:
-                            count = os.pwrite(memfd, payload, dst + written)
-                        if not count:
-                            raise OSError(errno.EIO, "short memfd write")
-                        written += count
-                    if not source.direct:
-                        os.posix_fadvise(source.fd, a0, a1 - a0, os.POSIX_FADV_DONTNEED)
+            with mmap.mmap(-1, chunk + 8192) as bounce:
+                b_addr = _mmap_base_addr(bounce) if use_mmap else 0
+                b_len = len(bounce)
+                with memoryview(bounce) as view:
+                    while not stop.is_set():
+                        if (state / "ack").exists():
+                            raise _PlanError("released before done")
+                        if os.getppid() != parent_pid:
+                            raise _PlanError("parent exited")
+                        with lock:
+                            item = next(items, None)
+                        if item is None:
+                            break
+                        path, src, length, dst = item
+                        source = inputs[path]
+                        a0 = src // _PAGE * _PAGE
+                        a1 = _round_page(src + length)
+                        lead = src - a0
+                        with view[:a1 - a0] as read_view:
+                            source.read(read_view, a0, lead + length)
+                        if use_mmap:
+                            if (
+                                dst < 0
+                                or dst + length > memfd_bytes
+                                or lead < 0
+                                or lead + length > b_len
+                            ):
+                                raise OSError(errno.EIO, "out-of-bounds memfd copy")
+                            memcpy_fn(mm_addr + dst, b_addr + lead, length)
+                        else:
+                            written = 0
+                            while written < length:
+                                with view[lead + written:lead + length] as payload:
+                                    count = os.pwrite(memfd, payload, dst + written)
+                                if not count:
+                                    raise OSError(errno.EIO, "short memfd write")
+                                written += count
+                        if not source.direct:
+                            os.posix_fadvise(source.fd, a0, a1 - a0, os.POSIX_FADV_DONTNEED)
         except Exception as exc:
             with lock:
                 if not errors:
@@ -314,6 +358,9 @@ def _read_shards(state, parent_pid, memfd, plan, shards, threads, chunk, direct)
                 future.result()
     finally:
         plan["direct"] = direct and all(source.direct for source in inputs.values())
+        plan["mmap"] = use_mmap
+        if mm is not None:
+            mm.close()
         for source in inputs.values():
             os.close(source.fd)
     if errors:
@@ -334,6 +381,12 @@ def main():
             ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0)  # PR_SET_PDEATHSIG
         except Exception:
             pass
+        try:
+            nice_inc = int(os.environ.get("SGLANG_PLE_EARLY_NICE", "10"))
+            if nice_inc > 0:
+                os.nice(nice_inc)
+        except Exception:
+            pass
         if os.getppid() != args.parent_pid:
             return 0
 
@@ -342,7 +395,7 @@ def main():
     hold_s = 120
     status = dict.fromkeys(
         ("prefix", "shards", "shard_rows", "rows", "dim", "dtype", "itemsize",
-         "extent_bytes", "memfd_bytes", "files", "threads", "chunk_bytes", "direct")
+         "extent_bytes", "memfd_bytes", "files", "threads", "chunk_bytes", "direct", "mmap")
     )
     t_read0 = None
     try:
@@ -354,17 +407,27 @@ def main():
                 return 0
             plan.pop("alignment")
             status.update(plan)
-            threads = max(1, min(16, int(os.environ.get("SGLANG_PLE_EARLY_THREADS", "4"))))
-            chunk_mb = max(1, min(256, int(os.environ.get("SGLANG_PLE_EARLY_CHUNK_MB", "32"))))
+            use_mmap = os.environ.get("SGLANG_PLE_EARLY_MMAP", "1") != "0"
+            default_threads = "4"
+            default_chunk_mb = "16" if use_mmap else "32"
+            threads = max(1, min(16, int(os.environ.get("SGLANG_PLE_EARLY_THREADS", default_threads))))
+            chunk_mb = max(1, min(256, int(os.environ.get("SGLANG_PLE_EARLY_CHUNK_MB", default_chunk_mb))))
             chunk = int(os.environ.get("SGLANG_PLE_EARLY_CHUNK_BYTES", chunk_mb * _MIB))
             chunk = _round_page(max(1, chunk))
             direct = os.environ.get("SGLANG_PLE_EARLY_DIRECT", "1") != "0"
             hold_s = max(0, float(os.environ.get("SGLANG_PLE_EARLY_HOLD_S", "120")))
-            status.update(threads=threads, chunk_bytes=chunk, direct=direct)
+            status.update(threads=threads, chunk_bytes=chunk, direct=direct, mmap=use_mmap)
             memfd = os.memfd_create("sglang-ple-early", os.MFD_CLOEXEC)
             os.ftruncate(memfd, plan["memfd_bytes"])
+            # Publish validated plan before the 51 GB read so the loader can
+            # strip PLE files from the bulk stream and overlap NVMe reads.
+            plan_doc = dict(status, ok=True, reason="", pid=os.getpid())
+            plan_tmp = state / "plan.tmp"
+            with plan_tmp.open("w") as out:
+                json.dump(plan_doc, out)
+            os.replace(plan_tmp, state / "plan.json")
             t_read0 = time.time()
-            _read_shards(state, args.parent_pid, memfd, status, shards, threads, chunk, direct)
+            _read_shards(state, args.parent_pid, memfd, status, shards, threads, chunk, direct, use_mmap=use_mmap)
             status.update(ok=True, reason="")
         except Exception as exc:
             reason = str(exc) if isinstance(exc, _PlanError) else _error_reason(exc)
@@ -372,6 +435,14 @@ def main():
                 print(json.dumps({"ok": False, "reason": reason}))
                 return 1
             status.update(ok=False, reason=reason)
+            if state is not None and not (state / "plan.json").exists():
+                try:
+                    plan_tmp = state / "plan.tmp"
+                    with plan_tmp.open("w") as out:
+                        json.dump({"ok": False, "reason": reason, "pid": os.getpid()}, out)
+                    os.replace(plan_tmp, state / "plan.json")
+                except OSError:
+                    pass
         ended = time.time()
         elapsed = max(0, ended - t_read0) if t_read0 is not None else 0
         status.update(

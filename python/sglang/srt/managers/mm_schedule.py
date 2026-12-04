@@ -1,17 +1,36 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 """Multimodal embedding scheduling and cache coordination."""
 
+from __future__ import annotations
+
+import os
+import sys
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 
 import torch
 
 from sglang.srt.managers.schedule_batch import MultimodalDataItem
 from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
-from sglang.srt.multimodal.evs import EVSEmbeddingResult
 from sglang.srt.runtime_context import get_parallel, get_schedule
 from sglang.srt.utils import is_hip, is_npu, is_xpu
 from sglang.srt.utils.async_probe import maybe_assert_sum
 from sglang.utils import logger
+
+if TYPE_CHECKING:
+    from sglang.srt.multimodal.evs import EVSEmbeddingResult
+
+if os.getenv("SGLANG_FAST_FRONT") != "1":
+    from sglang.srt.multimodal.evs import EVSEmbeddingResult
+
+
+def _is_evs_embedding_result(obj) -> bool:
+    mod = sys.modules.get("sglang.srt.multimodal.evs.evs_module")
+    if mod is None:
+        return False
+    cls = getattr(mod, "EVSEmbeddingResult", None)
+    return cls is not None and isinstance(obj, cls)
 
 _is_hip = is_hip()
 _is_npu = is_npu()
@@ -141,7 +160,7 @@ def _get_precomputed_embedding(
 # being a view pinning the concatenated buffer.
 DataEmbeddingFunc = Callable[
     [List[MultimodalDataItem]],
-    torch.Tensor | List[torch.Tensor] | EVSEmbeddingResult,
+    "torch.Tensor | List[torch.Tensor] | EVSEmbeddingResult",
 ]
 
 
@@ -247,7 +266,7 @@ def _get_chunked_embedding_full(
     else:
         _acknowledge_deferred_cuda_ipc_cache_hits(embedding_items_per_req)
 
-    if isinstance(embedding_per_req, EVSEmbeddingResult):
+    if _is_evs_embedding_result(embedding_per_req):
         item = embedding_items_per_req[0]
         input_ids, items_offset = (
             embedding_per_req.redistribute_pruned_frames_placeholders(

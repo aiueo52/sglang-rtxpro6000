@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 from __future__ import annotations
 
 import logging
@@ -51,13 +53,18 @@ class TritonSSUBackend(MambaSSUBackend):
         enable_stochastic_rounding: bool = False,
         cache_philox_rounds: int = 0,
     ) -> None:
-        from sglang.kernels.ops.mamba.triton_ops.mamba_ssm import (
-            selective_state_update,
-        )
-
-        self._kernel = selective_state_update
+        self._kernel = None
         self._enable_stochastic_rounding = enable_stochastic_rounding
         self._cache_philox_rounds = cache_philox_rounds
+
+    def _get_kernel(self):
+        if self._kernel is None:
+            from sglang.kernels.ops.mamba.triton_ops.mamba_ssm import (
+                selective_state_update,
+            )
+
+            self._kernel = selective_state_update
+        return self._kernel
 
     @property
     def name(self) -> str:
@@ -84,7 +91,7 @@ class TritonSSUBackend(MambaSSUBackend):
         retrieve_parent_token: torch.Tensor | None = None,
         intermediate_state_indices: torch.Tensor | None = None,
     ) -> None:
-        self._kernel(
+        self._get_kernel()(
             state,
             x,
             dt,
@@ -159,7 +166,7 @@ class FlashInferSSUBackend(MambaSSUBackend):
             else None
         )
         # FlashInfer expects cache_steps as an int (0 when unused).
-        self._kernel(
+        self._get_kernel()(
             state,
             x,
             dt,

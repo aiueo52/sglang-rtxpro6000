@@ -1,19 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU references for route pruning, ordered stack and slot LRU."""
+# Copyright 2026 aiueo52 and contributors
+"""CPU references for route pruning, ordered stack and slot policies."""
 import numpy as np
 
 E, L, TOPK = 512, 48, 10
 
 
-def validate_policy(policy, half, inc):
-    if policy not in ('lru', 'lfu'):
-        raise ValueError('policy must be lru or lfu')
+def validate_policy(policy, half, inc, *, allow_slru=False):
+    policies = ('lru', 'lfu', 'slru') if allow_slru else ('lru', 'lfu')
+    if policy not in policies:
+        raise ValueError('policy must be ' + ' or '.join(policies))
     if type(half) is not int or not 1 <= half <= 65536:
         raise ValueError('LFU_HALF must be an integer in 1..65536')
     if type(inc) is not int or not 1 <= inc <= 4096:
         raise ValueError('LFU_INC must be an integer in 1..4096')
     if half * inc > 4096:
         raise ValueError('LFU_HALF * LFU_INC must be <= 4096')
+
+
+def slru_protected_capacity(k, frac):
+    if not 0 < frac < 1:
+        raise ValueError('SGLANG_EXPERT_TIER_SLRU_PROT must be between 0 and 1 (exclusive)')
+    return max(1, round(frac * k))
 
 
 def prune(ids, weights):
@@ -51,8 +59,9 @@ def census_routes(path, pruned=True):
 
 class SlotReference:
     """Independent literal implementation of SPEC section 2."""
-    def __init__(self, k, hot=(), g1=None, g2=None, *, policy='lru', half=256, inc=16):
-        validate_policy(policy, half, inc)
+    def __init__(self, k, hot=(), g1=None, g2=None, *, policy='lru', half=256, inc=16,
+                 frac=.75):
+        validate_policy(policy, half, inc, allow_slru=True)
         self.policy, self.half, self.inc = policy, half, inc
         if policy == 'lfu':
             self.count = np.zeros(E, np.int32)
@@ -67,6 +76,11 @@ class SlotReference:
         self.key = np.full(k, -1, np.int64)
         for r,e in enumerate(hot):
             self.slot_of[e], self.expert_of[r], self.key[r] = r,e,-2-r
+        if policy == 'slru':
+            self.kp = slru_protected_capacity(k, frac)
+            self.seg = np.zeros(k, np.int8)
+            self.key.fill(-k-1)
+            self.key[:len(hot)] = np.arange(len(hot)) - k
         self.step = 0
         self.stats = np.zeros(8, np.int64)
         self.overflow = False
@@ -90,14 +104,26 @@ class SlotReference:
         if self.policy == 'lfu' and self.step > 0 and self.step % self.half == 0:
             self.count >>= 1
         missing = demand[self.slot_of[demand]<0]
-        eligible = np.flatnonzero(~np.isin(self.expert_of,demand))
-        # slot number breaks ties between initially empty slots.
-        if self.policy == 'lfu':
-            frequency = np.where(self.expert_of[eligible] >= 0,
-                                 self.count[np.maximum(self.expert_of[eligible], 0)], 0)
-            chosen = eligible[np.lexsort((eligible, self.key[eligible], frequency))][:len(missing)]
+        if self.policy == 'slru':
+            hit_experts = demand[self.slot_of[demand] >= 0]
+            hit_slots = self.slot_of[hit_experts]
+            self.seg[hit_slots] = 1
+            self.key[hit_slots] = self.step*1024 + 1023-hit_experts
+            protected = np.flatnonzero(self.seg)
+            demotion_count = max(0, len(protected)-self.kp)
+            demoted = protected[np.argsort(self.key[protected], kind='stable')[:demotion_count]]
+            self.seg[demoted] = 0
+            self.key[demoted] = self.step*1024 + self.k-len(protected) + np.arange(demotion_count)
+            chosen = np.lexsort((self.key, self.seg))[:len(missing)]
         else:
-            chosen = eligible[np.argsort(self.key[eligible],kind='stable')][:len(missing)]
+            eligible = np.flatnonzero(~np.isin(self.expert_of,demand))
+            # slot number breaks ties between initially empty slots.
+            if self.policy == 'lfu':
+                frequency = np.where(self.expert_of[eligible] >= 0,
+                                     self.count[np.maximum(self.expert_of[eligible], 0)], 0)
+                chosen = eligible[np.lexsort((eligible, self.key[eligible], frequency))][:len(missing)]
+            else:
+                chosen = eligible[np.argsort(self.key[eligible],kind='stable')][:len(missing)]
         copies = np.column_stack((chosen,missing)).astype(np.int32)
         for s,e in copies:
             old = self.expert_of[s]
@@ -105,7 +131,11 @@ class SlotReference:
                 self.slot_of[old] = -1
             self.slot_of[e],self.expert_of[s] = s,e
             self.g1_slot[s],self.g2_slot[s] = self.g1[e],self.g2[e]
-        self.key[self.slot_of[demand]] = self.step*E + 511-demand
+        if self.policy == 'slru':
+            self.seg[chosen] = 0
+            self.key[chosen] = self.step*1024 + 1023-missing
+        else:
+            self.key[self.slot_of[demand]] = self.step*E + 511-demand
         self.step += 1
         if self.policy == 'lfu':
             self.count[demand] = np.minimum(8191, self.count[demand] + self.inc)

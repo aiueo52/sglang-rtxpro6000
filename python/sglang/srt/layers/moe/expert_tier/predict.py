@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 aiueo52 and contributors
 """Graph-capturable, shape-only router prediction statistics (no prefetch)."""
 import torch
 import torch.nn.functional as F

@@ -101,6 +101,17 @@ def _log_mapping_hugepages(address, length, label, started):
     if label is None or not logger.isEnabledFor(logging.INFO):
         return
     populated = _monotonic()
+    if (
+        os.environ.get("SGLANG_FAST_FRONT") == "1"
+        and os.environ.get("SGLANG_HICACHE_LOG_SMAPS", "0") != "1"
+    ):
+        logger.info(
+            "%s mapping populated: bytes=%d seconds=%.6f smaps_seconds=0.000000 (skipped)",
+            label,
+            length,
+            populated - started,
+        )
+        return
     stats = mapping_stats(address, length) or {}
     logger.info(
         "%s mapping populated: bytes=%d seconds=%.6f smaps_seconds=%.6f "
@@ -220,14 +231,19 @@ def _touch_threads(label):
     return max(1, min(16, int(_populate_setting("TOUCH_THREADS_" + label.upper(), 1))))
 
 
-def _touch_pages_split(mm, offset, length, parts):
+def _touch_pages_split(mm, offset, length, parts, pool=None):
     from concurrent.futures import ThreadPoolExecutor
 
     step = -(-(length // mmap.PAGESIZE) // parts) * mmap.PAGESIZE
     spans = [(o, min(step, offset + length - o)) for o in range(offset, offset + length, step)]
-    # A short-lived pool per chunk: thread start-up is microseconds, a chunk is ~0.1 s.
-    with ThreadPoolExecutor(len(spans) - 1, thread_name_prefix="populate-touch") as pool:
+    if pool is not None:
         futures = [pool.submit(_touch_pages, mm, o, n) for o, n in spans[1:]]
+        _touch_pages(mm, *spans[0])
+        for f in futures:
+            f.result()
+        return
+    with ThreadPoolExecutor(len(spans) - 1, thread_name_prefix="populate-touch") as local_pool:
+        futures = [local_pool.submit(_touch_pages, mm, o, n) for o, n in spans[1:]]
         _touch_pages(mm, *spans[0])
         for f in futures:
             f.result()
@@ -246,59 +262,70 @@ def _paced_populate(mm, alloc_bytes, advise, label=None):
     min_memfree, max_stall, fallback = None, 0.0, False
     touch = _populate_by_touch()
     threads = _touch_threads(label) if touch else 1
+    touch_pool = None
+    if touch and threads > 1:
+        from concurrent.futures import ThreadPoolExecutor
 
-    for off in range(0, alloc_bytes, chunk):
-        length = min(chunk, alloc_bytes - off)
-        psi_before = _read_psi_total(psi_file)
-        before = _monotonic()
-        if not fallback and not touch:
-            try:
-                advise(_MADV_POPULATE_WRITE, off, length)
-            except OSError:
-                fallback = True
-        if touch and threads > 1 and length >= threads * mmap.PAGESIZE:
-            _touch_pages_split(mm, off, length, threads)
-        elif fallback or touch:
-            _touch_pages(mm, off, length)
-        elapsed = _monotonic() - before
-        psi_after = _read_psi_total(psi_file)
-        stall = 0.0
-        if psi_before is not None and psi_after is not None:
-            stall = max(0, psi_after - psi_before) / 1_000_000
-        fraction = stall / elapsed if elapsed > 0 else 0.0
-        max_stall = max(max_stall, fraction)
-        chunks += 1
-        chunk_waited = 0.0
+        touch_pool = ThreadPoolExecutor(
+            threads - 1, thread_name_prefix="populate-touch"
+        )
 
-        def wait_for(seconds):
-            nonlocal waited, waits, chunk_waited
-            delay = min(seconds, chunk_limit - chunk_waited, total_limit - waited)
-            if delay <= 0:
-                return False
-            wait_start = _monotonic()
-            _sleep(delay)
-            actual = max(0.0, _monotonic() - wait_start)
-            waited += actual
-            chunk_waited += actual
-            waits += 1
-            return actual > 0
+    try:
+        for off in range(0, alloc_bytes, chunk):
+            length = min(chunk, alloc_bytes - off)
+            psi_before = _read_psi_total(psi_file)
+            before = _monotonic()
+            if not fallback and not touch:
+                try:
+                    advise(_MADV_POPULATE_WRITE, off, length)
+                except OSError:
+                    fallback = True
+            if touch and threads > 1 and length >= threads * mmap.PAGESIZE:
+                _touch_pages_split(mm, off, length, threads, pool=touch_pool)
+            elif fallback or touch:
+                _touch_pages(mm, off, length)
+            elapsed = _monotonic() - before
+            psi_after = _read_psi_total(psi_file)
+            stall = 0.0
+            if psi_before is not None and psi_after is not None:
+                stall = max(0, psi_after - psi_before) / 1_000_000
+            fraction = stall / elapsed if elapsed > 0 else 0.0
+            max_stall = max(max_stall, fraction)
+            chunks += 1
+            chunk_waited = 0.0
 
-        # Pace only between chunks; exclude sleeps from the PSI interval.
-        if off + length < alloc_bytes and fraction > stall_limit:
-            wait_for(2 * stall)
-        while True:
-            memfree = _read_memfree_mb()
-            if memfree is not None:
-                min_memfree = (
-                    memfree if min_memfree is None else min(min_memfree, memfree)
-                )
-            if (
-                off + length == alloc_bytes
-                or memfree is None
-                or memfree >= min_free
-                or not wait_for(sleep_step)
-            ):
-                break
+            def wait_for(seconds):
+                nonlocal waited, waits, chunk_waited
+                delay = min(seconds, chunk_limit - chunk_waited, total_limit - waited)
+                if delay <= 0:
+                    return False
+                wait_start = _monotonic()
+                _sleep(delay)
+                actual = max(0.0, _monotonic() - wait_start)
+                waited += actual
+                chunk_waited += actual
+                waits += 1
+                return actual > 0
+
+            # Pace only between chunks; exclude sleeps from the PSI interval.
+            if off + length < alloc_bytes and fraction > stall_limit:
+                wait_for(2 * stall)
+            while True:
+                memfree = _read_memfree_mb()
+                if memfree is not None:
+                    min_memfree = (
+                        memfree if min_memfree is None else min(min_memfree, memfree)
+                    )
+                if (
+                    off + length == alloc_bytes
+                    or memfree is None
+                    or memfree >= min_free
+                    or not wait_for(sleep_step)
+                ):
+                    break
+    finally:
+        if touch_pool is not None:
+            touch_pool.shutdown(wait=True)
 
     logger.info(
         "paced populate: bytes=%d chunks=%d seconds=%.6f waited=%.6f "

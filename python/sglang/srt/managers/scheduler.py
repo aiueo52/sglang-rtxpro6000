@@ -71,7 +71,6 @@ from sglang.srt.configs.model_config import (
     is_deepseek_v4,
     is_minimax_sparse,
 )
-from sglang.srt.constrained.grammar_manager import GrammarManager
 from sglang.srt.debug_utils.pr_fix_toggle import maybe_revert_pr_fix
 from sglang.srt.disaggregation.decode import (
     DecodePreallocQueue,
@@ -81,7 +80,6 @@ from sglang.srt.disaggregation.decode import (
 from sglang.srt.disaggregation.decode_kvcache_offload_manager import (
     DecodeKVCacheOffloadManager,
 )
-from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
 from sglang.srt.disaggregation.prefill import (
     PrefillBootstrapQueue,
     SchedulerDisaggregationPrefillMixin,
@@ -109,7 +107,6 @@ from sglang.srt.layers.quantization.fp4_utils import initialize_fp4_gemm_config
 from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
 from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
 from sglang.srt.lora.lora_drainer import LoRADrainer
-from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader
 from sglang.srt.managers.disagg_service import maybe_create_ascend_config_store
 from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
 from sglang.srt.managers.io_struct import (
@@ -186,7 +183,6 @@ from sglang.srt.managers.min_free_slots_delayer import (
     MinFreeSlotsDelayer,
     resolve_min_free_slots,
 )
-from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
 from sglang.srt.managers.overlap_utils import (
     RelayPayload,
     decide_needs_confidence_relay,
@@ -291,7 +287,6 @@ from sglang.srt.observability.req_time_stats import (
 )
 from sglang.srt.observability.startup_time import build_scheduler_startup_time
 from sglang.srt.observability.trace import process_tracing_init, trace_set_thread_info
-from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.platforms import current_platform
 from sglang.srt.plugins import load_plugins
 from sglang.srt.runtime_context import get_context, publish
@@ -323,12 +318,6 @@ from sglang.srt.utils import (
     triton_load_watch,
 )
 from sglang.srt.utils.common import is_npu
-from sglang.srt.utils.hf_transformers_utils import (
-    get_processor,
-    get_tokenizer,
-    get_tokenizer_from_processor,
-    resolve_image_processor_backend,
-)
 from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
 from sglang.srt.utils.numa_utils import get_numa_node_if_available, numa_bind_to_node
 from sglang.srt.utils.nvtx_utils import scheduler_nvtx_method
@@ -515,9 +504,15 @@ class Scheduler(
         if self.enable_pdmux:
             self.init_pdmux()
 
-        # Init tokenizer
-        self.init_tokenizer()
-        front_phase("tokenizer_processor_done")
+        # Init tokenizer (overlapped with model load when SGLANG_FAST_FRONT=1)
+        self._tokenizer_init_thread = None
+        self._tokenizer_init_exc = None
+        if os.getenv("SGLANG_FAST_FRONT") == "1":
+            self._start_async_tokenizer_init()
+            front_phase("tokenizer_processor_async_started")
+        else:
+            self.init_tokenizer()
+            front_phase("tokenizer_processor_done")
 
         # Init moe config and GEMM config (FP8 GEMM, etc.)
         self.init_moe_gemm_config()
@@ -648,6 +643,10 @@ class Scheduler(
 
         # Init LoRA overlap loader
         self.init_lora_overlap_loader()
+
+        # Ensure background tokenizer/processor init finished before grammar manager
+        if self._tokenizer_init_thread is not None:
+            self._finish_async_tokenizer_init()
 
         # Init the grammar backend for constrained generation
         self.init_grammar_manager()
@@ -821,9 +820,13 @@ class Scheduler(
         except Exception as e:
             logger.warning("load snapshot publish failed: %s", e)
 
-    def init_tokenizer(self):
-        server_args = self.server_args
-        self.is_generation = self.model_config.is_generation
+    def _load_tokenizer_and_processor_objects(self):
+        from sglang.srt.utils.hf_transformers_utils import (
+            get_processor,
+            get_tokenizer,
+            get_tokenizer_from_processor,
+            resolve_image_processor_backend,
+        )
 
         if self.skip_tokenizer_init:
             self.tokenizer = self.processor = None
@@ -848,6 +851,8 @@ class Scheduler(
                     tokenizer_backend=get_serving().tokenizer_backend,
                 )
 
+    def _finish_tokenizer_mm_and_reasoning(self):
+        server_args = self.server_args
         # Load multimodal processor for M-RoPE fallback computation.
         self._mm_processor = None
         if (
@@ -856,7 +861,17 @@ class Scheduler(
             and not get_disagg().language_model_only
         ):
             try:
-                import_processors("sglang.srt.multimodal.processors")
+                from sglang.srt.managers.multimodal_processor import (
+                    get_mm_processor,
+                    import_processors,
+                )
+
+                import_processors(
+                    "sglang.srt.multimodal.processors",
+                    architectures=getattr(
+                        self.model_config.hf_config, "architectures", None
+                    ),
+                )
                 self._mm_processor = get_mm_processor(
                     self.model_config.hf_config,
                     server_args,
@@ -871,6 +886,8 @@ class Scheduler(
                 )
 
         if get_serving().reasoning_parser and self.tokenizer:
+            from sglang.srt.parser.reasoning_parser import ReasoningParser
+
             reasoning_parser = ReasoningParser(
                 model_type=get_serving().reasoning_parser,
                 stream_reasoning=False,
@@ -887,6 +904,50 @@ class Scheduler(
                     "grammar-gated reasoning is disabled.",
                     reasoning_parser.detector.think_end_token,
                 )
+
+    def _start_async_tokenizer_init(self):
+        import contextvars
+        import threading
+
+        self.is_generation = self.model_config.is_generation
+        self.tokenizer = None
+        self.processor = None
+        self._mm_processor = None
+        if self.skip_tokenizer_init:
+            return
+        ctx = contextvars.copy_context()
+
+        def _bg():
+            try:
+                self._load_tokenizer_and_processor_objects()
+            except BaseException as exc:
+                self._tokenizer_init_exc = exc
+
+        t = threading.Thread(
+            target=ctx.run,
+            args=(_bg,),
+            name="sglang-sched-tokenizer-init",
+            daemon=True,
+        )
+        t.start()
+        self._tokenizer_init_thread = t
+
+    def _finish_async_tokenizer_init(self):
+        t = self._tokenizer_init_thread
+        if t is not None:
+            t.join()
+            self._tokenizer_init_thread = None
+        if self._tokenizer_init_exc is not None:
+            exc = self._tokenizer_init_exc
+            self._tokenizer_init_exc = None
+            raise exc
+        self._finish_tokenizer_mm_and_reasoning()
+        front_phase("tokenizer_processor_done")
+
+    def init_tokenizer(self):
+        self.is_generation = self.model_config.is_generation
+        self._load_tokenizer_and_processor_objects()
+        self._finish_tokenizer_mm_and_reasoning()
 
     def init_mamba_backend(self) -> None:
         if initialize_mamba_selective_state_update_backend is not None:
@@ -1477,6 +1538,8 @@ class Scheduler(
             "zmq_to_scheduler",
             "mooncake",
         ]:
+            from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
+
             self.mm_receiver = create_mm_receiver(
                 self.server_args,
                 dtype=self.model_config.dtype,
@@ -2010,11 +2073,15 @@ class Scheduler(
 
     def init_lora_overlap_loader(self) -> None:
         if self.enable_lora_overlap_loading:
+            from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader
+
             self.lora_overlap_loader = LoRAOverlapLoader(
                 self.tp_worker.model_runner.lora_manager
             )
 
     def init_grammar_manager(self) -> None:
+        from sglang.srt.constrained.grammar_manager import GrammarManager
+
         self.grammar_manager = GrammarManager(self)
 
     def maybe_init_scripted_scheduler_hook(self) -> None:

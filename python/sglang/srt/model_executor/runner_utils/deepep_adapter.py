@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 # Copyright 2023-2026 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -18,7 +20,6 @@ consistent expert routing across the captured graph.
 
 from __future__ import annotations
 
-from sglang.srt.layers.moe.token_dispatcher.deepep import DeepEPBuffer
 from sglang.srt.layers.moe.utils import get_deepep_mode, get_moe_a2a_backend
 
 
@@ -30,6 +31,8 @@ class DeepEPCudaGraphRunnerAdapter:
     def capture(self, is_extend_in_batch: bool) -> None:
         if not get_moe_a2a_backend().is_deepep():
             return
+        from sglang.srt.layers.moe.token_dispatcher.deepep import DeepEPBuffer
+
         self._captured_deepep_mode = get_deepep_mode().resolve(
             is_extend_in_batch=is_extend_in_batch
         )
@@ -38,5 +41,7 @@ class DeepEPCudaGraphRunnerAdapter:
     def replay(self) -> None:
         if not get_moe_a2a_backend().is_deepep():
             return
+        from sglang.srt.layers.moe.token_dispatcher.deepep import DeepEPBuffer
+
         assert self._captured_deepep_mode is not None
         DeepEPBuffer.set_dispatch_mode(self._captured_deepep_mode)

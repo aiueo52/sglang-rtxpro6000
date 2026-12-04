@@ -1080,6 +1080,7 @@ def _causal_conv1d_update_chain_kernel(
     intermediate_conv_window_ptr,
     intermediate_state_indices_ptr,
     o_ptr,  # (batch, dim, seqlen)
+    vt_lens_ptr,
     # Matrix dimensions
     batch: int,
     dim: tl.constexpr,
@@ -1117,6 +1118,7 @@ def _causal_conv1d_update_chain_kernel(
     BLOCK_T: tl.constexpr,
     SAVE_INTERMEDIATE: tl.constexpr,
     USE_GDC: tl.constexpr = False,
+    HAS_VT: tl.constexpr = False,
 ):
     # ruff: noqa: E501
     if USE_GDC:
@@ -1210,119 +1212,145 @@ def _causal_conv1d_update_chain_kernel(
         mask_tgt = (idx_tokens < state_len)[:, None] & (idx_feats < dim)[None, :]
         tl.store(conv_state_ptrs_target, new_conv_state, mask_tgt)
 
-    # STEP 3: init accumulator
-    if HAS_BIAS:
-        bias = bias_ptr + idx_feats
-        mask_bias = idx_feats < dim
-        acc_preload = tl.load(bias, mask=mask_bias, other=0.0).to(
-            tl.float32
-        )  # [BLOCK_N]
+    if HAS_VT:
+        vt_live = tl.maximum(tl.load(vt_lens_ptr), 0) + 1
+        tile_start = idx_tile * BLOCK_T
+        is_dead_tile = tile_start >= vt_live
     else:
-        acc_preload = tl.zeros((BLOCK_N,), dtype=tl.float32)
-
-    # STEP 4: PRE-LOAD WEIGHTS
-    w_base = w_ptr + (idx_feats * stride_w_dim)  # [BLOCK_N,]
-    if KERNEL_WIDTH >= 2:
-        w_ptrs = w_base + (0 * stride_w_width)  # [BLOCK_N] tensor
-        w_col0 = tl.load(w_ptrs, mask_w, other=0.0)
-        w_ptrs = w_base + (1 * stride_w_width)  # [BLOCK_N] tensor
-        w_col1 = tl.load(w_ptrs, mask_w, other=0.0)
-    if KERNEL_WIDTH >= 3:
-        w_ptrs = w_base + (2 * stride_w_width)  # [BLOCK_N] tensor
-        w_col2 = tl.load(w_ptrs, mask_w, other=0.0)
-    if KERNEL_WIDTH >= 4:
-        w_ptrs = w_base + (3 * stride_w_width)  # [BLOCK_N] tensor
-        w_col3 = tl.load(w_ptrs, mask_w, other=0.0)
-
-    # STEP 5: all BLOCK_T outputs of this tile at once. matrix_x_j is the
-    # tile of inputs feeding weight column j, i.e. x[t - (KERNEL_WIDTH-1) + j],
-    # with the negative positions spliced in from the incoming conv state.
-    idx_t = idx_tile * BLOCK_T + tl.arange(0, BLOCK_T)  # [BLOCK_T]
-    mask_t = idx_t < seqlen
-    mask_out = mask_t[:, None] & (idx_feats < dim)[None, :]
-
-    idx_in0 = idx_t - (KERNEL_WIDTH - 1)
-    x_ptrs0 = x_base[None, :] + (idx_in0 * stride_x_token)[:, None]
-    matrix_x0 = tl.load(
-        x_ptrs0,
-        (idx_in0 >= 0)[:, None] & (idx_in0 < seqlen)[:, None] & mask_w[None, :],
-        0.0,
-    )
-    if KERNEL_WIDTH == 2:
-        matrix_x0 = tl.where((idx_in0 == -1)[:, None], col0[None, :], matrix_x0)
-    elif KERNEL_WIDTH == 3:
-        matrix_x0 = tl.where((idx_in0 == -1)[:, None], col1[None, :], matrix_x0)
-        matrix_x0 = tl.where((idx_in0 == -2)[:, None], col0[None, :], matrix_x0)
-    elif KERNEL_WIDTH == 4:
-        matrix_x0 = tl.where((idx_in0 == -1)[:, None], col2[None, :], matrix_x0)
-        matrix_x0 = tl.where((idx_in0 == -2)[:, None], col1[None, :], matrix_x0)
-        matrix_x0 = tl.where((idx_in0 == -3)[:, None], col0[None, :], matrix_x0)
-    acc = acc_preload[None, :] + matrix_x0 * w_col0[None, :]
-
-    idx_in1 = idx_t - (KERNEL_WIDTH - 2)
-    x_ptrs1 = x_base[None, :] + (idx_in1 * stride_x_token)[:, None]
-    matrix_x1 = tl.load(
-        x_ptrs1,
-        (idx_in1 >= 0)[:, None] & (idx_in1 < seqlen)[:, None] & mask_w[None, :],
-        0.0,
-    )
-    if KERNEL_WIDTH == 3:
-        matrix_x1 = tl.where((idx_in1 == -1)[:, None], col1[None, :], matrix_x1)
-    elif KERNEL_WIDTH == 4:
-        matrix_x1 = tl.where((idx_in1 == -1)[:, None], col2[None, :], matrix_x1)
-        matrix_x1 = tl.where((idx_in1 == -2)[:, None], col1[None, :], matrix_x1)
-    acc = acc + matrix_x1 * w_col1[None, :]
-
-    if KERNEL_WIDTH >= 3:
-        idx_in2 = idx_t - (KERNEL_WIDTH - 3)
-        x_ptrs2 = x_base[None, :] + (idx_in2 * stride_x_token)[:, None]
-        matrix_x2 = tl.load(
-            x_ptrs2,
-            (idx_in2 >= 0)[:, None] & (idx_in2 < seqlen)[:, None] & mask_w[None, :],
-            0.0,
+        vt_live = seqlen
+        is_dead_tile = False
+    if HAS_VT and is_dead_tile:
+        idx_t_dead = idx_tile * BLOCK_T + tl.arange(0, BLOCK_T)
+        mask_dead = (idx_t_dead < seqlen)[:, None] & (idx_feats < dim)[None, :]
+        o_dead_ptrs = (
+            o_ptr
+            + (idx_seq) * stride_o_seq
+            + (idx_t_dead * stride_o_token)[:, None]
+            + (idx_feats * stride_o_dim)[None, :]
         )
-        if KERNEL_WIDTH == 4:
-            matrix_x2 = tl.where((idx_in2 == -1)[:, None], col2[None, :], matrix_x2)
-        acc = acc + matrix_x2 * w_col2[None, :]
-
-    if KERNEL_WIDTH >= 4:
-        idx_in3 = idx_t
-        x_ptrs3 = x_base[None, :] + (idx_in3 * stride_x_token)[:, None]
-        matrix_x3 = tl.load(
-            x_ptrs3,
-            (idx_in3 >= 0)[:, None] & (idx_in3 < seqlen)[:, None] & mask_w[None, :],
-            0.0,
+        tl.store(
+            o_dead_ptrs,
+            tl.zeros((BLOCK_T, BLOCK_N), dtype=o_ptr.dtype.element_ty),
+            mask=mask_dead,
         )
-        acc = acc + matrix_x3 * w_col3[None, :]
+    else:
+        # STEP 3: init accumulator
+        if HAS_BIAS:
+            bias = bias_ptr + idx_feats
+            mask_bias = idx_feats < dim
+            acc_preload = tl.load(bias, mask=mask_bias, other=0.0).to(
+                tl.float32
+            )  # [BLOCK_N]
+        else:
+            acc_preload = tl.zeros((BLOCK_N,), dtype=tl.float32)
 
-    if SAVE_INTERMEDIATE:
-        # Window state after consuming token t: the last KERNEL_WIDTH-1 inputs,
-        # i.e. slot i holds x[t - (KERNEL_WIDTH-2) + i] == matrix_x{i+1}.
-        # Layout: [seq(cache line), step, dim, win(K-1)]
-        base_ptr = (
-            intermediate_conv_window_ptr
-            + intermediate_state_batch_coord * stride_inter_seq
-            + (idx_t * stride_inter_step)[:, None]
-            + (idx_feats * stride_inter_dim)[None, :]
-        )
-        mask_inter = mask_t[:, None] & mask_w[None, :]
+        # STEP 4: PRE-LOAD WEIGHTS
+        w_base = w_ptr + (idx_feats * stride_w_dim)  # [BLOCK_N,]
         if KERNEL_WIDTH >= 2:
-            tl.store(base_ptr + 0 * stride_inter_win, matrix_x1, mask=mask_inter)
+            w_ptrs = w_base + (0 * stride_w_width)  # [BLOCK_N] tensor
+            w_col0 = tl.load(w_ptrs, mask_w, other=0.0)
+            w_ptrs = w_base + (1 * stride_w_width)  # [BLOCK_N] tensor
+            w_col1 = tl.load(w_ptrs, mask_w, other=0.0)
         if KERNEL_WIDTH >= 3:
-            tl.store(base_ptr + 1 * stride_inter_win, matrix_x2, mask=mask_inter)
+            w_ptrs = w_base + (2 * stride_w_width)  # [BLOCK_N] tensor
+            w_col2 = tl.load(w_ptrs, mask_w, other=0.0)
         if KERNEL_WIDTH >= 4:
-            tl.store(base_ptr + 2 * stride_inter_win, matrix_x3, mask=mask_inter)
+            w_ptrs = w_base + (3 * stride_w_width)  # [BLOCK_N] tensor
+            w_col3 = tl.load(w_ptrs, mask_w, other=0.0)
 
-    if SILU_ACTIVATION:
-        acc = acc / (1 + tl.exp(-acc))
+        # STEP 5: all BLOCK_T outputs of this tile at once. matrix_x_j is the
+        # tile of inputs feeding weight column j, i.e. x[t - (KERNEL_WIDTH-1) + j],
+        # with the negative positions spliced in from the incoming conv state.
+        idx_t = idx_tile * BLOCK_T + tl.arange(0, BLOCK_T)  # [BLOCK_T]
+        mask_t = idx_t < seqlen
+        mask_out = mask_t[:, None] & (idx_feats < dim)[None, :]
 
-    o_ptrs = (
-        o_ptr
-        + (idx_seq) * stride_o_seq
-        + (idx_t * stride_o_token)[:, None]
-        + (idx_feats * stride_o_dim)[None, :]
-    )
-    tl.store(o_ptrs, acc, mask_out)
+        idx_in0 = idx_t - (KERNEL_WIDTH - 1)
+        x_ptrs0 = x_base[None, :] + (idx_in0 * stride_x_token)[:, None]
+        matrix_x0 = tl.load(
+            x_ptrs0,
+            (idx_in0 >= 0)[:, None] & (idx_in0 < seqlen)[:, None] & mask_w[None, :],
+            0.0,
+        )
+        if KERNEL_WIDTH == 2:
+            matrix_x0 = tl.where((idx_in0 == -1)[:, None], col0[None, :], matrix_x0)
+        elif KERNEL_WIDTH == 3:
+            matrix_x0 = tl.where((idx_in0 == -1)[:, None], col1[None, :], matrix_x0)
+            matrix_x0 = tl.where((idx_in0 == -2)[:, None], col0[None, :], matrix_x0)
+        elif KERNEL_WIDTH == 4:
+            matrix_x0 = tl.where((idx_in0 == -1)[:, None], col2[None, :], matrix_x0)
+            matrix_x0 = tl.where((idx_in0 == -2)[:, None], col1[None, :], matrix_x0)
+            matrix_x0 = tl.where((idx_in0 == -3)[:, None], col0[None, :], matrix_x0)
+        acc = acc_preload[None, :] + matrix_x0 * w_col0[None, :]
+
+        idx_in1 = idx_t - (KERNEL_WIDTH - 2)
+        x_ptrs1 = x_base[None, :] + (idx_in1 * stride_x_token)[:, None]
+        matrix_x1 = tl.load(
+            x_ptrs1,
+            (idx_in1 >= 0)[:, None] & (idx_in1 < seqlen)[:, None] & mask_w[None, :],
+            0.0,
+        )
+        if KERNEL_WIDTH == 3:
+            matrix_x1 = tl.where((idx_in1 == -1)[:, None], col1[None, :], matrix_x1)
+        elif KERNEL_WIDTH == 4:
+            matrix_x1 = tl.where((idx_in1 == -1)[:, None], col2[None, :], matrix_x1)
+            matrix_x1 = tl.where((idx_in1 == -2)[:, None], col1[None, :], matrix_x1)
+        acc = acc + matrix_x1 * w_col1[None, :]
+
+        if KERNEL_WIDTH >= 3:
+            idx_in2 = idx_t - (KERNEL_WIDTH - 3)
+            x_ptrs2 = x_base[None, :] + (idx_in2 * stride_x_token)[:, None]
+            matrix_x2 = tl.load(
+                x_ptrs2,
+                (idx_in2 >= 0)[:, None] & (idx_in2 < seqlen)[:, None] & mask_w[None, :],
+                0.0,
+            )
+            if KERNEL_WIDTH == 4:
+                matrix_x2 = tl.where((idx_in2 == -1)[:, None], col2[None, :], matrix_x2)
+            acc = acc + matrix_x2 * w_col2[None, :]
+
+        if KERNEL_WIDTH >= 4:
+            idx_in3 = idx_t
+            x_ptrs3 = x_base[None, :] + (idx_in3 * stride_x_token)[:, None]
+            matrix_x3 = tl.load(
+                x_ptrs3,
+                (idx_in3 >= 0)[:, None] & (idx_in3 < seqlen)[:, None] & mask_w[None, :],
+                0.0,
+            )
+            acc = acc + matrix_x3 * w_col3[None, :]
+
+        if SAVE_INTERMEDIATE:
+            # Window state after consuming token t: the last KERNEL_WIDTH-1 inputs,
+            # i.e. slot i holds x[t - (KERNEL_WIDTH-2) + i] == matrix_x{i+1}.
+            # Layout: [seq(cache line), step, dim, win(K-1)]
+            base_ptr = (
+                intermediate_conv_window_ptr
+                + intermediate_state_batch_coord * stride_inter_seq
+                + (idx_t * stride_inter_step)[:, None]
+                + (idx_feats * stride_inter_dim)[None, :]
+            )
+            mask_live_t = (idx_t < vt_live) if HAS_VT else mask_t
+            mask_inter = (mask_t & mask_live_t)[:, None] & mask_w[None, :]
+            if KERNEL_WIDTH >= 2:
+                tl.store(base_ptr + 0 * stride_inter_win, matrix_x1, mask=mask_inter)
+            if KERNEL_WIDTH >= 3:
+                tl.store(base_ptr + 1 * stride_inter_win, matrix_x2, mask=mask_inter)
+            if KERNEL_WIDTH >= 4:
+                tl.store(base_ptr + 2 * stride_inter_win, matrix_x3, mask=mask_inter)
+
+        if SILU_ACTIVATION:
+            acc = acc / (1 + tl.exp(-acc))
+
+        if HAS_VT:
+            acc = tl.where((idx_t < vt_live)[:, None], acc, 0.0)
+
+        o_ptrs = (
+            o_ptr
+            + (idx_seq) * stride_o_seq
+            + (idx_t * stride_o_token)[:, None]
+            + (idx_feats * stride_o_dim)[None, :]
+        )
+        tl.store(o_ptrs, acc, mask_out)
 
     if USE_GDC:
         tl.extra.cuda.gdc_launch_dependents()
@@ -1345,6 +1373,7 @@ def causal_conv1d_update(
     metadata=None,
     validate_data=False,
     out: Optional[torch.Tensor] = None,
+    vt_lens: Optional[torch.Tensor] = None,
 ):
     """
     x: (batch, dim) or (batch, dim, seqlen)
@@ -1530,6 +1559,7 @@ def causal_conv1d_update(
             intermediate_conv_window if intermediate_conv_window is not None else x,
             intermediate_state_indices,
             out,
+            vt_lens if vt_lens is not None else conv_state_indices,
             batch,
             dim,
             seqlen,
@@ -1562,6 +1592,7 @@ def causal_conv1d_update(
             BLOCK_N=block_n,
             BLOCK_T=block_t,
             SAVE_INTERMEDIATE=intermediate_conv_window is not None,
+            HAS_VT=vt_lens is not None and batch == 1,
             **chain_kwargs,
         )
         if unsqueeze:

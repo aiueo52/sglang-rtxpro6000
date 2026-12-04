@@ -10,11 +10,28 @@ Quantization methods prepare a small quant_info payload and route through
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
 import torch
+
+logger = logging.getLogger(__name__)
+_MOE_LOWM_TACTIC = os.environ.get("SGLANG_MOE_LOWM_TACTIC", "1") == "1"
+_SKIP_REDUNDANT_VT_MASK = os.environ.get("SGLANG_SKIP_REDUNDANT_VT_MASK", "1") == "1"
+_LOGGED_LOWM_TACTIC = False
+_LOGGED_SKIP_VT_MASK = False
+_SM120_CACHE: dict[int, bool] = {}
+
+
+def _is_sm120(device: torch.device) -> bool:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    cached = _SM120_CACHE.get(idx)
+    if cached is None:
+        cached = torch.cuda.get_device_capability(idx) == (12, 0)
+        _SM120_CACHE[idx] = cached
+    return cached
 
 from sglang.kernels.ops.quantization.fp8_kernel import scaled_fp8_quant
 from sglang.srt.distributed import get_tp_group
@@ -212,7 +229,24 @@ def _run_flashinfer_cutlass(
         topk_ids, topk_weights, **({"vt_lens": vt_lens} if vt_lens is not None else {})
     )
     if _VT_ENABLED:
-        mask_verify_tail_(topk_ids, topk_weights)
+        # When vt_lens is passed directly to run_moe_vt (non-tiered fp4), the
+        # C++ prologue already masks dead tail rows in-kernel (both fused and
+        # fallback maskMoeVtTailKernel), so the standalone Triton pre-mask is
+        # bit-identically redundant.
+        if (
+            _SKIP_REDUNDANT_VT_MASK
+            and vt_lens is not None
+            and quant_info.expert_tier is None
+            and quant_info.quant_type == "fp4"
+        ):
+            global _LOGGED_SKIP_VT_MASK
+            if not _LOGGED_SKIP_VT_MASK and not torch.cuda.is_current_stream_capturing():
+                _LOGGED_SKIP_VT_MASK = True
+                logger.info(
+                    "[hb-normal-exact] Skipping redundant mask_verify_tail_ (vt_lens in-prologue)"
+                )
+        else:
+            mask_verify_tail_(topk_ids, topk_weights)
     x, x_sf, output_dtype, output_col = _prepare_input(
         dispatch_output, quant_info, runner_config
     )
@@ -231,24 +265,15 @@ def _run_flashinfer_cutlass(
     w13_weight = quant_info.w13_weight
     w2_weight = quant_info.w2_weight
     quant_scales = quant_info.quant_scales
+    dyn_fast = False
     if quant_info.expert_tier is not None:
         from sglang.srt.layers.moe.expert_tier import integration
-        topk_ids, w13_weight, w2_weight, quant_scales = integration.route(
-            quant_info.expert_tier, topk_ids, w13_weight, w2_weight, quant_scales,
-            hidden=x if x_sf is None else None, topk_weights=topk_weights,
-        )
-    if quant_info.quant_type == "fp4":
-        w13_weight = w13_weight.view(torch.long)
-        w2_weight = w2_weight.view(torch.long)
-        assert quant_scales is not None and len(quant_scales) == 6
-        quant_scales = [
-            quant_scales[0],
-            quant_scales[1].view(torch.int32),
-            quant_scales[2],
-            quant_scales[3],
-            quant_scales[4].view(torch.int32),
-            quant_scales[5],
-        ]
+        dyn_fast = integration.needs_dyn_fast(quant_info.expert_tier, topk_ids)
+        if not dyn_fast:
+            topk_ids, w13_weight, w2_weight, quant_scales = integration.route(
+                quant_info.expert_tier, topk_ids, w13_weight, w2_weight, quant_scales,
+                hidden=x if x_sf is None else None, topk_weights=topk_weights,
+            )
 
     policy_kwargs = {}
     policy_active = False
@@ -275,29 +300,125 @@ def _run_flashinfer_cutlass(
                         "tactic_rows_prefill": True,
                         "profile_ids": profile_ids,
                     }
+            elif (
+                _MOE_LOWM_TACTIC
+                and 1 <= x.shape[0] <= 64
+                and x.is_cuda
+                and _is_sm120(x.device)
+                and x.dtype == torch.bfloat16
+                and output_dtype == torch.bfloat16
+                and quant_info.expert_tier is None
+                and envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get()
+                and w13_weight.ndim == 3
+                and w2_weight.ndim == 3
+                and w13_weight.shape[0] == 512
+                and w13_weight.shape[1] == 1280
+                and w13_weight.shape[2] * w13_weight.element_size() == 1280
+                and w2_weight.shape[0] == 512
+                and w2_weight.shape[1] == 2560
+                and w2_weight.shape[2] * w2_weight.element_size() == 320
+                and topk_ids.shape[1] == 10
+                and quant_info.moe_tp_size == 1
+                and quant_info.moe_ep_size == 1
+                and not enable_alltoall
+            ):
+                # Cold-L2 SM120 sweep winner across M=4,8,16,32,64: [17, 57]
+                # (t2=57 uses fused-finalize epilogue, avoiding AutoTuner's
+                # non-fused t2=49 trap that adds 48x finalizeMoeRoutingKernel).
+                policy_kwargs = {"profile_ids": [17, 57]}
+                global _LOGGED_LOWM_TACTIC
+                if not _LOGGED_LOWM_TACTIC and not capturing:
+                    _LOGGED_LOWM_TACTIC = True
+                    logger.info(
+                        "[hb-normal-exact] MoE low-M fused-finalize tactic [17, 57] active (M=%d, mode=%s)",
+                        x.shape[0],
+                        mode_name,
+                    )
 
-    output = flashinfer_cutlass_fused_moe(
-        output=output,
-        input=x,
-        token_selected_experts=topk_ids.to(torch.int),
-        token_final_scales=topk_weights,
-        fc1_expert_weights=w13_weight,
-        fc2_expert_weights=w2_weight,
-        output_dtype=output_dtype,
-        input_sf=x_sf,
-        quant_scales=quant_scales,
-        ep_size=quant_info.moe_ep_size,
-        ep_rank=quant_info.moe_ep_rank,
-        tp_size=quant_info.moe_tp_size,
-        tp_rank=quant_info.moe_tp_rank,
-        tune_max_num_tokens=next_power_of_2(x.shape[0]),
-        activation_type=_activation_type(runner_config),
-        enable_alltoall=enable_alltoall,
-        use_fused_finalize=envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get(),
-        **({"vt_lens": vt_lens} if vt_lens is not None else {}),
-        **oea_prologue.call_kwargs(num_rows=x.shape[0]),
-        **policy_kwargs,
-    )[0]
+    dyn_workspace = None
+    if dyn_fast:
+        rt = quant_info.expert_tier.runtime
+        ws_key = (x.dtype, output_dtype, output_col, int(topk_ids.shape[1]), str(x.device))
+        ws_cache = getattr(rt, "_dyn_moe_workspaces", None)
+        if ws_cache is None:
+            ws_cache = {}
+            rt._dyn_moe_workspaces = ws_cache
+        dyn_workspace = ws_cache.get(ws_key)
+        if dyn_workspace is None and not torch.cuda.is_current_stream_capturing():
+            from flashinfer.fused_moe import cutlass_fused_moe_workspace_size
+
+            inter_size = (
+                int(w2_weight.shape[2]) * 2
+                if quant_info.quant_type == "fp4"
+                else int(w2_weight.shape[2])
+            )
+            w_dtype = torch.long if quant_info.quant_type == "fp4" else w13_weight.dtype
+            ws_bytes = cutlass_fused_moe_workspace_size(
+                max_num_tokens=max(128, int(x.shape[0])),
+                hidden_size=output_col,
+                intermediate_size=inter_size,
+                num_experts_total=512,
+                top_k=int(topk_ids.shape[1]),
+                x_dtype=x.dtype,
+                weight_dtype=w_dtype,
+                output_dtype=output_dtype,
+                activation_type=_activation_type(runner_config),
+                tp_size=quant_info.moe_tp_size,
+                tp_rank=quant_info.moe_tp_rank,
+                ep_size=quant_info.moe_ep_size,
+                ep_rank=quant_info.moe_ep_rank,
+                use_fused_finalize=envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get(),
+                device=x.device,
+            )
+            dyn_workspace = torch.empty(ws_bytes, dtype=torch.uint8, device=x.device)
+            ws_cache[ws_key] = dyn_workspace
+
+    def _invoke_cutlass_moe(ids_arg, w13_arg, w2_arg, scales_arg, warmup_throwaway=False):
+        if quant_info.quant_type == "fp4":
+            w13_arg = w13_arg.view(torch.long)
+            w2_arg = w2_arg.view(torch.long)
+            assert scales_arg is not None and len(scales_arg) == 6
+            scales_arg = [
+                scales_arg[0],
+                scales_arg[1].view(torch.int32),
+                scales_arg[2],
+                scales_arg[3],
+                scales_arg[4].view(torch.int32),
+                scales_arg[5],
+            ]
+        out_target = torch.empty_like(output) if warmup_throwaway else output
+        return flashinfer_cutlass_fused_moe(
+            output=out_target,
+            input=x,
+            token_selected_experts=ids_arg.to(torch.int),
+            token_final_scales=topk_weights,
+            fc1_expert_weights=w13_arg,
+            fc2_expert_weights=w2_arg,
+            output_dtype=output_dtype,
+            input_sf=x_sf,
+            quant_scales=scales_arg,
+            ep_size=quant_info.moe_ep_size,
+            ep_rank=quant_info.moe_ep_rank,
+            tp_size=quant_info.moe_tp_size,
+            tp_rank=quant_info.moe_tp_rank,
+            tune_max_num_tokens=next_power_of_2(x.shape[0]),
+            activation_type=_activation_type(runner_config),
+            enable_alltoall=enable_alltoall,
+            use_fused_finalize=envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get(),
+            **({"workspace_buffer": dyn_workspace} if dyn_workspace is not None else {}),
+            **({"vt_lens": vt_lens} if vt_lens is not None else {}),
+            **oea_prologue.call_kwargs(num_rows=x.shape[0]),
+            **policy_kwargs,
+        )[0]
+
+    if dyn_fast:
+        integration.run_dyn_fast(
+            quant_info.expert_tier, topk_ids, w13_weight, w2_weight, quant_scales,
+            _invoke_cutlass_moe,
+            hidden=x if x_sf is None else None, topk_weights=topk_weights,
+        )
+    else:
+        output = _invoke_cutlass_moe(topk_ids, w13_weight, w2_weight, quant_scales)
 
     if policy_active:
         tactic_rows_policy.record_forward(mode_name, x.shape[0], capturing=capturing)

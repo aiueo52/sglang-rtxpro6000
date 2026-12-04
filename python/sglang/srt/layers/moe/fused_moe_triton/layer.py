@@ -6,6 +6,7 @@
 
 import logging
 import os
+import sys
 from enum import Enum
 from functools import cached_property
 from typing import Dict, List, Optional, Tuple
@@ -32,16 +33,8 @@ from sglang.srt.layers.moe import (
     get_moe_a2a_backend,
     get_moe_runner_backend,
 )
-from sglang.srt.layers.moe.kt_ep_wrapper import (
-    KTEPWrapperMethod,
-    create_kt_config_from_server_args,
-)
 from sglang.srt.layers.moe.token_dispatcher import CombineInput, DispatchOutput
-from sglang.srt.layers.moe.token_dispatcher.ascend_tp import (
-    AscendTPDispatcher,
-)
 from sglang.srt.layers.moe.token_dispatcher.base import BaseDispatcher
-from sglang.srt.layers.moe.token_dispatcher.flashinfer import FlashinferDispatcher
 from sglang.srt.layers.moe.token_dispatcher.standard import (
     StandardDispatcher,
 )
@@ -61,13 +54,18 @@ from sglang.srt.layers.quantization.base_config import (
     FusedMoEMethodBase,
     QuantizationConfig,
 )
-from sglang.srt.layers.quantization.compressed_tensors.schemes import (
-    CompressedTensorsMxInt4MoE,
-)
 from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
 from sglang.srt.layers.quantization.fp8_utils import quantize_block_fp8_weight_to_mxfp4
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptNvFp4FusedMoEMethod
 from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
+
+
+def _is_loaded_cls(obj, mod_name: str, cls_name: str) -> bool:
+    mod = sys.modules.get(mod_name)
+    if mod is None:
+        return False
+    cls = getattr(mod, cls_name, None)
+    return cls is not None and isinstance(obj, cls)
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     get_tc_piecewise_forward_context,
     is_in_tc_piecewise_cuda_graph,
@@ -147,6 +145,8 @@ def _get_deepep_comm_group(a2a_backend):
 def create_moe_dispatcher(moe_runner_config: MoeRunnerConfig) -> BaseDispatcher:
     a2a_backend = get_moe_a2a_backend()
     if a2a_backend.is_none() and is_npu():
+        from sglang.srt.layers.moe.token_dispatcher.ascend_tp import AscendTPDispatcher
+
         return AscendTPDispatcher(moe_runner_config)
     elif (
         a2a_backend.is_none()
@@ -177,6 +177,10 @@ def create_moe_dispatcher(moe_runner_config: MoeRunnerConfig) -> BaseDispatcher:
             return_recv_hook=True,
         )
     elif a2a_backend.is_flashinfer():
+        from sglang.srt.layers.moe.token_dispatcher.flashinfer import (
+            FlashinferDispatcher,
+        )
+
         return FlashinferDispatcher(
             group=get_tp_group().device_group,
             router_topk=moe_runner_config.top_k,
@@ -377,7 +381,14 @@ class FusedMoE(torch.nn.Module):
 
         self.quant_method: Optional[FusedMoEMethodBase] = None
         server_args = get_server_args()
-        kt_config = create_kt_config_from_server_args(server_args, layer_id)
+        kt_config = None
+        if getattr(server_args, "kt_weight_path", None) is not None:
+            from sglang.srt.layers.moe.kt_ep_wrapper import (
+                KTEPWrapperMethod,
+                create_kt_config_from_server_args,
+            )
+
+            kt_config = create_kt_config_from_server_args(server_args, layer_id)
         if kt_config is not None:
             if quant_config is not None:
                 gpu_method = quant_config.get_quant_method(self, prefix)
@@ -1018,9 +1029,10 @@ class FusedMoE(torch.nn.Module):
             if expert_id < 0 or expert_id >= self.num_local_experts:
                 return
 
-        if isinstance(
+        if _is_loaded_cls(
             self.quant_method,
-            KTEPWrapperMethod,
+            "sglang.srt.layers.moe.kt_ep_wrapper",
+            "KTEPWrapperMethod",
         ):
             if self.quant_method.num_gpu_experts != -1:
                 if expert_id >= self.quant_method.num_gpu_experts:
@@ -1154,7 +1166,11 @@ class FusedMoE(torch.nn.Module):
             isinstance(method, ModelOptNvFp4FusedMoEMethod)
             or isinstance(method, Fp8MoEMethod)
             or isinstance(method, UnquantizedFusedMoEMethod)
-            or isinstance(method, CompressedTensorsMxInt4MoE)
+            or _is_loaded_cls(
+                method,
+                "sglang.srt.layers.quantization.compressed_tensors.schemes",
+                "CompressedTensorsMxInt4MoE",
+            )
         ):
             shard_id = {"w1": "w3", "w3": "w1", "w2": "w2"}[shard_id]
 
@@ -1350,7 +1366,9 @@ class FusedMoE(torch.nn.Module):
         # Mirror _weight_loader_impl: the trtllm bf16 prep reshapes expert weights
         # into block layout; hot weight updates must restore canonical shapes first.
         method = self.quant_method
-        if isinstance(method, KTEPWrapperMethod):
+        if _is_loaded_cls(
+            method, "sglang.srt.layers.moe.kt_ep_wrapper", "KTEPWrapperMethod"
+        ):
             method = method.gpu_method
         if isinstance(method, UnquantizedFusedMoEMethod):
             method.maybe_restore_flashinfer_trtllm_bf16_weight_shape_for_load(

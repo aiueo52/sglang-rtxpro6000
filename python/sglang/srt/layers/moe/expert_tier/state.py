@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 aiueo52 and contributors
 """Preallocated layer state and destination tensors; no SGLang dependency."""
 import torch
 from .reference import SlotReference
@@ -10,20 +11,25 @@ SLOT_BYTES = 2764800
 
 class TierState:
     def __init__(self, k=205, hot=(), g1=None, g2=None, device='cpu', *,
-                 policy='lru', half=256, inc=16, skip_empty=False):
+                 policy='lru', half=256, inc=16, skip_empty=False, frac=.75):
         g1 = torch.zeros(512,dtype=torch.float32,device=device) if g1 is None else g1
         g2 = torch.zeros(512,dtype=torch.float32,device=device) if g2 is None else g2
-        ref = SlotReference(k,hot,policy=policy,half=half,inc=inc)
+        ref = SlotReference(k,hot,policy=policy,half=half,inc=inc,frac=frac)
         self.k = k
         self.policy, self.half, self.inc = policy, half, inc
         if policy == 'lfu':
             self.count = torch.zeros(512,dtype=torch.int32,device=device)
+        if policy == 'slru':
+            self.kp = ref.kp
+            self.seg = torch.tensor(ref.seg, device=device)
         self.sync = torch.zeros(2,dtype=torch.int32,device=device)
         self.g1_alphas, self.g2_alphas = g1, g2
         for name in ('slot_of','expert_of','key','stats'):
             setattr(self,name,torch.tensor(getattr(ref,name),device=device))
         self.step = torch.zeros(1,dtype=torch.int64,device=device)
         self.overflow = torch.zeros(1,dtype=torch.int32,device=device)
+        self.did_overflow = torch.zeros((),dtype=torch.bool,device=device)
+        self.not_overflow = torch.ones((),dtype=torch.bool,device=device)
         self.copy_list = torch.empty((k,2),dtype=torch.int32,device=device)
         self.n_copy = torch.zeros(1,dtype=torch.int32,device=device)
         if skip_empty:

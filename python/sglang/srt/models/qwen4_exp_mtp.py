@@ -36,6 +36,7 @@ _PB_TRIM3 = os.environ.get("HBMTP_PB_TRIM3", "0") == "1"
 # Route the MTP entry projections through the tuned skinny BF16 GEMV at
 # decode sizes (SGLANG_MTP_FC_GEMV=1).
 _MTP_FC_GEMV = os.environ.get("SGLANG_MTP_FC_GEMV", "0") == "1"
+_HB_1K_MTP_FC_MODE = os.environ.get("HB_1K_MTP_FC_MODE", "").strip().lower()
 
 
 def _embed_table_enabled() -> bool:
@@ -163,6 +164,7 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         # [vocab, hidden] fc_embedding(pre_fc_norm_embedding(embed_tokens(id))),
         # built once the embedding table is in place (SGLANG_MTP_EMBED_TABLE=1).
         self.fc_embed_table = None
+        self._hb_fc_hidden_quant = None
 
         self.skip_vocab_weights = _draft_vocab_weights_are_shared()
         model_cls = _Qwen4ExpDraftModel if self.skip_vocab_weights else Qwen4ExpModel
@@ -213,6 +215,7 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         result = super().load_weights(weights, is_mtp)
         # Standalone load: embed_tokens is final here (no `set_embed_and_head`).
         self._build_fc_embed_table()
+        self._maybe_quantize_fc_hidden()
         return result
 
     def _init_pre_fc_norms(self, config: PretrainedConfig) -> None:
@@ -543,9 +546,40 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
             out = out.view(*ids.shape, table.shape[1])
         return out
 
+    @torch.no_grad()
+    def _maybe_quantize_fc_hidden(self) -> None:
+        if _HB_1K_MTP_FC_MODE not in ("nvfp4_diag", "fp8"):
+            return
+        if self._hb_fc_hidden_quant is not None or not hasattr(self, "fc_hidden"):
+            return
+        if self.fc_hidden.bias is not None or self.hidden_size % 256 != 0:
+            return
+        w = self.fc_hidden.weight.data
+        if not (w.is_cuda and w.dtype == torch.bfloat16 and w.shape == (self.hidden_size, self.hidden_size)):
+            return
+        from sglang.srt.layers.quantization.hb_1k_kernels import (
+            quantize_fc_hidden_diag_nvfp4,
+            quantize_fc_hidden_fp8,
+        )
+        from sglang.srt.layers.quantization.w8a16_gemv import prealloc
+
+        prealloc(w.device)
+        if _HB_1K_MTP_FC_MODE == "nvfp4_diag":
+            wq, bs, gs, diag = quantize_fc_hidden_diag_nvfp4(w)
+            self._hb_fc_hidden_quant = ("nvfp4_diag", wq, bs, gs, diag)
+        else:
+            w_fp8, s_fp8 = quantize_fc_hidden_fp8(w)
+            self._hb_fc_hidden_quant = ("fp8", w_fp8, s_fp8)
+        logger.info(
+            "[hb-1k-kernel] MTP fc_hidden fused active (mode=%s, shape=%s)",
+            _HB_1K_MTP_FC_MODE,
+            tuple(w.shape),
+        )
+
     def set_embed_and_head(self, embed, head):
         super().set_embed_and_head(embed, head)
         self._build_fc_embed_table()
+        self._maybe_quantize_fc_hidden()
 
     def _npu_quant_context(self):
         exit_stack = ExitStack()
@@ -624,16 +658,49 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
             forward_batch._pb_qsa_copies = deferred_copies
         try:
             with self._npu_quant_context():
-                embed_proj = self._table_embed_proj(input_ids, forward_batch, input_embeds)
-                if embed_proj is None:
-                    input_embeds = self._prepare_input_embeds(
+                hidden_states = forward_batch.spec_info.hidden_states
+                if (
+                    self._hb_fc_hidden_quant is not None
+                    and self.fc_embed_table is not None
+                    and input_embeds is None
+                    and forward_batch.mm_input_embeds is None
+                    and not forward_batch.forward_mode.is_idle()
+                    and hidden_states.dim() == 2
+                    and input_ids.numel() == hidden_states.shape[0]
+                    and hidden_states.shape[0] * self.hc_count <= 16
+                    and hidden_states.dtype == torch.bfloat16
+                    and hidden_states.is_cuda
+                    and hidden_states.shape[1] == self.hc_count * self.hidden_size
+                ):
+                    from sglang.srt.layers.quantization.hb_1k_kernels import (
+                        mtp_fc_hidden_fused,
+                    )
+
+                    orig_shape = hidden_states.shape
+                    normed_h = self.pre_fc_norm_hidden(hidden_states)
+                    rows = normed_h.view(-1, self.hidden_size).contiguous()
+                    ids_1d = input_ids.reshape(-1)
+                    if ids_1d.dtype not in (torch.int32, torch.int64):
+                        ids_1d = ids_1d.long()
+                    hidden_states = mtp_fc_hidden_fused(
+                        rows,
+                        ids_1d,
+                        self.fc_embed_table,
+                        self.hc_count,
+                        self._hb_fc_hidden_quant,
+                    ).view(orig_shape)
+                else:
+                    embed_proj = self._table_embed_proj(
                         input_ids, forward_batch, input_embeds
                     )
-                hidden_states = forward_batch.spec_info.hidden_states
-                if not forward_batch.forward_mode.is_idle():
-                    hidden_states = self._mtp_input_fusion(
-                        input_embeds, hidden_states, embed_proj
-                    )
+                    if embed_proj is None:
+                        input_embeds = self._prepare_input_embeds(
+                            input_ids, forward_batch, input_embeds
+                        )
+                    if not forward_batch.forward_mode.is_idle():
+                        hidden_states = self._mtp_input_fusion(
+                            input_embeds, hidden_states, embed_proj
+                        )
 
                 with get_global_expert_distribution_recorder().disable_this_region():
                     model_output = self.model(
