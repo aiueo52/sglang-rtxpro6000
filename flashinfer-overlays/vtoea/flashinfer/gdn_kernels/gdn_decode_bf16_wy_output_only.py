@@ -2362,6 +2362,8 @@ def gated_delta_rule_mtp(
     ]
 
     if cache_key not in _CACHE:
+        from . import gdn_aot_cache as _gdn_aot
+
         kernel = GdnDecodeKernel(
             disable_state_update=True,
             min_blocks_per_mp=mbp,
@@ -2371,10 +2373,31 @@ def gated_delta_rule_mtp(
             ab_native=_ab_native_flag,
         )
         options = _compile_options(device)
-        _CACHE[cache_key] = (
-            cute.compile[options](kernel, *args)
-            if options
-            else cute.compile(kernel, *args)
+        dyn_mark = "static" if _qkv_rs > 0 else "dyn0"
+        _CACHE[cache_key] = _gdn_aot.compile_or_load_dsl_object(
+            site="gdn_decode_wy_output_only",
+            kernel=kernel,
+            cache_key=cache_key,
+            tensors=[
+                ("q", dyn_mark, q),
+                ("k", dyn_mark, k),
+                ("v", dyn_mark, v),
+                ("a", dyn_mark, a),
+                ("b", dyn_mark, b),
+                ("A_log", "static", A_log),
+                ("dt_bias", "static", dt_bias),
+                ("h0", dyn_mark, h0),
+                ("initial_state_indices", dyn_mark, initial_state_indices),
+                ("out16", dyn_mark, out16),
+            ],
+            scalars=(scale, HV, V_dim, H),
+            stream=stream,
+            options=options,
+            compile_fn=lambda: (
+                cute.compile[options](kernel, *args)
+                if options
+                else cute.compile(kernel, *args)
+            ),
         )
     _CACHE[cache_key](*args)
 

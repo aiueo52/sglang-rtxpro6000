@@ -17,6 +17,7 @@ limitations under the License.
 
 import functools
 import math
+import os
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -296,10 +297,34 @@ def convert_to_block_layout(input_tensor: torch.Tensor, blockK: int) -> torch.Te
     return input_tensor.view(M, K // blockK, blockK).permute(1, 0, 2).contiguous()
 
 
+def _tactic_rows_policy():
+    if os.environ.get("SGLANG_TACTIC_ROWS", "0") == "0":
+        return None
+    from . import tactic_rows_policy
+
+    tactic_rows_policy.policy_enabled()  # Reject invalid switch/configuration.
+    return tactic_rows_policy
+
+
 @functools.cache
 def get_cutlass_fused_moe_module(backend: str = "100", use_fast_build: bool = False):
     if backend in ("120", "121"):
-        module = gen_cutlass_fused_moe_sm120_module(use_fast_build).build_and_load()
+        spec = gen_cutlass_fused_moe_sm120_module(use_fast_build)
+        tactic_rows_policy = _tactic_rows_policy()
+        if tactic_rows_policy is not None:
+            library = spec.get_library_path().resolve()
+            tactic_rows_policy.verify_runtime(
+                library,
+                sm=torch.cuda.get_device_capability(),
+                device_name=torch.cuda.get_device_name(),
+                torch_version=torch.__version__,
+                cuda_version=torch.version.cuda,
+                capturing=torch.cuda.is_current_stream_capturing(),
+            )
+            # Exact, authenticated artifact only: no compiler/loader fallback.
+            module = spec.load(library)
+        else:
+            module = spec.build_and_load()
     elif backend == "103":
         module = gen_cutlass_fused_moe_sm103_module(use_fast_build).build_and_load()
     elif backend in ("100", "107", "110"):
@@ -555,11 +580,27 @@ def get_cutlass_fused_moe_module(backend: str = "100", use_fast_build: bool = Fa
         vt_lens: Optional[torch.Tensor] = None,
         oea_k0: Optional[torch.Tensor] = None,
         oea_stats: Optional[torch.Tensor] = None,
+        tactic_rows_prefill: bool = False,
     ) -> List[torch.Tensor]:
         if enable_pdl is None:
             enable_pdl = device_support_pdl(input.device)
-        tuner = AutoTuner.get()
-        MoERunner.refine_tuning_config(tune_max_num_tokens)
+        tactic_rows_policy = _tactic_rows_policy()
+        policy_active = tactic_rows_policy is not None
+        capturing = torch.cuda.is_current_stream_capturing() if policy_active else False
+        if not policy_active:
+            # The original tree ignores profile_ids. TR=0 preserves that contract.
+            profile_ids = None
+            tactic_rows_prefill = False
+        elif tactic_rows_prefill:
+            profile_ids = tactic_rows_policy.approved_profile_ids(
+                locals(), capturing=capturing
+            )
+            tactic_rows_prefill = profile_ids is not None
+        if profile_ids is None:
+            tuner = AutoTuner.get()
+            if capturing and tuner.is_tuning_mode:
+                raise RuntimeError("MoE autotuning is forbidden during CUDA graph capture")
+            MoERunner.refine_tuning_config(tune_max_num_tokens)
 
         # allocate workspace for profiling
         moe_runner = MoERunner(
@@ -584,37 +625,40 @@ def get_cutlass_fused_moe_module(backend: str = "100", use_fast_build: bool = Fa
             use_fused_finalize=use_fused_finalize,
         )
 
-        # Limit tactics to GEMM1 during tuning
-        moe_runner.gemm_idx_for_tuning = 1
-        _, gemm_tactic_1 = tuner.choose_one(
-            "trtllm::fused_moe::gemm1",
-            [moe_runner],
-            MoERunner.tuning_config,
-            [
-                input,
-                fc1_expert_weights,
-                fc1_expert_biases,
-                fc2_expert_weights,
-                fc2_expert_biases,
-            ],
-            gemm_idx=1,
+        fixed_ids = (
+            tactic_rows_policy.validate_profile_ids(
+                moe_runner.fused_moe_runner, profile_ids,
+                capturing=capturing, allow_default=not tactic_rows_prefill,
+                expected_counts=(
+                    tactic_rows_policy.load_policy(capturing=capturing)["tactic_counts"]
+                    if tactic_rows_prefill else None
+                ),
+                warmup_key=(input.shape[0], str(input.device)) if tactic_rows_prefill else None,
+            )
+            if profile_ids is not None else (-1, -1)
         )
+        if profile_ids is not None and -1 in fixed_ids:
+            tuner = AutoTuner.get()
+            if capturing and tuner.is_tuning_mode:
+                raise RuntimeError("MoE autotuning is forbidden during CUDA graph capture")
+            MoERunner.refine_tuning_config(tune_max_num_tokens)
 
-        # Limit tactics to GEMM2 during tuning
-        moe_runner.gemm_idx_for_tuning = 2
-        _, gemm_tactic_2 = tuner.choose_one(
-            "trtllm::fused_moe::gemm2",
-            [moe_runner],
-            MoERunner.tuning_config,
-            [
-                input,
-                fc1_expert_weights,
-                fc1_expert_biases,
-                fc2_expert_weights,
-                fc2_expert_biases,
-            ],
-            gemm_idx=2,
-        )
+        selected_ids = []
+        for stage, fixed_id in enumerate(fixed_ids, 1):
+            if fixed_id != -1:
+                selected_ids.append(fixed_id)
+                continue
+            moe_runner.gemm_idx_for_tuning = stage
+            _, tactic = tuner.choose_one(
+                f"trtllm::fused_moe::gemm{stage}",
+                [moe_runner],
+                MoERunner.tuning_config,
+                [input, fc1_expert_weights, fc1_expert_biases,
+                 fc2_expert_weights, fc2_expert_biases],
+                gemm_idx=stage,
+            )
+            selected_ids.append(tactic)
+        gemm_tactic_1, gemm_tactic_2 = selected_ids
 
         if vt_lens is not None:
             if min_latency_mode:
@@ -730,6 +774,7 @@ def get_cutlass_fused_moe_module(backend: str = "100", use_fast_build: bool = Fa
         vt_lens: Optional[torch.Tensor] = None,
         oea_k0: Optional[torch.Tensor] = None,
         oea_stats: Optional[torch.Tensor] = None,
+        tactic_rows_prefill: bool = False,
     ) -> List[torch.Tensor]:
         seq_len = input.shape[0]
         hidden_size = fc2_expert_weights.shape[1]
@@ -967,6 +1012,7 @@ def cutlass_fused_moe(
     vt_lens: Optional[torch.Tensor] = None,
     oea_k0: Optional[torch.Tensor] = None,
     oea_stats: Optional[torch.Tensor] = None,
+    tactic_rows_prefill: bool = False,
 ) -> torch.Tensor:
     """Compute a Mixture of Experts (MoE) layer using CUTLASS backend.
 
@@ -1105,6 +1151,11 @@ def cutlass_fused_moe(
     profile_ids : Optional[List[int]]
         Optional ``[gemm1_profile, gemm2_profile]`` override. Both values are absolute indices in
         the runner's combined tactic list; ``-1`` keeps the default tactic for that GEMM.
+        Explicit IDs bypass AutoTuner and are stage/occupancy validated before capture.
+
+    tactic_rows_prefill : bool
+        Internal server phase gate for the edition-authenticated N policy.
+        False leaves decode/verify outside that policy; no singleton cache mutation.
 
     workspace_buffer : Optional[torch.Tensor]
         Pre-allocated scratch buffer reused across calls to eliminate per-call workspace
@@ -1230,6 +1281,7 @@ def cutlass_fused_moe(
             use_fused_finalize=use_fused_finalize,
             profile_ids=profile_ids,
             workspace_buffer=workspace_buffer,
+            **({"tactic_rows_prefill": True} if tactic_rows_prefill else {}),
             **({"vt_lens": vt_lens} if vt_lens is not None else {}),
             oea_k0=oea_k0,
             oea_stats=oea_stats,

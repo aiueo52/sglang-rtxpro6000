@@ -284,7 +284,10 @@ def gdn_decode_bf16state_mtp_ilp4_kernel(
             ) // num_groups
             for pass_idx in cutlass.range_constexpr(num_precompute_passes):
                 i_t_pre = pass_idx * num_groups + group_idx
-                if i_t_pre < T:
+                if i_t_pre < T and (
+                    not cutlass.const_expr(per_request_accepted_steps and disable_output)
+                    or i_t_pre <= my_accepted_step
+                ):
                     # Q-side work is dead in state-only mode (disable_output=True):
                     # Q is consumed only by `o = h_new @ q` per token, which is
                     # gated off in the main loop. Skip Q LDG, F32 conv, l2norm
@@ -1105,7 +1108,10 @@ def gdn_wide_vec_kernel(
             do_q_pass: cutlass.Constexpr[bool] = (not disable_output) and (
                 not all_recovery_pass
             )
-            if i_t_pre < T:
+            if i_t_pre < T and (
+                not cutlass.const_expr(per_request_accepted_steps and disable_output)
+                or i_t_pre <= my_accepted_step
+            ):
                 # Q-side work is dead in state-only mode (disable_output=True).
                 # In wide_vec the kq_partial path also writes to sGB[..., 2] but
                 # is never read by the main loop — gated off too (dead in all

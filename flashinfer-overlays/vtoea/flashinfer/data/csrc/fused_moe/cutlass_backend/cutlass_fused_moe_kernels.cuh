@@ -1742,10 +1742,15 @@ __global__ void fusedBuildExpertMapsSortFirstTokenAndStridesKernel(
     for (int i = 0; i < EXPERTS_PER_TOKEN; i++) {
       local_w[i] = is_active_token ? prune_scales[token * EXPERTS_PER_TOKEN + i] : 0.f;
     }
-    // oea-sd: oea_k0 = {k0, min_rows}.  OEA runs only when at least min_rows rows take part:
-    // the VT live rows 0..L when vt_lens is set, every row otherwise (active_rows == num_tokens).
-    int const k0 = oea_k0 ? oea_k0[0] : 0;
-    int const oea_min_rows = oea_k0 ? oea_k0[1] : 0;
+    // hb-c1-dynk: backward-compatible packing in oea_k0 = int32[2]:
+    //   word0 = k0 | (theta_q14 << 16)       [theta_q14 == 0 -> exact legacy OEA]
+    //   word1 = min_rows | (min_cnt << 16)   [min_cnt == 0   -> default 2]
+    int const word0 = oea_k0 ? oea_k0[0] : 0;
+    int const word1 = oea_k0 ? oea_k0[1] : 0;
+    int const k0 = word0 & 0xFFFF;
+    int const theta_q14 = (word0 >> 16) & 0xFFFF;
+    int const oea_min_rows = word1 & 0xFFFF;
+    int const cons_min_cnt = ((word1 >> 16) & 0xFFFF) > 0 ? ((word1 >> 16) & 0xFFFF) : 2;
     bool const oea_applied =
         k0 > 0 && k0 < EXPERTS_PER_TOKEN && active_rows >= static_cast<int64_t>(oea_min_rows);
     unsigned valid_mask = 0u;
@@ -1754,7 +1759,8 @@ __global__ void fusedBuildExpertMapsSortFirstTokenAndStridesKernel(
       if (local_token_selected_experts[i] < num_experts_per_node) valid_mask |= 1u << i;
     }
     if (oea_applied) {
-      for (int e = threadIdx.x; e < num_experts_per_node; e += BLOCK_SIZE) shared_offsets[e] = 0;
+      unsigned int* const u_offsets = reinterpret_cast<unsigned int*>(shared_offsets);
+      for (int e = threadIdx.x; e < num_experts_per_node; e += BLOCK_SIZE) u_offsets[e] = 0u;
       __syncthreads();
 #pragma unroll
       for (int i = 0; i < EXPERTS_PER_TOKEN; ++i) {
@@ -1765,18 +1771,37 @@ __global__ void fusedBuildExpertMapsSortFirstTokenAndStridesKernel(
             rank += (valid_mask & (1u << j)) &&
                     (local_w[j] > local_w[i] || (local_w[j] == local_w[i] && j < i));
           }
-          if (rank < k0) atomicExch(&shared_offsets[local_token_selected_experts[i]], 1);
+          int const key = local_token_selected_experts[i];
+          if (theta_q14 > 0) {
+            float const wc = fminf(fmaxf(local_w[i], 0.f), 1.f);
+            unsigned int const w_q14 = static_cast<unsigned int>(wc * 16384.f + 0.5f);
+            atomicAdd(&u_offsets[key], (1u << 20) | w_q14);
+            if (rank < k0) atomicOr(&u_offsets[key], 0x80000000u);
+          } else if (rank < k0) {
+            atomicExch(&shared_offsets[key], 1);
+          }
         }
       }
       __syncthreads();
-      // Write-back cannot change U: dropped routes are never base and every base route
-      // in the same row outranks them. Their -1 ids or zero weights leave base ranks and keys unchanged.
+      // Write-back idempotency: dropped routes are neither in U_base (rank < k0) nor in
+      // consensus (all routes to a consensus-promoted expert stay intact), so other blocks
+      // observing (-1, 0) write-backs derive the exact same kept expert set.
 #pragma unroll
       for (int i = 0; i < EXPERTS_PER_TOKEN; ++i) {
         int const key = local_token_selected_experts[i];
-        if (key < num_experts_per_node && shared_offsets[key] == 0) {
-          prune_mask |= 1u << i;
-          local_token_selected_experts[i] = num_experts_per_node;
+        if (key < num_experts_per_node) {
+          unsigned int const ent = u_offsets[key];
+          bool const kept =
+              theta_q14 > 0
+                  ? (((ent & 0x80000000u) != 0u) ||
+                     (active_rows >= cons_min_cnt &&
+                      static_cast<int>((ent >> 20) & 0x7FFu) >= cons_min_cnt &&
+                      static_cast<int>(ent & 0xFFFFFu) >= theta_q14))
+                  : (ent != 0u);
+          if (!kept) {
+            prune_mask |= 1u << i;
+            local_token_selected_experts[i] = num_experts_per_node;
+          }
         }
       }
       __syncthreads();

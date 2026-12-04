@@ -17,6 +17,7 @@ limitations under the License.
 
 import functools
 import math
+import os
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -82,7 +83,6 @@ from ..utils import (
     register_custom_op,
     register_fake_op,
 )
-from . import tactic_rows_policy
 from .utils import (
     get_hybrid_num_tokens_buckets,
     make_hybrid_bucket_mapper,
@@ -297,13 +297,24 @@ def convert_to_block_layout(input_tensor: torch.Tensor, blockK: int) -> torch.Te
     return input_tensor.view(M, K // blockK, blockK).permute(1, 0, 2).contiguous()
 
 
+def _tactic_rows_policy():
+    if os.environ.get("SGLANG_TACTIC_ROWS", "0") == "0":
+        return None
+    from . import tactic_rows_policy
+
+    tactic_rows_policy.policy_enabled()  # Reject invalid switch/configuration.
+    return tactic_rows_policy
+
+
 @functools.cache
 def get_cutlass_fused_moe_module(backend: str = "100", use_fast_build: bool = False):
     if backend in ("120", "121"):
         spec = gen_cutlass_fused_moe_sm120_module(use_fast_build)
-        if tactic_rows_policy.policy_enabled():
+        tactic_rows_policy = _tactic_rows_policy()
+        if tactic_rows_policy is not None:
+            library = spec.get_library_path().resolve()
             tactic_rows_policy.verify_runtime(
-                spec.get_library_path(),
+                library,
                 sm=torch.cuda.get_device_capability(),
                 device_name=torch.cuda.get_device_name(),
                 torch_version=torch.__version__,
@@ -311,7 +322,7 @@ def get_cutlass_fused_moe_module(backend: str = "100", use_fast_build: bool = Fa
                 capturing=torch.cuda.is_current_stream_capturing(),
             )
             # Exact, authenticated artifact only: no compiler/loader fallback.
-            module = spec.load(spec.get_library_path())
+            module = spec.load(library)
         else:
             module = spec.build_and_load()
     elif backend == "103":
@@ -570,7 +581,8 @@ def get_cutlass_fused_moe_module(backend: str = "100", use_fast_build: bool = Fa
     ) -> List[torch.Tensor]:
         if enable_pdl is None:
             enable_pdl = device_support_pdl(input.device)
-        policy_active = tactic_rows_policy.policy_enabled()
+        tactic_rows_policy = _tactic_rows_policy()
+        policy_active = tactic_rows_policy is not None
         capturing = torch.cuda.is_current_stream_capturing() if policy_active else False
         if not policy_active:
             # The original tree ignores profile_ids. TR=0 preserves that contract.

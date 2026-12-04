@@ -246,3 +246,134 @@ def compile_or_load(
                 f"export {perf_counter() - export_start:.3f}s)"
             )
     return compiled
+
+
+def _load_dsl_symbol(path, symbol):
+    from cutlass.runtime import load_module
+
+    module = load_module(path, enable_tvm_ffi=False)
+    return module, getattr(module, symbol)
+
+
+def _store_dsl_object(directory, path, symbol, compiled):
+    import tempfile
+
+    data = compiled.dump_to_object(symbol)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    fd, temp = tempfile.mkstemp(dir=directory, suffix=".o")
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+        _load_dsl_symbol(temp, symbol)
+        os.chmod(temp, 0o600)
+        os.replace(temp, path)
+    except Exception:
+        try:
+            os.unlink(temp)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def _stable_option_key(option):
+    if hasattr(option, "value"):
+        val_repr = repr(option.value)
+        if " at 0x" in val_repr:
+            raise ValueError(f"unstable compile option value: {val_repr}")
+        return (type(option).__module__, type(option).__qualname__, val_repr)
+    opt_repr = repr(option)
+    if " at 0x" in opt_repr:
+        raise ValueError(f"unstable compile option: {opt_repr}")
+    return opt_repr
+
+
+def compile_or_load_dsl_object(
+    *, site, kernel, cache_key, tensors, scalars, options, compile_fn, stream=None
+):
+    """Load or compile/store a non-TVM-FFI CuTe DSL object (dump_to_object)."""
+    if os.environ.get("SGLANG_GDN_AOT") != "1":
+        return compile_fn()
+    root = os.environ.get("CUTE_DSL_CACHE_DIR")
+    if not root:
+        return compile_fn()
+
+    import hashlib
+    import stat
+    from time import perf_counter
+
+    try:
+        key_parts = tuple(repr(part) for part in cache_key)
+        if any(" at 0x" in part for part in key_parts):
+            raise ValueError("unstable in-memory cache key")
+        architecture = _device_fingerprint(tensors)
+        kernel_cls = kernel if isinstance(kernel, type) else type(kernel)
+        if isinstance(options, (tuple, list)):
+            options_key = tuple(_stable_option_key(o) for o in options)
+        elif options is None:
+            options_key = None
+        else:
+            options_key = _stable_option_key(options)
+        fields = (
+            "gdn-aot-dsl-v1",
+            site,
+            kernel_cls.__module__,
+            kernel_cls.__qualname__,
+            _environment_fingerprint(),
+            architecture,
+            key_parts,
+            tuple(
+                (
+                    label,
+                    mark,
+                    str(tensor.dtype),
+                    tuple(tensor.shape) if mark == "static" else tuple(tensor.shape[1:]),
+                    tuple(tensor.stride()) if mark == "static" else tuple(tensor.stride()[1:]),
+                    tensor.device.type,
+                )
+                for label, mark, tensor in tensors
+            ),
+            tuple(type(value).__name__ for value in scalars),
+            type(stream).__name__ if stream is not None else None,
+            options_key,
+        )
+        digest = hashlib.sha256(repr(fields).encode("utf-8")).hexdigest()
+        directory = os.path.join(root, "gdn_aot")
+        path = os.path.join(directory, "wy-" + digest + ".o")
+    except Exception as error:
+        _log(f"{site}: fallback ({_reason(error)})")
+        return compile_fn()
+
+    symbol = "gdn_wy_" + digest[:24]
+    label = f"{site} {digest[:12]}"
+    start = perf_counter()
+    load_failed = False
+    try:
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("cached object is not a regular file")
+            module, function = _load_dsl_symbol(path, symbol)
+            _loaded_modules[digest] = module
+            _log(f"{label}: hit (load {perf_counter() - start:.3f}s)")
+            return function
+    except Exception as error:
+        load_failed = True
+        _log(f"{site}: fallback ({_reason(error)})")
+
+    start = perf_counter()
+    compiled = compile_fn()
+    export_start = perf_counter()
+    try:
+        _store_dsl_object(directory, path, symbol, compiled)
+    except Exception as error:
+        _log(f"{label}: miss, not stored ({_reason(error)})")
+    else:
+        if not load_failed:
+            _log(
+                f"{label}: miss, stored (compile {export_start - start:.3f}s, "
+                f"export {perf_counter() - export_start:.3f}s)"
+            )
+    return compiled

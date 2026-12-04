@@ -86,7 +86,8 @@ def load_policy(*, capturing=False):
     if not policy_enabled():
         raise PolicyError("tactic_rows is disabled")
     edition = os.environ.get("FLASH_NEXT_EDITION")
-    if edition is not None and edition != EDITION:
+    mapped_edition = {"super": "normal", "hyper": "hyperpro"}.get(edition, edition)
+    if mapped_edition is not None and mapped_edition != EDITION:
         raise PolicyError("server edition differs from imported FlashInfer variant")
     with _LOCK:
         if _POLICY is not None:
@@ -111,7 +112,7 @@ def load_policy(*, capturing=False):
                 or set(policy) != {"schema", "edition", "category", "approval", "runtime", "tactic_counts", "buckets"}
                 or type(policy["schema"]) is not int or policy["schema"] != 1
                 or policy["edition"] != EDITION
-                or policy["category"] != "N" or policy["approval"] not in ("trial", "owner")
+                or policy["category"] != "N" or policy["approval"] not in ("rnd-trial", "trial", "owner")
                 or not isinstance(policy["tactic_counts"], list) or len(policy["tactic_counts"]) != 2
                 or any(type(n) is not int or n <= 0 for n in policy["tactic_counts"])
                 or not isinstance(policy["runtime"], dict)
