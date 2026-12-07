@@ -348,6 +348,26 @@ class Qwen2MoeMLP(nn.Module):
         if fused is not None:
             out, _ = self.down_proj(fused)
             return out
+        if (
+            not self._enable_silu_fp4_quant_fusion
+            and getattr(self.gate_up_proj, "_has_loop_lora", False)
+            and hasattr(self.gate_up_proj, "apply_lora_silu_mul")
+            and getattr(self.gate_up_proj.base, "bias", None) is None
+            and isinstance(x, torch.Tensor)
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and x.dim() == 2
+            and 1 <= x.shape[0] <= 32
+        ):
+            gate_up, _ = self.gate_up_proj.base(x)
+            acted = self.gate_up_proj.apply_lora_silu_mul(x, gate_up)
+            if acted is not None:
+                out, _ = self.down_proj(acted)
+                return out
+            gate_up = self.gate_up_proj.apply_lora_inplace_(x, gate_up)
+            x = self.act_fn(gate_up)
+            x, _ = self.down_proj(x)
+            return x
         gate_up, _ = self.gate_up_proj(x)
         if self._enable_silu_fp4_quant_fusion and not isinstance(gate_up, tuple):
             x, _ = self.down_proj(self._silu_fp4_quant_fused(gate_up))
@@ -797,10 +817,14 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
     def _sm120_shared_expert_ok(self, hidden_states: torch.Tensor) -> bool:
         if (
             not _SM120_SHARED_EXPERT_CUDA
+            or getattr(self, "_loop_disable_sub5ms", False)
+            or getattr(self, "_loop_disable_sm120_shared_expert", False)
             or self.is_nextn
             or self.shared_expert is None
             or self.tp_size != 1
             or self.shared_expert._enable_silu_fp4_quant_fusion
+            or getattr(self.shared_expert.gate_up_proj, "_has_loop_lora", False)
+            or getattr(self.shared_expert.down_proj, "_has_loop_lora", False)
             or not isinstance(hidden_states, torch.Tensor)
             or hidden_states.dim() != 2
             or not (1 <= hidden_states.shape[0] <= 16)
@@ -840,10 +864,14 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         if (
             not _SM120_SE_LOWBIT
             or getattr(self, "_sm120_se_lowbit_built", False)
+            or getattr(self, "_loop_disable_sub5ms", False)
+            or getattr(self, "_loop_disable_sm120_shared_expert", False)
             or self.is_nextn
             or self.shared_expert is None
             or self.tp_size != 1
             or self.shared_expert._enable_silu_fp4_quant_fusion
+            or getattr(self.shared_expert.gate_up_proj, "_has_loop_lora", False)
+            or getattr(self.shared_expert.down_proj, "_has_loop_lora", False)
             or torch.cuda.is_current_stream_capturing()
         ):
             return
@@ -959,6 +987,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                     return self.experts(hidden_states, topk_output)
         if (
             _SM120_FUSED_ROUTER
+            and not getattr(self, "_loop_disable_sub5ms", False)
+            and not getattr(self.gate, "_has_loop_lora", False)
             and not self.is_nextn
             and not self.enable_shared_expert_fusion
             and hidden_states.dim() == 2
@@ -1005,6 +1035,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         router_logits = self._forward_router_logits(hidden_states)
         if (
             _SM120_ROUTER_SOFTMAX_CUDA
+            and not getattr(self, "_loop_disable_sub5ms", False)
             and not self.is_nextn
             and not self.enable_shared_expert_fusion
             and router_logits.dim() == 2

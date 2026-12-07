@@ -672,6 +672,7 @@ def w4a16_nvfp4_gemv(
     out: Optional[torch.Tensor] = None,
     out2: Optional[torch.Tensor] = None,
     split_n: int = 0,
+    allow_outproj_v3: bool = True,
 ):
     """x: [M,K] bf16; wq: [N,K//2] uint8; bs: [N,K//16] e4m3; gscale: fp32 scalar or [N].
 
@@ -691,7 +692,8 @@ def w4a16_nvfp4_gemv(
         y2 = _out_or_new(out2, M, N - split_n, x.device)
 
     if (
-        NVFP4_OUTPROJ_V4_SPLIT_K in (1, 2)
+        allow_outproj_v3
+        and NVFP4_OUTPROJ_V4_SPLIT_K in (1, 2)
         and out2 is None
         and split_n == 0
         and 1 <= M <= NVFP4_OUTPROJ_V4_MAX_M
@@ -721,7 +723,8 @@ def w4a16_nvfp4_gemv(
             return y_v4
 
     if (
-        NVFP4_OUTPROJ_V3_CUDA
+        allow_outproj_v3
+        and NVFP4_OUTPROJ_V3_CUDA
         and out2 is None
         and split_n == 0
         and 1 <= M <= NVFP4_OUTPROJ_V3_MAX_M

@@ -120,9 +120,9 @@ def _load_lib():
 
         lib.hb_fused_gated_rmsnorm_rht256_bf16.argtypes = [
             ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
-            ctypes.c_uint64, ctypes.c_uint64,
+            ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
             ctypes.c_int, ctypes.c_int,
-            ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+            ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
             ctypes.c_float, ctypes.c_int, ctypes.c_int,
             ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
         ]
@@ -130,18 +130,18 @@ def _load_lib():
 
         lib.hb_fused_gated_rmsnorm_rht256_zscale_bf16.argtypes = [
             ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
-            ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+            ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
             ctypes.c_int, ctypes.c_int,
-            ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+            ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
             ctypes.c_float, ctypes.c_int, ctypes.c_int,
             ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
         ]
         lib.hb_fused_gated_rmsnorm_rht256_zscale_bf16.restype = ctypes.c_int
 
         lib.hb_fused_sigmoid_mul_rht256_bf16.argtypes = [
-            ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+            ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
             ctypes.c_int, ctypes.c_int,
-            ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+            ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
             ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
         ]
         lib.hb_fused_sigmoid_mul_rht256_bf16.restype = ctypes.c_int
@@ -220,6 +220,7 @@ def fused_gated_rmsnorm_rht256_cuda(
     *,
     sigmoid_gate: bool = False,
     out: Optional[torch.Tensor] = None,
+    normed_out: Optional[torch.Tensor] = None,
     warps_per_cta: Optional[int] = None,
     use_pdl: bool = True,
     z_scale: Optional[torch.Tensor] = None,
@@ -254,6 +255,14 @@ def fused_gated_rmsnorm_rht256_cuda(
         out = torch.empty_like(x)
     elif out.dtype != torch.bfloat16 or out.stride(1) != 1 or (out.stride(0) % 8) != 0:
         return None
+    if normed_out is not None and (
+        normed_out is out
+        or normed_out.dtype != torch.bfloat16
+        or normed_out.shape != x.shape
+        or normed_out.stride(1) != 1
+        or (normed_out.stride(0) % 8) != 0
+    ):
+        return None
     m, k = x.shape
     bpr = k // 256
     wpc = warps_per_cta if warps_per_cta is not None else _pick_warps(m * bpr)
@@ -265,12 +274,14 @@ def fused_gated_rmsnorm_rht256_cuda(
             norm_weight.data_ptr(),
             signs.data_ptr(),
             out.data_ptr(),
+            normed_out.data_ptr() if normed_out is not None else 0,
             z_scale.data_ptr(),
             int(m),
             int(bpr),
             int(x.stride(0)),
             int(z.stride(0)),
             int(out.stride(0)),
+            int(normed_out.stride(0)) if normed_out is not None else 0,
             float(eps),
             int(bool(sigmoid_gate)),
             int(norm_weight.dtype == torch.float32),
@@ -287,11 +298,13 @@ def fused_gated_rmsnorm_rht256_cuda(
         norm_weight.data_ptr(),
         signs.data_ptr(),
         out.data_ptr(),
+        normed_out.data_ptr() if normed_out is not None else 0,
         int(m),
         int(bpr),
         int(x.stride(0)),
         int(z.stride(0)),
         int(out.stride(0)),
+        int(normed_out.stride(0)) if normed_out is not None else 0,
         float(eps),
         int(bool(sigmoid_gate)),
         int(norm_weight.dtype == torch.float32),
@@ -311,6 +324,7 @@ def fused_sigmoid_mul_rht256_cuda(
     *,
     inplace: bool = True,
     out: Optional[torch.Tensor] = None,
+    gated_out: Optional[torch.Tensor] = None,
     warps_per_cta: Optional[int] = None,
     use_pdl: bool = True,
 ) -> Optional[torch.Tensor]:
@@ -346,10 +360,19 @@ def fused_sigmoid_mul_rht256_cuda(
         out = attn_output if inplace else torch.empty_like(attn_output)
     elif out.dtype != torch.bfloat16 or out.stride(1) != 1 or (out.stride(0) % 8) != 0:
         return None
+    if gated_out is not None and (
+        gated_out is out
+        or gated_out.dtype != torch.bfloat16
+        or gated_out.shape != attn_output.shape
+        or gated_out.stride(1) != 1
+        or (gated_out.stride(0) % 8) != 0
+    ):
+        return None
     wpc = warps_per_cta if warps_per_cta is not None else _pick_warps(num_tokens * num_heads)
     stream = torch.cuda.current_stream(attn_output.device).cuda_stream
     err = lib.hb_fused_sigmoid_mul_rht256_bf16(
         out.data_ptr(),
+        gated_out.data_ptr() if gated_out is not None else 0,
         attn_output.data_ptr(),
         gate.data_ptr(),
         signs.data_ptr(),
@@ -357,6 +380,7 @@ def fused_sigmoid_mul_rht256_cuda(
         int(num_heads),
         int(attn_output.stride(0)),
         int(out.stride(0)),
+        int(gated_out.stride(0)) if gated_out is not None else 0,
         int(gate_stride_row),
         int(gate_stride_head),
         int(wpc),

@@ -795,6 +795,7 @@ class GatedResidual(HyperConnectionBase):
     def _fused_k1k2_gate_ok(self, hyper_input: torch.Tensor) -> bool:
         return bool(
             _SM120_HC_FUSED_K1K2
+            and not getattr(self, "_loop_disable_sub5ms", False)
             and self._hb_hc_pack is not None
             and self._hb_hc_pack[0] in ("k1_nvfp4_k2_fp8", "nvfp4_perm", "k1_nvfp4_k2_mxfp6")
             and not getattr(self, "_hb_is_draft", False)
@@ -863,6 +864,7 @@ class GatedResidual(HyperConnectionBase):
                         if use_fused_k1k2_gate
                         else None
                     ),
+                    allow_sm120_hc=not getattr(self, "_loop_disable_sub5ms", False),
                 )
                 if gate_partials is not None:
                     return mixed_input, (
@@ -887,6 +889,7 @@ class GatedResidual(HyperConnectionBase):
                 hb_pack=self._hb_hc_pack,
                 w_up_permuted=up_perm,
                 is_draft=getattr(self, "_hb_is_draft", False),
+                allow_sm120_hc=not getattr(self, "_loop_disable_sub5ms", False),
             )
             if side_partials is not None:
                 return mixed_input, (hyper_input, hyper_input_normed, side_partials)
@@ -1358,6 +1361,7 @@ class GatedResidual(HyperConnectionBase):
                         if use_fused_k1k2_gate
                         else None
                     ),
+                    allow_sm120_hc=not getattr(next_hc, "_loop_disable_sub5ms", False),
                 )
                 assert applied is not None
                 if side_partials is not None:
@@ -1546,6 +1550,7 @@ class GatedResidual(HyperConnectionBase):
                     ),
                     hb_pack=next_hc._hb_hc_pack,
                     is_draft=getattr(next_hc, "_hb_is_draft", False),
+                    allow_sm120_hc=not getattr(next_hc, "_loop_disable_sub5ms", False),
                 )
                 assert applied is not None
                 return mixed, applied

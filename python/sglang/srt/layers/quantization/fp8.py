@@ -1042,6 +1042,7 @@ class Fp8LinearMethod(LinearMethodBase):
         eps: float,
         sigmoid_gate: bool = False,
         bias: Optional[torch.Tensor] = None,
+        normed_out: Optional[torch.Tensor] = None,
     ) -> Optional[torch.Tensor]:
         """`apply` with a gated RMSNorm over `x` folded into the GEMV's A-load.
 
@@ -1056,7 +1057,7 @@ class Fp8LinearMethod(LinearMethodBase):
         layout rather than the norm kernel's, so the pre-round value can differ
         in the last fp32 bit; after the bf16 round the result is within 1 ulp.
         """
-        if bias is not None or not self._w8a16_gemv_ok(layer, x):
+        if bias is not None or normed_out is not None or not self._w8a16_gemv_ok(layer, x):
             return None
         from sglang.srt.layers.quantization.w8a16_gemv import (
             w8a16_gemv_norm_gated,

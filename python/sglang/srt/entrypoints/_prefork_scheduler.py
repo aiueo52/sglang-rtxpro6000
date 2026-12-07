@@ -161,6 +161,11 @@ def _detect_preimport_models(argv: Sequence[str]) -> Tuple[str, ...]:
     mods = []
     if any("Qwen4Exp" in str(a) for a in archs):
         mods.append("sglang.srt.models.qwen4_exp")
+        if os.environ.get("SGLANG_LOOPED_CKPT", "").strip() or int(
+            os.environ.get("SGLANG_LOOPED_NUM_PASSES", "1") or "1"
+        ) > 1:
+            mods.append("sglang.srt.models.qwen4_exp_looped")
+            mods.append("sglang.srt.models.qwen4_exp_looped_kernels")
         if _get_arg_value(argv, ("--speculative-algorithm",)) is not None:
             mods.append("sglang.srt.models.qwen4_exp_mtp")
     return tuple(mods)

@@ -2464,47 +2464,59 @@ class Qwen4ExpAttentionDecoderLayer(
         attn_output = self.attn(
             q, k, v, forward_batch, save_kv_cache=save_kv_cache, **attention_kwargs
         )
-        o_rht_signs = (
-            None
-            if getattr(self.o_proj, "_has_loop_lora", False)
-            else getattr(self.o_proj, "_rht_signs_256", None)
-        )
+        o_base = getattr(self.o_proj, "base", self.o_proj)
+        o_has_lora = getattr(self.o_proj, "_has_loop_lora", False)
+        o_rht_signs = getattr(o_base, "_rht_signs_256", None)
         if (
             gate is not None
             and o_rht_signs is not None
             and attn_output.is_cuda
-            and getattr(self.o_proj, "tp_size", 1) == 1
-            and not getattr(self.o_proj, "use_decode_attn_tp", False)
-            and hasattr(self.o_proj.quant_method, "apply_pre_rotated")
+            and getattr(o_base, "tp_size", 1) == 1
+            and not getattr(o_base, "use_decode_attn_tp", False)
+            and hasattr(o_base.quant_method, "apply_pre_rotated")
         ):
             from sglang.srt.layers.quantization.rht_4bit_gemv import (
                 fused_sigmoid_mul_rht256,
             )
 
+            if o_has_lora:
+                # Single-launch dual-output: `x_rot` gets RHT-256(sigmoid(gate)*attn)
+                # while `attn_output` gets unrotated `sigmoid(gate)*attn` for LoRA A.
+                x_rot = fused_sigmoid_mul_rht256(
+                    attn_output,
+                    gate,
+                    o_rht_signs,
+                    inplace=False,
+                    gated_out=attn_output,
+                )
+                out = o_base.quant_method.apply_pre_rotated(
+                    o_base, x_rot, o_base.bias
+                )
+                return self.o_proj.apply_lora_inplace_(attn_output, out)
             attn_output = fused_sigmoid_mul_rht256(
                 attn_output, gate, o_rht_signs, inplace=True
             )
             if return_deferred_scale and hasattr(
-                self.o_proj.quant_method, "apply_pre_rotated_deferred_scale"
+                o_base.quant_method, "apply_pre_rotated_deferred_scale"
             ):
-                return self.o_proj.quant_method.apply_pre_rotated_deferred_scale(
-                    self.o_proj, attn_output, self.o_proj.bias
+                return o_base.quant_method.apply_pre_rotated_deferred_scale(
+                    o_base, attn_output, o_base.bias
                 )
-            return self.o_proj.quant_method.apply_pre_rotated(
-                self.o_proj, attn_output, self.o_proj.bias
+            return o_base.quant_method.apply_pre_rotated(
+                o_base, attn_output, o_base.bias
             )
         if (
             _HB_1K_DRAFT_MISC_FUSED
             and gate is not None
             and o_rht_signs is None
-            and not getattr(self.o_proj, "_has_loop_lora", False)
+            and not o_has_lora
             and attn_output.is_cuda
-            and getattr(self.o_proj, "tp_size", 1) == 1
-            and not getattr(self.o_proj, "use_decode_attn_tp", False)
-            and hasattr(self.o_proj.quant_method, "apply_sigmoid_gated")
+            and getattr(o_base, "tp_size", 1) == 1
+            and not getattr(o_base, "use_decode_attn_tp", False)
+            and hasattr(o_base.quant_method, "apply_sigmoid_gated")
         ):
-            fused_out = self.o_proj.quant_method.apply_sigmoid_gated(
-                self.o_proj, attn_output, gate, self.o_proj.bias
+            fused_out = o_base.quant_method.apply_sigmoid_gated(
+                o_base, attn_output, gate, o_base.bias
             )
             if fused_out is not None:
                 return fused_out

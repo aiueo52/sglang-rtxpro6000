@@ -858,12 +858,13 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         fn = getattr(backend, "gdn_ab_stash_out", None)
         if fn is None:
             return None
+        ba_base = getattr(self.in_proj_ba, "base", self.in_proj_ba)
         return fn(
             self.attn,
             forward_batch,
             num_tokens,
-            self.in_proj_ba.weight.dtype,
-            self.in_proj_ba.weight.device,
+            ba_base.weight.dtype,
+            ba_base.weight.device,
         )
 
     def _direct_use_alt(self, num_tokens: int) -> bool:
@@ -883,10 +884,14 @@ class Qwen3_5GatedDeltaNet(nn.Module):
     def _fused_qkvz_ba_ok(self, num_tokens: int) -> bool:
         return bool(
             _SM120_GDN_QKVZ_BA_FUSED
+            and not getattr(self, "_loop_disable_sub5ms", False)
+            and not getattr(self.in_proj_qkvz, "_has_loop_lora", False)
+            and not getattr(self.in_proj_ba, "_has_loop_lora", False)
             and 1 <= num_tokens <= _SM120_GDN_QKVZ_BA_MAX_M
             and getattr(self.in_proj_qkvz, "nvfp4_wq", None) is not None
             and getattr(self.in_proj_qkvz, "bias", None) is None
             and getattr(self.in_proj_ba, "bias", None) is None
+            and getattr(self.in_proj_ba, "weight", None) is not None
             and self.in_proj_ba.weight.dtype == torch.bfloat16
             and self.in_proj_ba.weight.is_contiguous()
         )
@@ -955,20 +960,22 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         def _run_ba():
             if (
                 _SM120_GDN_BA_CUDA
+                and not ba_has_lora
+                and not getattr(self, "_loop_disable_sub5ms", False)
                 and 1 <= num_tokens <= _SM120_GDN_BA_MAX_M
                 and hidden_states.shape[1] == 2560
                 and hidden_states.stride(1) == 1
                 and b.stride(1) == 1
                 and a.stride(1) == 1
-                and self.in_proj_ba.weight.dtype == torch.bfloat16
-                and self.in_proj_ba.weight.is_contiguous()
+                and ba_base.weight.dtype == torch.bfloat16
+                and ba_base.weight.is_contiguous()
             ):
                 from sglang.srt.layers.quantization import sm120_decode_kernels as _dk
 
                 if (
                     _dk.sm120_bf16_gemv_ba(
                         hidden_states,
-                        self.in_proj_ba.weight,
+                        ba_base.weight,
                         out=b,
                         out2=a,
                         split_n=self.num_v_heads,
@@ -1175,14 +1182,16 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         """Fused gated RMSNorm (+ RHT) + out_proj directly on 2D `[M, V]` tensors (accepts strided Z)."""
         if not (_NORM_INTO_GEMV and _is_cuda):
             return None
-        apply_norm = getattr(self.out_proj.quant_method, "apply_norm_gated", None)
+        out_has_lora = getattr(self.out_proj, "_has_loop_lora", False)
+        out_base = getattr(self.out_proj, "base", self.out_proj)
+        apply_norm = getattr(out_base.quant_method, "apply_norm_gated", None)
         if apply_norm is None:
             return None
         g = self.head_v_dim
         if (
-            self.out_proj.tp_size != 1
-            or getattr(self.out_proj, "use_decode_attn_tp", False)
-            or self.out_proj.bias is not None
+            out_base.tp_size != 1
+            or getattr(out_base, "use_decode_attn_tp", False)
+            or out_base.bias is not None
             or self.norm.group_size is not None
             or not self.norm.norm_before_gate
             or self.norm.bias is not None
@@ -1197,15 +1206,54 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         act = getattr(self.norm, "activation", "swish")
         if act not in ("swish", "silu", "sigmoid"):
             return None
+        if out_has_lora:
+            if getattr(out_base, "_rht_signs", None) is None:
+                return None
+            if z_scale is not None or defer_scale:
+                from sglang.srt.layers.quantization.nvfp4_dense import (
+                    NVFP4DenseLinearMethod,
+                )
+
+                if not isinstance(out_base.quant_method, NVFP4DenseLinearMethod):
+                    return None
+                out = apply_norm(
+                    out_base,
+                    core_attn_2d,
+                    z_2d,
+                    self.norm.weight,
+                    g,
+                    self.norm.eps,
+                    act == "sigmoid",
+                    normed_out=core_attn_2d,
+                    z_scale=z_scale,
+                    defer_scale=False,
+                )
+                if out is None:
+                    return None
+                out = self.out_proj.apply_lora_inplace_(core_attn_2d, out)
+                return (out, None) if defer_scale else out
+            out = apply_norm(
+                out_base,
+                core_attn_2d,
+                z_2d,
+                self.norm.weight,
+                g,
+                self.norm.eps,
+                act == "sigmoid",
+                normed_out=core_attn_2d,
+            )
+            if out is None:
+                return None
+            return self.out_proj.apply_lora_inplace_(core_attn_2d, out)
         if z_scale is not None or defer_scale:
             from sglang.srt.layers.quantization.nvfp4_dense import (
                 NVFP4DenseLinearMethod,
             )
 
-            if not isinstance(self.out_proj.quant_method, NVFP4DenseLinearMethod):
+            if not isinstance(out_base.quant_method, NVFP4DenseLinearMethod):
                 return None
             return apply_norm(
-                self.out_proj,
+                out_base,
                 core_attn_2d,
                 z_2d,
                 self.norm.weight,
@@ -1216,7 +1264,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 defer_scale=defer_scale,
             )
         return apply_norm(
-            self.out_proj,
+            out_base,
             core_attn_2d,
             z_2d,
             self.norm.weight,
@@ -1238,16 +1286,20 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         3. Output projection
         """
         if self._can_use_zerocopy_prefill(hidden_states, forward_batch):
-            apply_def = getattr(
-                self.in_proj_qkvz.quant_method, "apply_deferred_scale", None
+            qkvz_has_lora = getattr(self.in_proj_qkvz, "_has_loop_lora", False)
+            qkvz_base = getattr(self.in_proj_qkvz, "base", self.in_proj_qkvz)
+            apply_def = (
+                None
+                if qkvz_has_lora
+                else getattr(qkvz_base.quant_method, "apply_deferred_scale", None)
             )
             if (
                 apply_def is not None
-                and getattr(self.in_proj_qkvz, "bias", None) is None
+                and getattr(qkvz_base, "bias", None) is None
                 and self._fused_in_proj_weight is None
             ):
                 projected_states_qkvz, qkvz_scale = apply_def(
-                    self.in_proj_qkvz, hidden_states, None
+                    qkvz_base, hidden_states, None
                 )
                 projected_states_ba = self._in_proj_ba_skinny(hidden_states)
             else:
@@ -1316,16 +1368,19 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                     z_mat.reshape(-1, self.head_v_dim),
                 ).reshape(num_tokens, self.value_dim)
 
-            if return_deferred_scale:
+            if return_deferred_scale and not getattr(
+                self.out_proj, "_has_loop_lora", False
+            ):
+                out_base = getattr(self.out_proj, "base", self.out_proj)
                 out_def = getattr(
-                    self.out_proj.quant_method, "apply_deferred_scale", None
+                    out_base.quant_method, "apply_deferred_scale", None
                 )
                 if (
                     out_def is not None
-                    and self.out_proj.tp_size == 1
-                    and self.out_proj.bias is None
+                    and out_base.tp_size == 1
+                    and out_base.bias is None
                 ):
-                    return out_def(self.out_proj, normed, None)
+                    return out_def(out_base, normed, None)
             output, _ = self.out_proj(normed)
             return output
 
@@ -1438,20 +1493,18 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         and contiguous, that is the same bytes, and each contiguous
         `head_v_dim` slice of a GEMV row is exactly one norm group.
         """
-        if (
-            not (_NORM_INTO_GEMV and _is_cuda)
-            or len(z_shape_og) != 3
-            or getattr(self.out_proj, "_has_loop_lora", False)
-        ):
+        if not (_NORM_INTO_GEMV and _is_cuda) or len(z_shape_og) != 3:
             return None
-        apply_norm = getattr(self.out_proj.quant_method, "apply_norm_gated", None)
+        out_has_lora = getattr(self.out_proj, "_has_loop_lora", False)
+        out_base = getattr(self.out_proj, "base", self.out_proj)
+        apply_norm = getattr(out_base.quant_method, "apply_norm_gated", None)
         if apply_norm is None:
             return None
         g = self.head_v_dim
         if (
-            self.out_proj.tp_size != 1
-            or getattr(self.out_proj, "use_decode_attn_tp", False)
-            or self.out_proj.bias is not None
+            out_base.tp_size != 1
+            or getattr(out_base, "use_decode_attn_tp", False)
+            or out_base.bias is not None
             or self.norm.group_size is not None
             or not self.norm.norm_before_gate
             or self.norm.bias is not None
@@ -1470,16 +1523,36 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         k = z_shape_og[1] * z_shape_og[2]
         if core_attn_out.shape[0] != tokens * z_shape_og[1]:
             return None
-        out = apply_norm(
-            self.out_proj,
-            core_attn_out.view(tokens, k),
-            z.view(tokens, k),
+        x_2d = core_attn_out.view(tokens, k)
+        z_2d = z.view(tokens, k)
+        if out_has_lora:
+            # Fused gated RMSNorm + RHT writes rotated input for base NVFP4/MXFP4
+            # and unrotated normed_out into `x_2d` in 1 kernel so LoRA A sees
+            # the exact pre-rotation gated activation.
+            if getattr(out_base, "_rht_signs", None) is None:
+                return None
+            out = apply_norm(
+                out_base,
+                x_2d,
+                z_2d,
+                self.norm.weight,
+                g,
+                self.norm.eps,
+                act == "sigmoid",
+                normed_out=x_2d,
+            )
+            if out is None:
+                return None
+            return self.out_proj.apply_lora_inplace_(x_2d, out)
+        return apply_norm(
+            out_base,
+            x_2d,
+            z_2d,
             self.norm.weight,
             g,
             self.norm.eps,
             act == "sigmoid",
         )
-        return out
 
 
 class Qwen3_5LinearDecoderLayer(nn.Module):
@@ -1849,15 +1922,21 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
 
     def forward_prepare_cuda_fused(self, positions, hidden_states, mrope_kwargs=None):
         """Fused QK GemmaRMSNorm + NeoX RoPE + gate deinterleave."""
-        apply_def = getattr(self.qkv_proj.quant_method, "apply_deferred_scale", None)
+        qkv_has_lora = getattr(self.qkv_proj, "_has_loop_lora", False)
+        qkv_base = getattr(self.qkv_proj, "base", self.qkv_proj)
+        apply_def = (
+            None
+            if qkv_has_lora
+            else getattr(qkv_base.quant_method, "apply_deferred_scale", None)
+        )
         if (
             apply_def is not None
             and self.attn_tp_size == 1
             and not get_is_capture_mode()
             and not torch.cuda.is_current_stream_capturing()
-            and getattr(self.qkv_proj, "bias", None) is None
+            and getattr(qkv_base, "bias", None) is None
         ):
-            qkv, qkv_scale = apply_def(self.qkv_proj, hidden_states, None)
+            qkv, qkv_scale = apply_def(qkv_base, hidden_states, None)
         else:
             qkv, _ = self.qkv_proj(hidden_states)
             qkv_scale = None

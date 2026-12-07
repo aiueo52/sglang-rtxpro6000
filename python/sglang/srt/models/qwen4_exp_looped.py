@@ -281,6 +281,19 @@ def grouped_rms_unit(
 ):
     """Per-stream unit RMS-normalized tensor (and optionally per-stream RMS) in one pass."""
     dt = out_dtype if out_dtype is not None else x.dtype
+    if (
+        x.is_cuda
+        and x.dtype == torch.bfloat16
+        and dt == torch.bfloat16
+        and x.is_contiguous()
+        and (x.shape[-1] // hc_count) <= 4096
+        and (x.numel() // max(1, x.shape[-1])) <= 64
+    ):
+        from sglang.srt.models.qwen4_exp_looped_kernels import triton_grouped_rms_unit
+
+        return triton_grouped_rms_unit(
+            x, hc_count, eps, out_dtype=dt, return_rms=return_rms
+        )
     xf = x.float()
     d = xf.shape[-1] // hc_count
     grouped = xf.reshape(*xf.shape[:-1], hc_count, d)
@@ -396,6 +409,9 @@ class HCPreFoldedWorkspaceEntry(nn.Module):
         self.register_buffer("entry_as_fast", as_w, persistent=False)
         self.register_buffer("entry_aa_fast", aa_w, persistent=False)
         self.register_buffer("entry_bg_fast", bg_w, persistent=False)
+        self.register_buffer("entry_as_nk", as_w.t().contiguous(), persistent=False)
+        self.register_buffer("entry_aa_nk", aa_w.t().contiguous(), persistent=False)
+        self.register_buffer("entry_bg_nk", bg_w.t().contiguous(), persistent=False)
         self.register_buffer("gs_norm_s_fast", gs_ns, persistent=False)
         self.register_buffer("one_minus_gs_fast", one_m_gs, persistent=False)
         self._fast_ready = True
@@ -445,6 +461,72 @@ class HCPreFoldedWorkspaceEntry(nn.Module):
         if out.dtype != orig_dtype:
             out = out.to(orig_dtype)
         return out.reshape(orig_shape)
+
+    def forward_fast_with_mixer(
+        self,
+        anchor: torch.Tensor,
+        anchor_unit: torch.Tensor,
+        anchor_rms: torch.Tensor,
+        s_prev_unit: torch.Tensor,
+        mixer: "HCPreFoldedCrossPassMixer",
+        h_mix: torch.Tensor,
+    ) -> torch.Tensor:
+        """Fused WorkspaceEntry + CrossPassMixer[0] for pass p >= 1."""
+        orig_shape = anchor.shape
+        orig_dtype = anchor.dtype
+        dt = self.entry_as_fast.dtype
+        a_2d = anchor.reshape(-1, orig_shape[-1])
+        au_2d = anchor_unit.reshape(-1, orig_shape[-1])
+        ar_2d = anchor_rms.reshape(-1, orig_shape[-1])
+        su_2d = s_prev_unit.reshape(-1, orig_shape[-1])
+        m = a_2d.shape[0]
+        if (
+            self._fast_ready
+            and mixer._fast_ready
+            and a_2d.is_cuda
+            and dt == torch.bfloat16
+            and orig_dtype == torch.bfloat16
+            and mixer.mix_bg_fast.dtype == torch.bfloat16
+            and h_mix.dtype == torch.bfloat16
+            and a_2d.dtype == torch.bfloat16
+            and au_2d.dtype == torch.bfloat16
+            and ar_2d.dtype == torch.bfloat16
+            and su_2d.dtype == torch.bfloat16
+            and 0 < m <= 64
+            and a_2d.is_contiguous()
+            and au_2d.is_contiguous()
+            and ar_2d.is_contiguous()
+            and su_2d.is_contiguous()
+            and h_mix.is_contiguous()
+        ):
+            from sglang.srt.models.qwen4_exp_looped_kernels import (
+                triton_dual_shrink,
+                triton_workspace_crosspass_apply,
+            )
+
+            if m <= 32 and 1 <= self.entry_as_nk.shape[0] <= 128:
+                h_entry = triton_dual_shrink(
+                    su_2d, self.entry_as_nk, au_2d, self.entry_aa_nk
+                )
+            else:
+                h_entry = _fast_bf16_linear(su_2d, self.entry_as_nk) + _fast_bf16_linear(
+                    au_2d, self.entry_aa_nk
+                )
+            out = triton_workspace_crosspass_apply(
+                a_2d,
+                su_2d,
+                ar_2d,
+                self.one_minus_gs_fast,
+                self.gs_norm_s_fast,
+                h_entry,
+                self.entry_bg_nk,
+                mixer.scale_x_fast,
+                h_mix,
+                mixer.mix_bg_nk,
+            )
+            return out.reshape(orig_shape)
+        x = self.forward_fast(anchor, anchor_unit, anchor_rms, s_prev_unit)
+        return mixer.apply_with_h(x, h_mix)
 
 
 class HCPreFoldedCrossPassMixer(nn.Module):
@@ -504,6 +586,7 @@ class HCPreFoldedCrossPassMixer(nn.Module):
         mix_bg = (self.mix_b_t * self.g_eff.unsqueeze(0)).to(dtype).contiguous()
         scale_x = (1.0 + self.dk_eff).to(dtype).contiguous()
         self.register_buffer("mix_bg_fast", mix_bg, persistent=False)
+        self.register_buffer("mix_bg_nk", mix_bg.t().contiguous(), persistent=False)
         self.register_buffer("scale_x_fast", scale_x, persistent=False)
         self._fast_ready = True
         if drop_fp32:
@@ -519,12 +602,80 @@ class HCPreFoldedCrossPassMixer(nn.Module):
         out = xf + self.dk_eff * xf + self.g_eff * delta
         return out.to(orig_dtype)
 
-    def apply_with_h(self, x: torch.Tensor, h_2d: torch.Tensor) -> torch.Tensor:
-        """Apply pre-batched mixer projection `h_2d [M, rank]` with zero temp `delta` allocation."""
+    def apply_with_h(self, x: Any, h_2d: torch.Tensor) -> torch.Tensor:
+        """Apply pre-batched mixer projection `h_2d [M, rank]` with zero temp `delta` allocation.
+
+        Also absorbs a deferred `_PendingHCCombine` directly into the Triton
+        kernel on CUDA decode/verify rows (`M <= 32`) so `hc_combine_apply` +
+        `mul` + `addmm_` collapse into a single PDL-enabled launch.
+        """
+        dt = self.mix_bg_fast.dtype
+        if not isinstance(x, torch.Tensor) and hasattr(x, "materialize") and hasattr(x, "residuals"):
+            residuals = x.residuals
+            hyper_input = residuals[0]
+            gate_partials = residuals[2] if len(residuals) > 2 else None
+            m = hyper_input.shape[0] if hyper_input.dim() == 2 else 0
+            if (
+                gate_partials is not None
+                and gate_partials.dim() == 3
+                and 0 < m <= 32
+                and self.hidden_size % 64 == 0
+                and hyper_input.is_cuda
+                and dt == torch.bfloat16
+                and hyper_input.dtype == torch.bfloat16
+                and x.block_output.dtype == torch.bfloat16
+                and h_2d.dtype == torch.bfloat16
+                and hyper_input.is_contiguous()
+                and x.block_output.is_contiguous()
+                and gate_partials.is_contiguous()
+                and h_2d.is_contiguous()
+                and (
+                    x.shared_output is None
+                    or (
+                        x.shared_gate is not None
+                        and x.shared_output.shape == x.block_output.shape
+                        and x.shared_output.dtype == torch.bfloat16
+                        and x.shared_output.is_contiguous()
+                        and x.shared_gate.dtype == torch.float32
+                        and x.shared_gate.is_contiguous()
+                    )
+                )
+            ):
+                from sglang.srt.models.qwen4_exp_looped_kernels import (
+                    triton_combine_crosspass_apply,
+                )
+
+                return triton_combine_crosspass_apply(
+                    x.block_output,
+                    hyper_input,
+                    gate_partials,
+                    x.shared_output,
+                    x.shared_gate,
+                    self.scale_x_fast,
+                    h_2d,
+                    self.mix_bg_nk,
+                    self.hc_count,
+                    self.hidden_size,
+                )
+            x = x.materialize()
+
         orig_shape = x.shape
         orig_dtype = x.dtype
-        dt = self.mix_bg_fast.dtype
         x_2d = x.reshape(-1, orig_shape[-1])
+        if (
+            x_2d.is_cuda
+            and dt == torch.bfloat16
+            and orig_dtype == torch.bfloat16
+            and h_2d.dtype == torch.bfloat16
+            and 0 < x_2d.shape[0] <= 64
+            and x_2d.is_contiguous()
+            and h_2d.is_contiguous()
+        ):
+            from sglang.srt.models.qwen4_exp_looped_kernels import triton_crosspass_apply
+
+            return triton_crosspass_apply(
+                x_2d, self.scale_x_fast, h_2d, self.mix_bg_nk
+            ).reshape(orig_shape)
         if x_2d.dtype != dt:
             x_2d = x_2d.to(dt)
         out = x_2d * self.scale_x_fast
@@ -584,10 +735,17 @@ class SlicedLoRALinear(nn.Module):
             self.register_buffer(f"b_t_{idx}", b_buf)
         self._n_slices = len(self._ranges)
         self._total_rank = r_cursor
+        self._max_slice_rank = max((r1 - r0 for r0, r1 in self._r_offsets), default=0)
         self._has_block_b = False
         self._block_out_dim = 0
         if self._n_slices > 0:
-            self.register_buffer("a_cat_t", torch.cat(a_list, dim=1).contiguous(), persistent=False)
+            a_cat = torch.cat(a_list, dim=1).contiguous()
+            self.register_buffer("a_cat_t", a_cat, persistent=False)
+            if not self.fp32_eval:
+                self.register_buffer("a_cat_nk", a_cat.t().contiguous(), persistent=False)
+                for idx in range(self._n_slices):
+                    b_t = getattr(self, f"b_t_{idx}")
+                    self.register_buffer(f"b_nk_{idx}", b_t.t().contiguous(), persistent=False)
             # For small contiguous multi-slice targets (in_proj_ba=96, shared gate_up=1280),
             # pack a single block-diagonal B matrix so both A and B run in 1 GEMM each.
             if self._n_slices > 1:
@@ -621,11 +779,15 @@ class SlicedLoRALinear(nn.Module):
     def zero_slices_(self) -> None:
         if self._n_slices > 0:
             self.a_cat_t.zero_()
+            if not self.fp32_eval:
+                self.a_cat_nk.zero_()
             if self._has_block_b:
                 self.b_block_t.zero_()
         for idx in range(self._n_slices):
             getattr(self, f"a_t_{idx}").zero_()
             getattr(self, f"b_t_{idx}").zero_()
+            if not self.fp32_eval:
+                getattr(self, f"b_nk_{idx}").zero_()
 
     def apply_lora_inplace_(self, x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
         """Add fused LoRA deltas in-place onto `out` (zero `out.clone()`, zero `delta` alloc)."""
@@ -635,6 +797,40 @@ class SlicedLoRALinear(nn.Module):
             out = out.contiguous()
         x_2d = x.reshape(-1, x.shape[-1])
         out_2d = out.reshape(-1, out.shape[-1])
+        if (
+            not self.fp32_eval
+            and x_2d.is_cuda
+            and out_2d.is_cuda
+            and x_2d.dtype == torch.bfloat16
+            and out_2d.dtype == torch.bfloat16
+            and self.a_cat_nk.dtype == torch.bfloat16
+            and 1 <= x_2d.shape[0] <= 32
+            and 1 <= self._n_slices <= 3
+            and self._total_rank <= 64
+            and self._max_slice_rank <= 64
+            and out_2d.stride(1) == 1
+        ):
+            from sglang.srt.models.qwen4_exp_looped_kernels import (
+                triton_lora_expand_add,
+                triton_lora_shrink,
+            )
+
+            if x_2d.stride(1) != 1:
+                x_2d = x_2d.contiguous()
+            h_cat = triton_lora_shrink(x_2d, self.a_cat_nk)
+            slices = [
+                (
+                    getattr(self, f"b_nk_{idx}"),
+                    out_2d,
+                    s_i,
+                    e_i - s_i,
+                    r0,
+                    r1 - r0,
+                )
+                for idx, ((s_i, e_i), (r0, r1)) in enumerate(zip(self._ranges, self._r_offsets))
+            ]
+            triton_lora_expand_add(h_cat, slices)
+            return out
         if self.fp32_eval:
             h_cat = torch.matmul(x_2d.float(), self.a_cat_t)
             if self._n_slices == 1 and self._ranges[0][0] == 0 and self._ranges[0][1] == out_2d.shape[1]:
@@ -673,6 +869,47 @@ class SlicedLoRALinear(nn.Module):
                 out_2d[:, s_i:e_i].add_(torch.matmul(h_i, b_t).to(out_2d.dtype))
         return out
 
+    def apply_lora_silu_mul(self, x: torch.Tensor, gate_up: torch.Tensor) -> Optional[torch.Tensor]:
+        """Fused LoRA + SiLU(gate)*up for `shared_expert.gate_up_proj`, or None."""
+        if (
+            self.fp32_eval
+            or self._n_slices != 2
+            or not x.is_cuda
+            or not gate_up.is_cuda
+            or x.dtype != torch.bfloat16
+            or gate_up.dtype != torch.bfloat16
+            or self.a_cat_nk.dtype != torch.bfloat16
+            or x.dim() != 2
+            or gate_up.dim() != 2
+            or not (1 <= x.shape[0] <= 32)
+            or not gate_up.is_contiguous()
+            or self._total_rank > 64
+            or self._max_slice_rank > 64
+        ):
+            return None
+        h_dim = gate_up.shape[1] // 2
+        if self._ranges != [(0, h_dim), (h_dim, 2 * h_dim)]:
+            return None
+        from sglang.srt.models.qwen4_exp_looped_kernels import (
+            triton_lora_expand_silu_mul,
+            triton_lora_shrink,
+        )
+
+        x_2d = x if x.stride(1) == 1 else x.contiguous()
+        h_cat = triton_lora_shrink(x_2d, self.a_cat_nk)
+        r0_0, r1_0 = self._r_offsets[0]
+        r0_1, r1_1 = self._r_offsets[1]
+        return triton_lora_expand_silu_mul(
+            gate_up,
+            h_cat,
+            self.b_nk_0,
+            r0_0,
+            r1_0 - r0_0,
+            self.b_nk_1,
+            r0_1,
+            r1_1 - r0_1,
+        )
+
     def apply_lora_split_inplace_(
         self,
         x: torch.Tensor,
@@ -686,6 +923,44 @@ class SlicedLoRALinear(nn.Module):
         x_2d = x.reshape(-1, x.shape[-1])
         o0 = out0.reshape(-1, out0.shape[-1])
         o1 = out1.reshape(-1, out1.shape[-1])
+        if (
+            not self.fp32_eval
+            and x_2d.is_cuda
+            and o0.is_cuda
+            and o1.is_cuda
+            and x_2d.dtype == torch.bfloat16
+            and o0.dtype == torch.bfloat16
+            and o1.dtype == torch.bfloat16
+            and self.a_cat_nk.dtype == torch.bfloat16
+            and 1 <= x_2d.shape[0] <= 32
+            and self._n_slices == 2
+            and self._total_rank <= 64
+            and self._max_slice_rank <= 64
+            and o0.stride(1) == 1
+            and o1.stride(1) == 1
+            and self._ranges[0][1] <= split_n
+            and self._ranges[1][0] >= split_n
+        ):
+            from sglang.srt.models.qwen4_exp_looped_kernels import (
+                triton_lora_expand_add,
+                triton_lora_shrink,
+            )
+
+            if x_2d.stride(1) != 1:
+                x_2d = x_2d.contiguous()
+            h_cat = triton_lora_shrink(x_2d, self.a_cat_nk)
+            s0, e0 = self._ranges[0]
+            s1, e1 = self._ranges[1]
+            r0_0, r1_0 = self._r_offsets[0]
+            r0_1, r1_1 = self._r_offsets[1]
+            triton_lora_expand_add(
+                h_cat,
+                [
+                    (self.b_nk_0, o0, s0, e0 - s0, r0_0, r1_0 - r0_0),
+                    (self.b_nk_1, o1, s1 - split_n, e1 - s1, r0_1, r1_1 - r0_1),
+                ],
+            )
+            return
         if self.fp32_eval:
             h_cat = torch.matmul(x_2d.float(), self.a_cat_t)
             for idx, ((s_i, e_i), (r0, r1)) in enumerate(zip(self._ranges, self._r_offsets)):
@@ -866,7 +1141,12 @@ def _shallow_module_clone(src: Any) -> Any:
     return clone
 
 
-def _build_loop_pass_layer_shell(src_layer: nn.Module, cache_lid: int) -> nn.Module:
+def _build_loop_pass_layer_shell(
+    src_layer: nn.Module,
+    cache_lid: int,
+    *,
+    defer_combine: bool = False,
+) -> nn.Module:
     """Build a zero-weight-duplication extra-pass shell for `src_layer` bound to `cache_lid`.
 
     All frozen base weights, 512 routed experts (`mlp.experts` with physical `layer_id`),
@@ -878,7 +1158,7 @@ def _build_loop_pass_layer_shell(src_layer: nn.Module, cache_lid: int) -> nn.Mod
     layer_shell = _shallow_module_clone(src_layer)
     layer_shell.layer_id = int(cache_lid)
     layer_shell.ple = None
-    layer_shell._hc_defer_to_next_layer = False
+    layer_shell._hc_defer_to_next_layer = bool(defer_combine)
 
     if hasattr(src_layer, "linear_attn"):
         src_la = src_layer.linear_attn
@@ -905,6 +1185,9 @@ def _build_loop_pass_layer_shell(src_layer: nn.Module, cache_lid: int) -> nn.Mod
     mlp_shell = _shallow_module_clone(src_mlp)
     mlp_shell._pending_shared_join = None
     mlp_shell._early_gate_value = None
+    mlp_shell._sm120_se_ok_cached = None
+    mlp_shell._sm120_se_lowbit_built = True
+    mlp_shell._sm120_se_lowbit_pack = None
     if hasattr(src_mlp, "shared_expert") and src_mlp.shared_expert is not None:
         se_shell = _shallow_module_clone(src_mlp.shared_expert)
         se_shell._gateup_fused_ok = False
@@ -912,6 +1195,37 @@ def _build_loop_pass_layer_shell(src_layer: nn.Module, cache_lid: int) -> nn.Mod
         mlp_shell.shared_expert = se_shell
     layer_shell.mlp = mlp_shell
     return layer_shell
+
+
+def _mark_layer_disable_sub5ms(layer: nn.Module) -> None:
+    """Disable hb-v4-step-sub5ms SM120 decode fast-math/bypass kernels on a LoRA-domain layer.
+
+    Prelude (`0..15`) and Coda tail (`40..47`) keep all sub5ms kernels active, while
+    LoRA-targeted `core[16..31]` (both passes) and `coda[32..39]` stay on exact
+    Triton/PTX + fused LoRA paths with zero bypass conflict.
+    """
+    layer._loop_disable_sub5ms = True
+    mlp = getattr(layer, "mlp", None)
+    if mlp is not None:
+        mlp._loop_disable_sub5ms = True
+        mlp._sm120_se_ok_cached = None
+        mlp._sm120_se_lowbit_built = True
+        mlp._sm120_se_lowbit_pack = None
+    if hasattr(layer, "linear_attn"):
+        la = layer.linear_attn
+        la._loop_disable_sub5ms = True
+        out_proj = getattr(la, "out_proj", None)
+        if out_proj is not None:
+            getattr(out_proj, "base", out_proj)._loop_disable_sub5ms = True
+    else:
+        attn_owner = layer.self_attn if hasattr(layer, "self_attn") else layer
+        o_proj = getattr(attn_owner, "o_proj", None)
+        if o_proj is not None:
+            getattr(o_proj, "base", o_proj)._loop_disable_sub5ms = True
+    for hc_attr in ("attn_hyper_connection", "mlp_hyper_connection"):
+        hc = getattr(layer, hc_attr, None)
+        if hc is not None:
+            hc._loop_disable_sub5ms = True
 
 
 def _set_layer_cache_id(layer: nn.Module, cache_lid: int) -> None:
@@ -1274,6 +1588,27 @@ class LoopedQwen4Runtime(nn.Module):
         for offset, cache_lid in enumerate(coda_cache_ids):
             _set_layer_cache_id(qwen4_model.layers[ce + offset], cache_lid)
 
+        # Isolate LoRA-domain layers (`core[cs..ce-1]` & `coda[ce..ce+n_coda-1]`) from
+        # hb-v4-step-sub5ms SM120 decode bypasses while keeping Prelude `0..cs-1` and
+        # Coda tail `ce+n_coda..end` on full sub5ms acceleration (except SM120 2-launch
+        # shared-expert CUDA kernel, which is unstable on 64L bs=1 trajectories and is
+        # fully overlapped behind alt_stream routed MoE).
+        for phys_lid in range(num_phys):
+            mlp = getattr(qwen4_model.layers[phys_lid], "mlp", None)
+            if mlp is not None:
+                mlp._loop_disable_sm120_shared_expert = True
+                mlp._sm120_se_ok_cached = None
+                mlp._sm120_se_lowbit_built = True
+                mlp._sm120_se_lowbit_pack = None
+        n_coda_disable = min(cfg.coda_lora_layers, num_phys - ce)
+        for phys_lid in range(cs, ce + n_coda_disable):
+            _mark_layer_disable_sub5ms(qwen4_model.layers[phys_lid])
+
+        core_defer_flags = [
+            bool(getattr(qwen4_model.layers[i], "_hc_defer_to_next_layer", False))
+            for i in range(cs, ce)
+        ]
+
         # Ensure anchor (after prelude) and m0 (after pass-0 core) materialize real tensors
         qwen4_model.layers[cs - 1]._hc_defer_to_next_layer = False
         qwen4_model.layers[ce - 1]._hc_defer_to_next_layer = False
@@ -1287,12 +1622,27 @@ class LoopedQwen4Runtime(nn.Module):
         for p in range(1, self.num_passes):
             pass_shells = nn.ModuleList()
             pass_mixers = nn.ModuleList()
+            can_defer_exit = (
+                (p == self.num_passes - 1)
+                and (cfg.loop_cd_omega == 0.0)
+                and (cfg.mode != "residual_refine")
+                and not (cfg.riccati_rho_guard > 0.0 and p >= 3)
+            )
             for i in range(ce - cs):
                 phys_lid = cs + i
                 cache_lid = core_pass_ids[p][i]
-                pass_shells.append(
-                    _build_loop_pass_layer_shell(qwen4_model.layers[phys_lid], cache_lid)
+                defer = (
+                    (not cfg.fp32_mixer)
+                    and core_defer_flags[i]
+                    and (i < (ce - cs - 1) or can_defer_exit)
                 )
+                shell = _build_loop_pass_layer_shell(
+                    qwen4_model.layers[phys_lid],
+                    cache_lid,
+                    defer_combine=defer,
+                )
+                _mark_layer_disable_sub5ms(shell)
+                pass_shells.append(shell)
                 pass_mixers.append(
                     HCPreFoldedCrossPassMixer(hidden, hc_count, cfg.mixer_rank, eps=eps).to(dev)
                 )
@@ -1551,21 +1901,28 @@ class LoopedQwen4Runtime(nn.Module):
                         out_dtype=self._mixer_dtype,
                         return_rms=False,
                     )
-                    if mode == "gated_workspace":
-                        x = self.workspace_entries[p - 1].forward_fast(
-                            anchor, anchor_unit, anchor_rms, m_prev_unit
-                        )
-                    elif mode == "anchor_reset":
-                        x = anchor
-                    else:
-                        x = m_prev
-
                     # Batched A-projection across all 16 core mixers in ONE GEMV/GEMM!
                     m_u2d = m_prev_unit.reshape(-1, m_prev_unit.shape[-1])
                     h_all = _fast_bf16_linear(m_u2d, getattr(self, f"pass_mix_aw_nk_{p - 1}"))
                     r = self._mixer_rank
                     for i in range(ce - cs):
-                        x = pass_mixers[i].apply_with_h(x, h_all[:, i * r : (i + 1) * r])
+                        h_i = h_all[:, i * r : (i + 1) * r]
+                        if i == 0:
+                            if mode == "gated_workspace":
+                                x = self.workspace_entries[p - 1].forward_fast_with_mixer(
+                                    anchor,
+                                    anchor_unit,
+                                    anchor_rms,
+                                    m_prev_unit,
+                                    pass_mixers[0],
+                                    h_i,
+                                )
+                            else:
+                                x = pass_mixers[0].apply_with_h(
+                                    anchor if mode == "anchor_reset" else m_prev, h_i
+                                )
+                        else:
+                            x = pass_mixers[i].apply_with_h(x, h_i)
                         with rec.with_current_layer(cs + i):
                             x, _ = pass_layers[i](
                                 positions=positions,
@@ -1575,6 +1932,12 @@ class LoopedQwen4Runtime(nn.Module):
                                 ple_batch=None,
                                 captured_last_layer_outputs=None,
                             )
+                    if (
+                        p < T - 1
+                        or self.cfg.loop_cd_omega != 0.0
+                        or mode == "residual_refine"
+                        or (self.cfg.riccati_rho_guard > 0.0 and p >= 3)
+                    ):
                         x = _materialize(x)
                 else:
                     if mode == "gated_workspace":

@@ -713,6 +713,7 @@ def hc_norm_mix2(
     w_up_permuted: bool = False,
     is_draft: bool = False,
     fused_gate_partials: torch.Tensor | None = None,
+    allow_sm120_hc: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Per-branch Gemma RMSNorm followed by the gated low-rank mix.
 
@@ -787,6 +788,8 @@ def hc_norm_mix2(
                 gate_in_k1=gate_in_k1,
                 w_up_permuted=w_up_permuted,
                 is_draft=is_draft,
+                fused_gate_partials=None,
+                allow_sm120_hc=allow_sm120_hc,
             )
             mixed_all[m0:m1].copy_(res[0])
             normed_all[m0:m1].copy_(res[1])
@@ -853,7 +856,8 @@ def hc_norm_mix2(
         else ""
     )
     _use_sm120_fused_k1k2 = (
-        bool(_fused_k1k2_mode)
+        allow_sm120_hc
+        and bool(_fused_k1k2_mode)
         and _SM120_HC_FUSED_K1K2
         and not is_draft
         and hc == 4
@@ -1008,7 +1012,8 @@ def hc_norm_mix2(
                 return mixed, normed
     _is_mxfp6_pack = hb_pack is not None and hb_pack[0] == "k1_nvfp4_k2_mxfp6"
     _use_sm120_hc = (
-        (_SM120_HC_CUDA > 0 or _is_mxfp6_pack or _use_sm120_fused_k1k2)
+        allow_sm120_hc
+        and (_SM120_HC_CUDA > 0 or _is_mxfp6_pack or _use_sm120_fused_k1k2)
         and hc == 4
         and hs == 2560
         and lowrank == 320

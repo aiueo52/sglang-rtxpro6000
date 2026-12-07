@@ -384,7 +384,12 @@ class NVFP4DenseLinearMethod:
             if callable(cfg):
                 cfg = cfg(x.shape[0])
             y = w4a16_nvfp4_gemv(
-                x, layer.nvfp4_wq, layer.nvfp4_bs, layer.nvfp4_gscale, cfg=cfg
+                x,
+                layer.nvfp4_wq,
+                layer.nvfp4_bs,
+                layer.nvfp4_gscale,
+                cfg=cfg,
+                allow_outproj_v3=not getattr(layer, "_loop_disable_sub5ms", False),
             )
         else:
             y = self._wide_m(layer, x)
@@ -432,7 +437,12 @@ class NVFP4DenseLinearMethod:
             if callable(cfg):
                 cfg = cfg(x.shape[0])
             y = w4a16_nvfp4_gemv(
-                x, layer.nvfp4_wq, layer.nvfp4_bs, layer.nvfp4_gscale, cfg=cfg
+                x,
+                layer.nvfp4_wq,
+                layer.nvfp4_bs,
+                layer.nvfp4_gscale,
+                cfg=cfg,
+                allow_outproj_v3=not getattr(layer, "_loop_disable_sub5ms", False),
             )
             return y, None
         return self._wide_m(layer, x, defer_scale=True)
@@ -534,6 +544,7 @@ class NVFP4DenseLinearMethod:
         eps: float,
         sigmoid_gate: bool = False,
         bias: Optional[torch.Tensor] = None,
+        normed_out: Optional[torch.Tensor] = None,
         z_scale: Optional[torch.Tensor] = None,
         defer_scale: bool = False,
     ):
@@ -588,12 +599,13 @@ class NVFP4DenseLinearMethod:
                 rht_signs,
                 head_dim=group_size,
                 sigmoid_gate=sigmoid_gate,
+                normed_out=normed_out,
                 z_scale=z_scale,
             )
             return self._wide_m(layer, x_rot, defer_scale=defer_scale)
         gdn_mode = getattr(layer, "_rht_gdn_mode", "fused_norht" if rht_signs is None else "2k_256")
         if rht_signs is None or gdn_mode == "fused_norht":
-            if x.shape[0] > 32:
+            if normed_out is not None or x.shape[0] > 32:
                 return None
             z_in = (z * z_scale.to(z.dtype)[:, None]) if z_scale is not None else z
             out = w4a16_nvfp4_gemv_norm_gated(
@@ -608,7 +620,7 @@ class NVFP4DenseLinearMethod:
                 rmat_t_bf16=None,
             )
             return (out, None) if defer_scale else out
-        if gdn_mode == "fused_128" and x.shape[0] <= 32:
+        if gdn_mode == "fused_128" and x.shape[0] <= 32 and normed_out is None:
             z_in = (z * z_scale.to(z.dtype)[:, None]) if z_scale is not None else z
             out = w4a16_nvfp4_gemv_norm_gated(
                 x,
@@ -631,13 +643,19 @@ class NVFP4DenseLinearMethod:
             rht_signs,
             head_dim=group_size,
             sigmoid_gate=sigmoid_gate,
+            normed_out=normed_out,
             z_scale=z_scale,
         )
         cfg = getattr(layer, "_gemv_cfg", None)
         if callable(cfg):
             cfg = cfg(x.shape[0])
         out = w4a16_nvfp4_gemv(
-            x_rot, layer.nvfp4_wq, layer.nvfp4_bs, layer.nvfp4_gscale, cfg=cfg
+            x_rot,
+            layer.nvfp4_wq,
+            layer.nvfp4_bs,
+            layer.nvfp4_gscale,
+            cfg=cfg,
+            allow_outproj_v3=not getattr(layer, "_loop_disable_sub5ms", False),
         )
         return (out, None) if defer_scale else out
 
@@ -751,7 +769,14 @@ class NVFP4DenseLinearMethod:
             y = torch.empty((M, N), dtype=torch.bfloat16, device=x.device)
             for m0 in range(0, M, chunk_m):
                 m1 = min(M, m0 + chunk_m)
-                w4a16_nvfp4_gemv(x[m0:m1], wq, bs, gs, out=y[m0:m1])
+                w4a16_nvfp4_gemv(
+                    x[m0:m1],
+                    wq,
+                    bs,
+                    gs,
+                    out=y[m0:m1],
+                    allow_outproj_v3=not getattr(layer, "_loop_disable_sub5ms", False),
+                )
             return (y, None) if defer_scale else y
 
         mode = prefill_mode
@@ -948,6 +973,7 @@ class MXFP4DenseLinearMethod:
         eps: float,
         sigmoid_gate: bool = False,
         bias: Optional[torch.Tensor] = None,
+        normed_out: Optional[torch.Tensor] = None,
     ) -> Optional[torch.Tensor]:
         if bias is not None or not self._ok(layer, x):
             return None
@@ -976,6 +1002,7 @@ class MXFP4DenseLinearMethod:
             rht_signs,
             head_dim=group_size,
             sigmoid_gate=sigmoid_gate,
+            normed_out=normed_out,
         )
         cfg = getattr(layer, "_gemv_cfg", None)
         if callable(cfg):

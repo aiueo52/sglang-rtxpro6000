@@ -625,16 +625,19 @@ def _fused_gated_rmsnorm_rht_kernel(
     nw_ptr,
     signs_ptr,
     out_ptr,
+    normed_out_ptr,
     z_scale_ptr,
     stride_xm,
     stride_zm,
     stride_om,
+    stride_nm,
     eps,
     HEAD_DIM: tl.constexpr,
     RHT_DIM: tl.constexpr,
     LOG2_RHT: tl.constexpr,
     INV_SQRT_RHT: tl.constexpr,
     SIGMOID_GATE: tl.constexpr,
+    HAS_NORMED_OUT: tl.constexpr = False,
     USE_PDL: tl.constexpr = False,
     HAS_Z_SCALE: tl.constexpr = False,
 ):
@@ -666,7 +669,10 @@ def _fused_gated_rmsnorm_rht_kernel(
     else:
         yn = yn * (zf * tl.sigmoid(zf))
     # Match baseline BF16 precision before rotation
-    yn = yn.to(tl.bfloat16).to(tl.float32)
+    yn_bf16 = yn.to(tl.bfloat16)
+    if HAS_NORMED_OUT:
+        tl.store(normed_out_ptr + m * stride_nm + blk * RHT_DIM + offs, yn_bf16)
+    yn = yn_bf16.to(tl.float32)
 
     s = tl.load(signs_ptr + offs).to(tl.float32)
     y_rot = _pease_fwht_1d(yn * s, RHT_DIM, LOG2_RHT, INV_SQRT_RHT)
@@ -683,12 +689,17 @@ def fused_gated_rmsnorm_rht(
     head_dim: int = 128,
     sigmoid_gate: bool = False,
     out: Optional[torch.Tensor] = None,
+    normed_out: Optional[torch.Tensor] = None,
     z_scale: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Compute RHT(RMSNormGated(x, z)) in one kernel launch. x/z: [M, K] bf16."""
     m, k = x.shape
     rht_dim = signs.shape[0]
     assert rht_dim in (head_dim, 2 * head_dim) and k % rht_dim == 0
+    if out is None:
+        out = torch.empty_like(x)
+    if normed_out is not None:
+        assert normed_out is not out and normed_out.shape == x.shape
     if _HB_1K_RHT_CUDA and rht_dim == 256 and head_dim == 128 and x.is_cuda:
         from sglang.srt.layers.quantization.rht256_cuda import (
             fused_gated_rmsnorm_rht256_cuda,
@@ -702,13 +713,14 @@ def fused_gated_rmsnorm_rht(
             signs,
             sigmoid_gate=sigmoid_gate,
             out=out,
+            normed_out=normed_out,
             use_pdl=PDL,
             z_scale=z_scale,
         )
         if res is not None:
             return res
-    if out is None:
-        out = torch.empty_like(x)
+    has_normed_out = normed_out is not None
+    normed_arg = normed_out if has_normed_out else out
     has_z_scale = z_scale is not None
     zs_arg = z_scale.contiguous() if has_z_scale else signs
     _fused_gated_rmsnorm_rht_kernel[(m, k // rht_dim)](
@@ -717,16 +729,19 @@ def fused_gated_rmsnorm_rht(
         norm_weight,
         signs,
         out,
+        normed_arg,
         zs_arg,
         x.stride(0),
         z.stride(0),
         out.stride(0),
+        normed_arg.stride(0),
         eps,
         HEAD_DIM=head_dim,
         RHT_DIM=rht_dim,
         LOG2_RHT=7 if rht_dim == 128 else 8,
         INV_SQRT_RHT=1.0 / math.sqrt(rht_dim),
         SIGMOID_GATE=sigmoid_gate,
+        HAS_NORMED_OUT=has_normed_out,
         USE_PDL=PDL,
         HAS_Z_SCALE=has_z_scale,
         launch_pdl=PDL,
@@ -738,13 +753,17 @@ def fused_gated_rmsnorm_rht(
 @triton.jit
 def _fused_sigmoid_mul_rht256_kernel(
     out_ptr,
+    gated_out_ptr,
     attn_ptr,
     gate_ptr,
     signs_ptr,
+    attn_stride_row,
+    out_stride_row,
+    gated_stride_row,
     gate_stride_row,
     gate_stride_head,
-    hidden_dim: tl.constexpr,
     HEAD_DIM: tl.constexpr,
+    HAS_GATED_OUT: tl.constexpr = False,
     USE_PDL: tl.constexpr = False,
 ):
     """Fused QSA attention output gate (attn * sigmoid(gate)) + RHT-256 in 1 launch."""
@@ -752,14 +771,16 @@ def _fused_sigmoid_mul_rht256_kernel(
     head = tl.program_id(1).to(tl.int64)
     d = tl.arange(0, HEAD_DIM)
     pdl_wait(USE_PDL)
-    attn_off = row * hidden_dim + head * HEAD_DIM + d
-    attn = tl.load(attn_ptr + attn_off).to(tl.float32)
+    attn = tl.load(attn_ptr + row * attn_stride_row + head * HEAD_DIM + d).to(tl.float32)
     gate_off = row * gate_stride_row + head * gate_stride_head + d
     g = tl.load(gate_ptr + gate_off).to(tl.float32)
-    gated = (attn * tl.sigmoid(g)).to(tl.bfloat16).to(tl.float32)
+    gated_bf16 = (attn * tl.sigmoid(g)).to(tl.bfloat16)
+    if HAS_GATED_OUT:
+        tl.store(gated_out_ptr + row * gated_stride_row + head * HEAD_DIM + d, gated_bf16)
+    gated = gated_bf16.to(tl.float32)
     s = tl.load(signs_ptr + d).to(tl.float32)
     y_rot = _pease_fwht_1d(gated * s, HEAD_DIM, 8, 0.0625)
-    tl.store(out_ptr + attn_off, y_rot.to(out_ptr.dtype.element_ty))
+    tl.store(out_ptr + row * out_stride_row + head * HEAD_DIM + d, y_rot.to(out_ptr.dtype.element_ty))
     pdl_trigger(USE_PDL)
 
 
@@ -769,16 +790,29 @@ def fused_sigmoid_mul_rht256(
     signs: torch.Tensor,
     inplace: bool = True,
     out: Optional[torch.Tensor] = None,
+    gated_out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Drop-in replacement for fused_sigmoid_mul that also applies per-head RHT-256."""
     assert signs.shape == (256,)
+    if out is None:
+        out = attn_output if inplace else torch.empty_like(attn_output)
+    if gated_out is not None:
+        assert gated_out is not out and gated_out.shape == attn_output.shape
+    if attn_output.shape[0] == 0:
+        return out
     if _HB_1K_RHT_CUDA and attn_output.is_cuda:
         from sglang.srt.layers.quantization.rht256_cuda import (
             fused_sigmoid_mul_rht256_cuda,
         )
 
         res = fused_sigmoid_mul_rht256_cuda(
-            attn_output, gate, signs, inplace=inplace, out=out, use_pdl=PDL
+            attn_output,
+            gate,
+            signs,
+            inplace=inplace,
+            out=out,
+            gated_out=gated_out,
+            use_pdl=PDL,
         )
         if res is not None:
             return res
@@ -794,17 +828,21 @@ def fused_sigmoid_mul_rht256(
         num_heads = hidden_dim // head_dim
         gate_stride_row = gate.stride(0)
         gate_stride_head = head_dim
-    if out is None:
-        out = attn_output if inplace else torch.empty_like(attn_output)
+    has_gated_out = gated_out is not None
+    gated_arg = gated_out if has_gated_out else out
     _fused_sigmoid_mul_rht256_kernel[(num_tokens, num_heads)](
         out,
+        gated_arg,
         attn_output,
         gate,
         signs,
+        attn_output.stride(0),
+        out.stride(0),
+        gated_arg.stride(0),
         gate_stride_row,
         gate_stride_head,
-        hidden_dim=hidden_dim,
         HEAD_DIM=256,
+        HAS_GATED_OUT=has_gated_out,
         USE_PDL=PDL,
         launch_pdl=PDL,
         num_warps=4,

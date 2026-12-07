@@ -142,12 +142,14 @@ __global__ void fused_gated_rmsnorm_rht256_bf16_kernel(
     const void* __restrict__ nw_ptr,
     const float* __restrict__ signs_ptr,
     __nv_bfloat16* __restrict__ out_ptr,
+    __nv_bfloat16* __restrict__ normed_ptr,
     const float* __restrict__ z_scale_ptr,
     int total_blocks,
     int blocks_per_row,
     int64_t stride_xm,
     int64_t stride_zm,
     int64_t stride_om,
+    int64_t stride_nm,
     float eps
 ) {
     const int warp_id = threadIdx.x >> 5;
@@ -209,6 +211,9 @@ __global__ void fused_gated_rmsnorm_rht256_bf16_kernel(
         yn[k] = __bfloat162float(__float2bfloat16_rn(val));
     }
 
+    if (normed_ptr != nullptr) {
+        store_f32_to_bf16x8(normed_ptr + m * stride_nm + col, yn);
+    }
     pdl_trigger_dev(USE_PDL);
     fwht256_warp_presigned(yn, s0, s1, lane);
     store_f32_to_bf16x8(out_ptr + m * stride_om + col, yn);
@@ -217,6 +222,7 @@ __global__ void fused_gated_rmsnorm_rht256_bf16_kernel(
 template <int WARPS_PER_CTA, bool USE_PDL>
 __global__ void fused_sigmoid_mul_rht256_bf16_kernel(
     __nv_bfloat16* __restrict__ out_ptr,
+    __nv_bfloat16* __restrict__ gated_ptr,
     const __nv_bfloat16* __restrict__ attn_ptr,
     const __nv_bfloat16* __restrict__ gate_ptr,
     const float* __restrict__ signs_ptr,
@@ -224,6 +230,7 @@ __global__ void fused_sigmoid_mul_rht256_bf16_kernel(
     int num_heads,
     int64_t attn_stride_row,
     int64_t out_stride_row,
+    int64_t gated_stride_row,
     int64_t gate_stride_row,
     int64_t gate_stride_head
 ) {
@@ -252,6 +259,9 @@ __global__ void fused_sigmoid_mul_rht256_bf16_kernel(
         yn[k] = __bfloat162float(__float2bfloat16_rn(val));
     }
 
+    if (gated_ptr != nullptr) {
+        store_f32_to_bf16x8(gated_ptr + row * gated_stride_row + head * 256 + lane_off, yn);
+    }
     pdl_trigger_dev(USE_PDL);
     fwht256_warp_presigned(yn, s0, s1, lane);
     store_f32_to_bf16x8(out_ptr + row * out_stride_row + head * 256 + lane_off, yn);
@@ -333,11 +343,13 @@ int hb_fused_gated_rmsnorm_rht256_bf16(
     uint64_t nw_ptr,
     uint64_t signs_ptr,
     uint64_t out_ptr,
+    uint64_t normed_ptr,
     int m,
     int blocks_per_row,
     int64_t stride_xm,
     int64_t stride_zm,
     int64_t stride_om,
+    int64_t stride_nm,
     float eps,
     int sigmoid_gate,
     int nw_fp32,
@@ -352,6 +364,7 @@ int hb_fused_gated_rmsnorm_rht256_bf16(
     const void* nwp = reinterpret_cast<const void*>(nw_ptr);
     const auto* sp = reinterpret_cast<const float*>(signs_ptr);
     auto* op = reinterpret_cast<__nv_bfloat16*>(out_ptr);
+    auto* np = reinterpret_cast<__nv_bfloat16*>(normed_ptr);
     const float* zsp = nullptr;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_u64);
 
@@ -359,7 +372,7 @@ int hb_fused_gated_rmsnorm_rht256_bf16(
     launch_kernel_ex( \
         fused_gated_rmsnorm_rht256_bf16_kernel<W, SG, NWF, PDL_B, false>, \
         (total + (W) - 1) / (W), (W) * 32, (PDL_B) ? 1 : 0, stream, \
-        xp, zp, nwp, sp, op, zsp, total, blocks_per_row, stride_xm, stride_zm, stride_om, eps)
+        xp, zp, nwp, sp, op, np, zsp, total, blocks_per_row, stride_xm, stride_zm, stride_om, stride_nm, eps)
 
 #define DISPATCH_W(W) \
     if (sigmoid_gate) { \
@@ -383,12 +396,14 @@ int hb_fused_gated_rmsnorm_rht256_zscale_bf16(
     uint64_t nw_ptr,
     uint64_t signs_ptr,
     uint64_t out_ptr,
+    uint64_t normed_ptr,
     uint64_t z_scale_ptr,
     int m,
     int blocks_per_row,
     int64_t stride_xm,
     int64_t stride_zm,
     int64_t stride_om,
+    int64_t stride_nm,
     float eps,
     int sigmoid_gate,
     int nw_fp32,
@@ -403,6 +418,7 @@ int hb_fused_gated_rmsnorm_rht256_zscale_bf16(
     const void* nwp = reinterpret_cast<const void*>(nw_ptr);
     const auto* sp = reinterpret_cast<const float*>(signs_ptr);
     auto* op = reinterpret_cast<__nv_bfloat16*>(out_ptr);
+    auto* np = reinterpret_cast<__nv_bfloat16*>(normed_ptr);
     const auto* zsp = reinterpret_cast<const float*>(z_scale_ptr);
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_u64);
 
@@ -410,7 +426,7 @@ int hb_fused_gated_rmsnorm_rht256_zscale_bf16(
     launch_kernel_ex( \
         fused_gated_rmsnorm_rht256_bf16_kernel<W, SG, NWF, PDL_B, true>, \
         (total + (W) - 1) / (W), (W) * 32, (PDL_B) ? 1 : 0, stream, \
-        xp, zp, nwp, sp, op, zsp, total, blocks_per_row, stride_xm, stride_zm, stride_om, eps)
+        xp, zp, nwp, sp, op, np, zsp, total, blocks_per_row, stride_xm, stride_zm, stride_om, stride_nm, eps)
 
 #define DISPATCH_W_ZS(W) \
     if (sigmoid_gate) { \
@@ -430,6 +446,7 @@ int hb_fused_gated_rmsnorm_rht256_zscale_bf16(
 
 int hb_fused_sigmoid_mul_rht256_bf16(
     uint64_t out_ptr,
+    uint64_t gated_ptr,
     uint64_t attn_ptr,
     uint64_t gate_ptr,
     uint64_t signs_ptr,
@@ -437,6 +454,7 @@ int hb_fused_sigmoid_mul_rht256_bf16(
     int num_heads,
     int64_t attn_stride_row,
     int64_t out_stride_row,
+    int64_t gated_stride_row,
     int64_t gate_stride_row,
     int64_t gate_stride_head,
     int warps_per_cta,
@@ -446,6 +464,7 @@ int hb_fused_sigmoid_mul_rht256_bf16(
     const int total = m * num_heads;
     if (total <= 0) return 0;
     auto* op = reinterpret_cast<__nv_bfloat16*>(out_ptr);
+    auto* gop = reinterpret_cast<__nv_bfloat16*>(gated_ptr);
     const auto* ap = reinterpret_cast<const __nv_bfloat16*>(attn_ptr);
     const auto* gp = reinterpret_cast<const __nv_bfloat16*>(gate_ptr);
     const auto* sp = reinterpret_cast<const float*>(signs_ptr);
@@ -454,18 +473,18 @@ int hb_fused_sigmoid_mul_rht256_bf16(
     if (warps_per_cta == 1) {
         int grid = total;
         return use_pdl
-            ? launch_kernel_ex(fused_sigmoid_mul_rht256_bf16_kernel<1, true>, grid, 32, 1, stream, op, ap, gp, sp, total, num_heads, attn_stride_row, out_stride_row, gate_stride_row, gate_stride_head)
-            : launch_kernel_ex(fused_sigmoid_mul_rht256_bf16_kernel<1, false>, grid, 32, 0, stream, op, ap, gp, sp, total, num_heads, attn_stride_row, out_stride_row, gate_stride_row, gate_stride_head);
+            ? launch_kernel_ex(fused_sigmoid_mul_rht256_bf16_kernel<1, true>, grid, 32, 1, stream, op, gop, ap, gp, sp, total, num_heads, attn_stride_row, out_stride_row, gated_stride_row, gate_stride_row, gate_stride_head)
+            : launch_kernel_ex(fused_sigmoid_mul_rht256_bf16_kernel<1, false>, grid, 32, 0, stream, op, gop, ap, gp, sp, total, num_heads, attn_stride_row, out_stride_row, gated_stride_row, gate_stride_row, gate_stride_head);
     } else if (warps_per_cta == 2) {
         int grid = (total + 1) / 2;
         return use_pdl
-            ? launch_kernel_ex(fused_sigmoid_mul_rht256_bf16_kernel<2, true>, grid, 64, 1, stream, op, ap, gp, sp, total, num_heads, attn_stride_row, out_stride_row, gate_stride_row, gate_stride_head)
-            : launch_kernel_ex(fused_sigmoid_mul_rht256_bf16_kernel<2, false>, grid, 64, 0, stream, op, ap, gp, sp, total, num_heads, attn_stride_row, out_stride_row, gate_stride_row, gate_stride_head);
+            ? launch_kernel_ex(fused_sigmoid_mul_rht256_bf16_kernel<2, true>, grid, 64, 1, stream, op, gop, ap, gp, sp, total, num_heads, attn_stride_row, out_stride_row, gated_stride_row, gate_stride_row, gate_stride_head)
+            : launch_kernel_ex(fused_sigmoid_mul_rht256_bf16_kernel<2, false>, grid, 64, 0, stream, op, gop, ap, gp, sp, total, num_heads, attn_stride_row, out_stride_row, gated_stride_row, gate_stride_row, gate_stride_head);
     } else {
         int grid = (total + 3) / 4;
         return use_pdl
-            ? launch_kernel_ex(fused_sigmoid_mul_rht256_bf16_kernel<4, true>, grid, 128, 1, stream, op, ap, gp, sp, total, num_heads, attn_stride_row, out_stride_row, gate_stride_row, gate_stride_head)
-            : launch_kernel_ex(fused_sigmoid_mul_rht256_bf16_kernel<4, false>, grid, 128, 0, stream, op, ap, gp, sp, total, num_heads, attn_stride_row, out_stride_row, gate_stride_row, gate_stride_head);
+            ? launch_kernel_ex(fused_sigmoid_mul_rht256_bf16_kernel<4, true>, grid, 128, 1, stream, op, gop, ap, gp, sp, total, num_heads, attn_stride_row, out_stride_row, gated_stride_row, gate_stride_row, gate_stride_head)
+            : launch_kernel_ex(fused_sigmoid_mul_rht256_bf16_kernel<4, false>, grid, 128, 0, stream, op, gop, ap, gp, sp, total, num_heads, attn_stride_row, out_stride_row, gated_stride_row, gate_stride_row, gate_stride_head);
     }
 }
 
