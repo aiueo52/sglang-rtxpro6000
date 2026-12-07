@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 from __future__ import annotations
 
 import logging
@@ -956,6 +958,10 @@ class SchedulerBatchResultProcessor:
                     # here; spec already advanced it in _resolve_spec_v2_tokens.
                     self._accept_grammar_tokens(req, next_token_id)
                 req.grammar.finished = req.finished()
+
+        _on_toks = getattr(self.model_worker, "on_tokens_committed_cpu", None)
+        if _on_toks is not None:
+            _on_toks(batch.reqs)
 
         if auxiliary_output is not None:
             self.consume_auxiliary_output(

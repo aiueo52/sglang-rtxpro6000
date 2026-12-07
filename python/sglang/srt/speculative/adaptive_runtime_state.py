@@ -173,9 +173,14 @@ class AdaptiveController:
     @property
     def candidate_steps(self) -> list[int]:
         from sglang.srt.speculative.dl_policy import dl_hostw_steps
+        from sglang.srt.speculative.hybrid_pld import hybrid_pld_extra_steps
 
         # Execution widths do not become candidates in the C1/EMA estimator.
-        return sorted(set(self.params.candidate_steps).union(dl_hostw_steps()))
+        return sorted(
+            set(self.params.candidate_steps)
+            .union(dl_hostw_steps())
+            .union(hybrid_pld_extra_steps())
+        )
 
     def register(self, state: SpecRuntimeState, steps: int | None = None) -> None:
         """Register a pre-built runtime state.
@@ -301,6 +306,9 @@ class AdaptiveController:
         selected_steps = target
         if batch_size == 1:
             target = dl_stepup_steps(target, self._states)
+            pld = getattr(getattr(self.worker, "_draft_worker", None), "_pld_engine", None)
+            if pld is not None and pld.recommended_bs1_steps in self._states:
+                target = pld.recommended_bs1_steps
         if target != self.worker.speculative_num_steps:
             self._activate(target)
         observer = getattr(self.params, "observe_execution_steps", None)

@@ -2510,10 +2510,18 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         )
         layer.register_parameter("w13_weight_scale", w13_weight_scale)
 
-        # TRTLLM and expert-tier replace blockscale_swizzled with an alias to
-        # weight_scale during process_weights_after_loading, so skip the
-        # dead swizzle+allocate here to avoid peak GPU memory fragmentation.
-        if self.enable_flashinfer_trtllm_moe or is_tier:
+        # TRTLLM, expert-tier, and fast-front defer blockscale_swizzled until
+        # process_weights_after_loading (which overwrites/aliases it after weights
+        # load), avoiding ~7.5 GiB of dead VRAM alloc + throwaway swizzle kernels.
+        skip_dead_swizzle = (
+            self.enable_flashinfer_trtllm_moe
+            or is_tier
+            or (
+                os.environ.get("SGLANG_FAST_FRONT") == "1"
+                and os.environ.get("SGLANG_SKIP_DEAD_SWIZZLE_INIT", "1") != "0"
+            )
+        )
+        if skip_dead_swizzle:
             layer.w13_blockscale_swizzled = None
         else:
             layer.w13_blockscale_swizzled = Parameter(
@@ -2533,7 +2541,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         )
         layer.register_parameter("w2_weight_scale", w2_weight_scale)
 
-        if self.enable_flashinfer_trtllm_moe or is_tier:
+        if skip_dead_swizzle:
             layer.w2_blockscale_swizzled = None
         else:
             layer.w2_blockscale_swizzled = Parameter(

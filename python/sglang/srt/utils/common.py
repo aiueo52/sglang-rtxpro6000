@@ -3526,8 +3526,17 @@ def has_fp8_weights_in_checkpoint(model_path: str) -> bool:
                 return fs.exists(f"{model_path}/{name}")
 
         if _exists("model.safetensors.index.json"):
-            with _open("model.safetensors.index.json") as f:
-                weight_map = json.loads(f.read()).get("weight_map", {})
+            if os.path.isdir(model_path):
+                from sglang.srt.model_loader.boot_fast_utils import (
+                    load_safetensors_index_cached,
+                )
+
+                weight_map = load_safetensors_index_cached(
+                    os.path.join(model_path, "model.safetensors.index.json")
+                ).get("weight_map", {})
+            else:
+                with _open("model.safetensors.index.json") as f:
+                    weight_map = json.loads(f.read()).get("weight_map", {})
             expert_files = sorted(
                 {v for k, v in weight_map.items() if "experts" in k and "weight" in k}
             )

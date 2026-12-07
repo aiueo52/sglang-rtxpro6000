@@ -12,7 +12,16 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from sglang.srt.layers.hc_mix_triton import fused_hc_mix, fused_hc_mix_supported
+from sglang.srt.layers.hc_prefill_triton import (
+    HC_PREFILL_MIN_M as _HC_PREFILL_MIN_M,
+    hc_combine_apply_norm_prefill as _hc_combine_apply_norm_prefill,
+    hc_combine_apply_only_prefill as _hc_combine_apply_only_prefill,
+    hc_mix_from_normed_prefill as _hc_mix_from_normed_prefill,
+    hc_prefill_fused_mode as _hc_prefill_fused_mode,
+    hc_prefill_split_winj_enabled as _hc_prefill_split_winj_enabled,
+)
 from sglang.srt.layers.linear import ReplicatedLinear
+from sglang.srt.model_executor.runner import get_is_capture_mode as _hc_get_is_capture_mode
 
 logger = logging.getLogger(__name__)
 
@@ -361,7 +370,7 @@ class GatedResidual(HyperConnectionBase):
             )
             if self._gate_early:
                 self._early_partials_buf = torch.empty(
-                    (32, 8, self.hc_count),
+                    (max(32, _HC_MIX2_MAX_ROWS), 8, self.hc_count),
                     dtype=torch.float32,
                     device=self.block_inject_weight.weight.device,
                 )
@@ -691,12 +700,12 @@ class GatedResidual(HyperConnectionBase):
         )
 
     def _prefill_fused_ok(self, hyper_input: torch.Tensor) -> bool:
-        if hyper_input.dim() != 2 or hyper_input.shape[0] < 129:
-            return False
-        from sglang.srt.layers.hc_prefill_triton import hc_prefill_fused_mode
-        from sglang.srt.model_executor.runner import get_is_capture_mode
-
-        if hc_prefill_fused_mode() == "off" or get_is_capture_mode():
+        if (
+            hyper_input.dim() != 2
+            or hyper_input.shape[0] < _HC_PREFILL_MIN_M
+            or _hc_prefill_fused_mode() == "off"
+            or _hc_get_is_capture_mode()
+        ):
             return False
         return bool(
             self.config.hc_per_branch_norm
@@ -727,9 +736,7 @@ class GatedResidual(HyperConnectionBase):
         return self.input_mix_weight_down.weight, False
 
     def _get_prefill_w_up_fp8(self):
-        from sglang.srt.layers.hc_prefill_triton import hc_prefill_fused_mode
-
-        if hc_prefill_fused_mode() != "fp8":
+        if _hc_prefill_fused_mode() != "fp8":
             return None
         if self._mix2_fp8 is not None:
             _, _, wu_fp8, su = self._mix2_fp8
@@ -764,7 +771,11 @@ class GatedResidual(HyperConnectionBase):
             from sglang.srt.layers.hc_mix2_triton import hc_norm_mix2
 
             w_down, w_up, s_down, s_up = self._mix2_weights()
-            use_k1_gate = _HC_GATE_IN_K1 and self._hb_hc_pack is None
+            use_k1_gate = _HC_GATE_IN_K1 and (
+                self._hb_hc_pack is None
+                or self._hb_hc_pack[0] == "k1_nvfp4_k2_fp8"
+                or (self._hb_hc_pack[0] == "fp8_perm" and hyper_input.shape[0] > 1)
+            )
             up_perm = bool(self._mix2_fp8 is not None and getattr(self, "_mix2_up_permuted", False))
             if self._gate_early_ok(hyper_input) and (
                 getattr(self, "_gate_early", 0) == 1 or use_k1_gate
@@ -784,6 +795,7 @@ class GatedResidual(HyperConnectionBase):
                     hb_pack=self._hb_hc_pack,
                     gate_in_k1=use_k1_gate,
                     w_up_permuted=up_perm,
+                    is_draft=getattr(self, "_hb_is_draft", False),
                 )
                 if gate_partials is not None:
                     return mixed_input, (
@@ -807,6 +819,7 @@ class GatedResidual(HyperConnectionBase):
                 after_normed=side_gate,
                 hb_pack=self._hb_hc_pack,
                 w_up_permuted=up_perm,
+                is_draft=getattr(self, "_hb_is_draft", False),
             )
             if side_partials is not None:
                 return mixed_input, (hyper_input, hyper_input_normed, side_partials)
@@ -955,7 +968,7 @@ class GatedResidual(HyperConnectionBase):
             and hyper_input.dtype == self.block_inject_weight.weight.dtype
             and hyper_input.dtype in (torch.bfloat16, torch.float16)
             and hyper_input.dim() == 2
-            and hyper_input.shape[0] <= 32
+            and hyper_input.shape[0] <= max(32, _HC_MIX2_MAX_ROWS)
         )
 
     def _early_gate(self, hyper_input: torch.Tensor, hyper_input_normed: torch.Tensor):
@@ -1014,6 +1027,7 @@ class GatedResidual(HyperConnectionBase):
         residuals,
         shared_output: Optional[torch.Tensor] = None,
         shared_gate: Optional[torch.Tensor] = None,
+        bo_scale: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         hyper_input, hyper_input_normed = residuals[0], residuals[1]
         gate_partials = residuals[2] if len(residuals) > 2 else None
@@ -1024,9 +1038,11 @@ class GatedResidual(HyperConnectionBase):
 
         if (
             gate_partials is not None
+            and gate_partials.dim() != 2
+            and bo_scale is None
             and block_output.is_cuda
             and block_output.dtype == hyper_input.dtype
-            and block_output.shape[0] <= 32
+            and block_output.shape[0] <= max(32, _HC_MIX2_MAX_ROWS)
             and (
                 shared_output is None
                 or (
@@ -1071,11 +1087,7 @@ class GatedResidual(HyperConnectionBase):
                 )
             )
         ):
-            from sglang.srt.layers.hc_prefill_triton import (
-                hc_combine_apply_only_prefill,
-            )
-
-            return hc_combine_apply_only_prefill(
+            return _hc_combine_apply_only_prefill(
                 hyper_input,
                 block_output,
                 gate_partials,
@@ -1083,7 +1095,11 @@ class GatedResidual(HyperConnectionBase):
                 self.hidden_size,
                 shared_output=shared_output,
                 shared_gate=shared_gate,
+                bo_scale=bo_scale,
             )
+
+        if bo_scale is not None:
+            block_output = block_output * bo_scale.to(block_output.dtype)[:, None]
 
         if shared_output is not None:
             # No fused apply for this shape: reproduce the standalone epilogue.
@@ -1125,7 +1141,7 @@ class GatedResidual(HyperConnectionBase):
                         self.hc_count,
                         self.hidden_size,
                     )
-            if self._split_combine_ok and block_output.shape[0] <= 32:
+            if self._split_combine_ok and block_output.shape[0] <= max(32, _HC_MIX2_MAX_ROWS):
                 from sglang.kernels.ops.elementwise.hc_combine import (
                     hc_combine_split,
                 )
@@ -1168,6 +1184,7 @@ class GatedResidual(HyperConnectionBase):
         shared_gate: Optional[torch.Tensor] = None,
         fused_attr: str = "_apply_mix_fused",
         gate_stream: Optional[torch.cuda.Stream] = None,
+        bo_scale: Optional[torch.Tensor] = None,
     ):
         """Combine this boundary and norm/mix the next one in one launch.
 
@@ -1191,6 +1208,8 @@ class GatedResidual(HyperConnectionBase):
         )
         if (
             gate_partials is not None
+            and gate_partials.dim() != 2
+            and bo_scale is None
             and shared_ok
             and getattr(self, fused_attr, False)
         ):
@@ -1219,7 +1238,11 @@ class GatedResidual(HyperConnectionBase):
                 # both go away.
                 use_k1_gate = (
                     _HC_GATE_IN_K1
-                    and next_hc._hb_hc_pack is None
+                    and (
+                        next_hc._hb_hc_pack is None
+                        or next_hc._hb_hc_pack[0] == "k1_nvfp4_k2_fp8"
+                        or (next_hc._hb_hc_pack[0] == "fp8_perm" and hyper_input.shape[0] > 1)
+                    )
                     and next_hc._gate_early_ok(hyper_input)
                 )
                 up_perm = bool(
@@ -1260,6 +1283,7 @@ class GatedResidual(HyperConnectionBase):
                     hb_pack=next_hc._hb_hc_pack,
                     gate_in_k1=use_k1_gate,
                     w_up_permuted=up_perm,
+                    is_draft=getattr(next_hc, "_hb_is_draft", False),
                 )
                 assert applied is not None
                 if side_partials is not None:
@@ -1269,6 +1293,7 @@ class GatedResidual(HyperConnectionBase):
                 return mixed, (applied, normed, next_partials)
         if (
             shared_output is None
+            and bo_scale is None
             and next_hc._fused_mix_supported(hyper_input)
             and self.hc_count == next_hc.hc_count
             and self.hidden_size == next_hc.hidden_size
@@ -1312,12 +1337,25 @@ class GatedResidual(HyperConnectionBase):
             and block_output.is_cuda
             and block_output.is_contiguous()
         ):
-            from sglang.srt.layers.hc_prefill_triton import (
-                hc_combine_apply_norm_prefill,
-                hc_mix_from_normed_prefill,
+            use_split_winj = (
+                _hc_prefill_split_winj_enabled()
+                and self.hidden_size == 2560
+                and hasattr(next_hc, "block_inject_weight")
+                and next_hc.block_inject_weight.weight.dtype == torch.bfloat16
+                and next_hc.block_inject_weight.weight.is_contiguous()
             )
+            if use_split_winj:
+                inj_part = torch.empty(
+                    (hyper_input.shape[0], next_hc.hc_count, next_hc.hc_count),
+                    dtype=torch.float32,
+                    device=hyper_input.device,
+                )
+                w_inj_arg = next_hc.block_inject_weight.weight
+            else:
+                inj_part = None
+                w_inj_arg = None
 
-            r_new, normed_new = hc_combine_apply_norm_prefill(
+            r_new, normed_new = _hc_combine_apply_norm_prefill(
                 hyper_input,
                 block_output,
                 gate_partials,
@@ -1327,10 +1365,16 @@ class GatedResidual(HyperConnectionBase):
                 next_hc.hc_norm.variance_epsilon,
                 shared_output=shared_output,
                 shared_gate=shared_gate,
+                bo_scale=bo_scale,
                 inplace_r=True,
+                w_inj=w_inj_arg,
+                inj_part_out=inj_part,
             )
-            w_di, has_inj = next_hc._get_prefill_w_down_inj()
-            mixed, next_gate = hc_mix_from_normed_prefill(
+            if use_split_winj:
+                w_di, has_inj = next_hc.input_mix_weight_down.weight, False
+            else:
+                w_di, has_inj = next_hc._get_prefill_w_down_inj()
+            mixed, next_gate = _hc_mix_from_normed_prefill(
                 normed_new,
                 w_di,
                 next_hc.input_mix_weight_up.weight,
@@ -1339,12 +1383,15 @@ class GatedResidual(HyperConnectionBase):
                 next_hc.hidden_size,
                 has_inj=has_inj,
                 w_up_fp8=next_hc._get_prefill_w_up_fp8(),
+                inj_part=inj_part,
             )
             if next_gate is not None:
                 return mixed, (r_new, normed_new, next_gate)
             return mixed, (r_new, normed_new)
         return next_hc.mix(
-            self.combine(block_output, residuals, shared_output, shared_gate),
+            self.combine(
+                block_output, residuals, shared_output, shared_gate, bo_scale=bo_scale
+            ),
             gate_stream=gate_stream,
         )
 
@@ -1374,6 +1421,7 @@ class GatedResidual(HyperConnectionBase):
         )
         if (
             gate_partials is not None
+            and gate_partials.dim() != 2
             and shared_ok
             and getattr(self, "_layer_apply_fused", False)
         ):
@@ -1423,6 +1471,7 @@ class GatedResidual(HyperConnectionBase):
                         )
                     ),
                     hb_pack=next_hc._hb_hc_pack,
+                    is_draft=getattr(next_hc, "_hb_is_draft", False),
                 )
                 assert applied is not None
                 return mixed, applied

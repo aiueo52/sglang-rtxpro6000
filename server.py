@@ -34,6 +34,25 @@ if __name__ == "__main__" and os.environ.get("SGLANG_PLE_EARLY_READ") == "1":
         print(f"[ple-early] not started: {type(_pe_exc).__name__}", file=sys.stderr)
 
 
+if (
+    __name__ == "__main__"
+    and os.environ.get("SGLANG_FAST_FRONT") == "1"
+    and os.environ.get("SGLANG_PREFORK_SCHEDULER", "1") != "0"
+):
+    try:  # Pre-fork single-threaded scheduler worker BEFORE torch/threads exist.
+        _pf_spec = importlib.util.spec_from_file_location(
+            "_sglang_prefork_scheduler",
+            Path(__file__).resolve().parent
+            / "python/sglang/srt/entrypoints/_prefork_scheduler.py",
+        )
+        _pf_mod = importlib.util.module_from_spec(_pf_spec)
+        sys.modules["_sglang_prefork_scheduler"] = _pf_mod
+        _pf_spec.loader.exec_module(_pf_mod)
+        _pf_mod.maybe_prefork(sys.argv, str(Path(__file__).resolve().parent))
+    except Exception as _pf_exc:
+        print(f"[prefork-sched] not started: {type(_pf_exc).__name__}", file=sys.stderr)
+
+
 # With SGLANG_IMPORT_GC_OFF=1 the cyclic GC stays off while this process imports
 # (~2,000 passes, ~1.5 s per process). Back on: the launcher after it spawns the scheduler, the
 # scheduler at target load begin (after a freeze), the detokenizer at start, and every process
@@ -59,7 +78,10 @@ if __name__ in ("__main__", "__mp_main__") and os.environ.get("SGLANG_TACTIC_ROW
     else:
         _compat.install()
 
-if __name__ in ("__main__", "__mp_main__") and os.environ.get("SGLANG_SM120_LOWM_MOE", "0").lower() in ("1", "true", "yes", "on"):
+if __name__ in ("__main__", "__mp_main__") and (
+    os.environ.get("SGLANG_SM120_LOWM_MOE", "0").lower() in ("1", "true", "yes", "on")
+    or os.environ.get("SGLANG_EXPERT_TIER_MOE_OPT", "0").lower() in ("1", "true", "yes", "on")
+):
     _lmspec = importlib.util.spec_from_file_location(
         "_flash_next_lowm_moe_compat", Path(__file__).resolve().with_name("lowm_moe_compat.py"))
     _lmcompat = importlib.util.module_from_spec(_lmspec)

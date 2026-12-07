@@ -162,6 +162,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
     """
 
     uses_state_checkpoints = True
+    supports_pre_l2normed_alpha_beta = True
 
     def __init__(self):
         (
@@ -473,33 +474,54 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         state_checkpoint_cu_starts: Optional[torch.Tensor] = None,
         num_state_checkpoints: int = 0,
         state_checkpoint_every_n_tokens: int = 0,
+        pre_l2normed: bool = False,
+        alpha_beta_ready: bool = False,
+        ssm_cache_indices_i64: Optional[torch.Tensor] = None,
+        cu_seqlens_i64: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> tuple:
-        from sglang.kernels.ops.attention.fla.l2norm import l2norm_fwd
-
         total_seq_len = q.shape[1]
         num_v_heads = v.shape[2]
         head_v_dim = v.shape[3]
 
-        q_fi = l2norm_fwd(q[0].contiguous())
-        k_fi = l2norm_fwd(k[0].contiguous())
-        v_fi = v[0].contiguous()
+        if pre_l2normed:
+            q_fi = q[0] if q[0].is_contiguous() else q[0].contiguous()
+            k_fi = k[0] if k[0].is_contiguous() else k[0].contiguous()
+            v_fi = v[0] if v[0].is_contiguous() else v[0].contiguous()
+        else:
+            from sglang.kernels.ops.attention.fla.l2norm import l2norm_fwd
+
+            q_fi = l2norm_fwd(q[0].contiguous())
+            k_fi = l2norm_fwd(k[0].contiguous())
+            v_fi = v[0].contiguous()
 
         # g (alpha) and beta: [1, seq, HV] -> [seq, HV], float32 for FlashInfer
-        alpha_fi = torch.exp(g[0].to(torch.float32))
-        beta_fi = beta[0].to(torch.float32)
+        if alpha_beta_ready:
+            alpha_fi = g[0]
+            beta_fi = beta[0]
+        else:
+            alpha_fi = torch.exp(g[0].to(torch.float32))
+            beta_fi = beta[0].to(torch.float32)
 
         if self.use_state_pool:
             # Negative indices (e.g. -1) are padding markers for slots not yet
             # assigned to a real sequence; clamp them to 0 (the reserved dummy
             # slot) so the FlashInfer kernel never reads out-of-bounds state.
-            ssm_cache_indices = cache_indices.clamp(min=0).to(torch.int64)
+            ssm_cache_indices = (
+                ssm_cache_indices_i64
+                if ssm_cache_indices_i64 is not None
+                else cache_indices.clamp(min=0).to(torch.int64)
+            )
             initial_state_fi = (
                 ssm_states[ssm_cache_indices].to(torch.float32)
                 if self._prefill_needs_fp32_state
                 else ssm_states[ssm_cache_indices].contiguous()
             )
-            cu_seqlens = query_start_loc.to(torch.int64)  # kernel requires int64
+            cu_seqlens = (
+                cu_seqlens_i64
+                if cu_seqlens_i64 is not None
+                else query_start_loc.to(torch.int64)
+            )
         else:
             # SM90: preserve original negative-index handling (remap to last slot).
             ssm_cache_indices = torch.where(
@@ -509,7 +531,11 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
             ).to(torch.int64)
             # State must be float32; kernel requires int64 cu_seqlens.
             initial_state_fi = ssm_states[ssm_cache_indices].to(torch.float32)
-            cu_seqlens = query_start_loc.to(torch.int64)
+            cu_seqlens = (
+                cu_seqlens_i64
+                if cu_seqlens_i64 is not None
+                else query_start_loc.to(torch.int64)
+            )
 
         # Keep final state and checkpoints in the same kernel state dtype.
         output_state_fi = torch.empty_like(initial_state_fi)
@@ -520,6 +546,9 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
             if num_state_checkpoints > 0
             else None
         )
+        # Avoid 4-kernel CP launch overhead for short/medium prefills (<=1024);
+        # warmup_prefill already warms use_cp=False at boot.
+        use_cp_arg = False if (self._prefill_needs_fp32_state and total_seq_len <= 1024) else "auto"
         output_fi, output_state_fi = self._prefill_fn(
             q=q_fi,
             k=k_fi,
@@ -535,6 +564,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
             state_checkpoints=state_checkpoints,
             checkpoint_cu_starts=state_checkpoint_cu_starts,
             checkpoint_every_n_tokens=state_checkpoint_every_n_tokens,
+            use_cp=use_cp_arg,
         )
 
         # Write back state to pool
@@ -616,6 +646,24 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         # pool, or Triton with a flat k/v stash otherwise).
         if self.use_state_pool:
             if get_exec().mamba.gdn_mtp_cache_mode == "none":
+                if 16 < draft_token_num <= 32:
+                    from sglang.srt.layers.attention.linear.kernels.gdn_wy_t32 import (
+                        gdn_wy_output_only_t32,
+                    )
+
+                    output_wy = gdn_wy_output_only_t32(
+                        A_log=self._const(A_log, as_float=True),
+                        a=a_mtp,
+                        dt_bias=self._const(dt_bias),
+                        q=query_mtp,
+                        k=key_mtp,
+                        v=value_mtp,
+                        b=b_mtp,
+                        initial_state_source=ssm_states,
+                        initial_state_indices=cache_indices[:batch_size],
+                    )
+                    return output_wy.reshape(1, seq_len, num_v_heads, head_v_dim)
+
                 from flashinfer.gdn_kernels import (
                     gated_delta_rule_mtp_wy_output_only,
                 )

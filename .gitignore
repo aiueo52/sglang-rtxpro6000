@@ -285,3 +285,6 @@ internal-docs/
 
 /flashinfer-vt/
 /flashinfer-vtoea/
+bench/runs/
+*.orig
+*.rej

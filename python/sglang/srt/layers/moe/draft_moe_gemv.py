@@ -308,6 +308,39 @@ def draft_moe_gemv(
     hidden = w13_weight.shape[2] * 2
     routes = topk_ids.shape[1]
     out = torch.empty((1, hidden), dtype=torch.bfloat16, device=hidden_states.device)
+    if inter == 640 and hidden == 2560 and routes == 10:
+        from sglang.srt.speculative.sm120_draft_fast import (
+            DRAFT_MOE_BF16_DOT,
+            DRAFT_MOE_FC1_MODE,
+            DRAFT_MOE_FC2_MODE,
+            DRAFT_MOE_STREAM_W,
+            SM120_DRAFT_MOE,
+            SM120_DRAFT_PDL,
+            load_sm120_draft_fast,
+        )
+
+        if SM120_DRAFT_MOE:
+            ext = load_sm120_draft_fast()
+            if ext is not None:
+                ext.run_draft_moe_m1(
+                    hidden_states,
+                    topk_ids,
+                    topk_weights,
+                    w13_weight.view(torch.uint8),
+                    w13_blockscale_swizzled.view(torch.uint8),
+                    w13_weight_scale_2,
+                    w2_weight.view(torch.uint8),
+                    w2_blockscale_swizzled.view(torch.uint8),
+                    w2_weight_scale_2,
+                    workspace.act,
+                    out,
+                    DRAFT_MOE_FC1_MODE,
+                    DRAFT_MOE_FC2_MODE,
+                    DRAFT_MOE_BF16_DOT,
+                    DRAFT_MOE_STREAM_W,
+                    SM120_DRAFT_PDL and bool(PDL),
+                )
+                return out
     _draft_moe_up_gate_kernel[(inter // cfg.block_n1, routes)](
         hidden_states,
         topk_ids,

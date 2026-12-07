@@ -755,8 +755,9 @@ def resolve_safetensors_files(
 
     # Iterate through the weight_map (weight_name: safetensors files)
     # to identify weights that we should use.
-    with open(index_file_name) as f:
-        weight_map = json.load(f)["weight_map"]
+    from sglang.srt.model_loader.boot_fast_utils import load_safetensors_index_cached
+
+    weight_map = load_safetensors_index_cached(index_file_name)["weight_map"]
     shard_paths = {
         shard: os.path.join(hf_folder, shard) for shard in set(weight_map.values())
     }
@@ -1751,6 +1752,11 @@ class _WeightDirectReadHandle:
         self._consumer_wait = self._reader_wait = 0.0
         self._peak_held = self._over_budget = self._errors = 0
         self.fallback = 0
+        from sglang.srt.model_loader.boot_fast_utils import should_use_page_cache_reads
+
+        self._use_direct = not should_use_page_cache_reads(
+            "SGLANG_WEIGHT_DIRECT_PAGE_CACHE"
+        )
 
     def start(self, keys_by_file, *, sparse=False):
         if (
@@ -1870,18 +1876,24 @@ class _WeightDirectReadHandle:
     def _read_span(self, span, buffer):
         if buffer is None:
             buffer = mmap.mmap(-1, span.size, flags=mmap.MAP_PRIVATE)
-        fd = os.open(self.files[span.shard], os.O_RDONLY | os.O_DIRECT)
+        direct = self._use_direct
+        fd = os.open(
+            self.files[span.shard], os.O_RDONLY | (os.O_DIRECT if direct else 0)
+        )
         offset = span.start
         try:
             with memoryview(buffer) as target:
                 while offset < span.end and not self._cancel.is_set():
                     relative = offset - span.start
-                    length = min(self._block_bytes, span.size - relative)
+                    if direct:
+                        length = min(self._block_bytes, span.size - relative)
+                    else:
+                        length = min(self._block_bytes, span.end - offset)
                     with target[relative : relative + length] as block:
                         count = os.preadv(fd, [block], offset)
                     offset += count
                     if offset < span.end and (
-                        not count or count % _DIRECT_READ_ALIGNMENT
+                        not count or (direct and count % _DIRECT_READ_ALIGNMENT)
                     ):
                         raise EOFError("Short direct read before the end of a tensor")
         finally:
@@ -1939,7 +1951,7 @@ class _WeightDirectReadHandle:
             "Weight direct read: read %.4f GiB of %.4f GiB (%d/%d shards) in %.3f s; "
             "%d threads, span %d MiB, ahead %.6g GiB, consumer wait %.3f s, "
             "reader wait %.3f s, peak held %.4f GiB, over budget %d, "
-            "fallback %d, errors %d",
+            "fallback %d, errors %d, direct=%s",
             self._bytes_read / gib,
             self._total_bytes / gib,
             len(self._shards_read),
@@ -1954,6 +1966,7 @@ class _WeightDirectReadHandle:
             self._over_budget,
             self.fallback,
             self._errors,
+            self._use_direct,
         )
 
 

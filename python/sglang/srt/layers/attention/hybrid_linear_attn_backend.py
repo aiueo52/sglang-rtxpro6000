@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import bisect
 import logging
+import os
 from typing import TYPE_CHECKING, Optional, Union
 
 import torch
@@ -1038,6 +1039,7 @@ class HybridLinearAttnBackend(AttentionBackend):
         # -1-masked to reserved slot 0 / step 0 for non-crossing requests).
         self._rec_track_idx_buf: Optional[torch.Tensor] = None
         self._rec_track_steps_buf: Optional[torch.Tensor] = None
+        self._rec_any_boundary: Optional[torch.Tensor] = None
         self._rec_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         # Per-bucket graphs for the boundary pass, captured alongside _rec_graphs
         # only when mamba radix tracking is enabled. Empty when tracking is off or
@@ -1524,6 +1526,13 @@ class HybridLinearAttnBackend(AttentionBackend):
         _out_idx = _init_idx if out_idx_buf is init_idx_buf else out_idx_buf[:n]
         _acc_steps = acc_steps_buf[:n]
         _T = self.linear_attn_backend._no_cache_draft_token_num
+        use_wy_recover_t32 = (
+            16 < _T <= 32 and os.environ.get("SGLANG_GDN_WY_RECOVER_T32", "1") == "1"
+        )
+        if use_wy_recover_t32:
+            from sglang.srt.layers.attention.linear.kernels.gdn_wy_t32 import (
+                gdn_wy_recover_t32,
+            )
         for layer_id, stash in stash_per_layer.items():
             layer_ssm_states = pool.mamba2_layer_cache(layer_id).temporal
             # The FI path always stashes conv_dims (never k/v), so k/v come from
@@ -1534,24 +1543,38 @@ class HybridLinearAttnBackend(AttentionBackend):
             k_pv, v_pv = self._persist_kv(layer_id, conv_dims, n, _T)
             q_k = k_pv.view(n, _T, k_pv.shape[2], k_pv.shape[3])
             v_bat = v_pv.view(n, _T, v_pv.shape[2], v_pv.shape[3])
-            gated_delta_rule_mtp(
-                A_log=stash["A_log_f32"],
-                a=stash["a"][:n],
-                dt_bias=stash["dt_bias"],
-                q=q_k,
-                k=q_k,
-                v=v_bat,
-                b=stash["b"][:n],
-                initial_state_source=layer_ssm_states,
-                initial_state_indices=_init_idx,
-                output_state_indices=_out_idx,
-                accepted_steps=_acc_steps,
-                disable_state_update=False,
-                disable_output=True,
-                use_qk_l2norm_in_kernel=True,
-                scale=None,
-                output=None,
-            )
+            if use_wy_recover_t32:
+                gdn_wy_recover_t32(
+                    A_log=stash["A_log_f32"],
+                    a=stash["a"][:n],
+                    dt_bias=stash["dt_bias"],
+                    k=q_k,
+                    v=v_bat,
+                    b=stash["b"][:n],
+                    initial_state_source=layer_ssm_states,
+                    initial_state_indices=_init_idx,
+                    output_state_indices=_out_idx,
+                    accepted_steps=_acc_steps,
+                )
+            else:
+                gated_delta_rule_mtp(
+                    A_log=stash["A_log_f32"],
+                    a=stash["a"][:n],
+                    dt_bias=stash["dt_bias"],
+                    q=q_k,
+                    k=q_k,
+                    v=v_bat,
+                    b=stash["b"][:n],
+                    initial_state_source=layer_ssm_states,
+                    initial_state_indices=_init_idx,
+                    output_state_indices=_out_idx,
+                    accepted_steps=_acc_steps,
+                    disable_state_update=False,
+                    disable_output=True,
+                    use_qk_l2norm_in_kernel=True,
+                    scale=None,
+                    output=None,
+                )
 
     def _rec_pad_to_bucket(self, batch_size: int) -> Optional[int]:
         """Smallest captured bucket >= batch_size, or None if no warmup graphs
@@ -1628,6 +1651,20 @@ class HybridLinearAttnBackend(AttentionBackend):
         # tracking is on. Tracking is a server-level setting, so this is decided
         # once here; batches that carry no track indices simply skip the replay.
         capture_boundary = mamba_extra_buffer_enabled()
+        use_cond_boundary = (
+            capture_boundary
+            and os.environ.get("SGLANG_GDN_BOUNDARY_COND", "0") == "1"
+            and all(
+                callable(getattr(torch.cuda.CUDAGraph, n, None))
+                for n in (
+                    "get_currently_capturing_graph",
+                    "begin_capture_to_if_node",
+                    "end_capture_to_conditional_node",
+                )
+            )
+        )
+        if use_cond_boundary and self._rec_any_boundary is None:
+            self._rec_any_boundary = torch.ones((), dtype=torch.bool, device=dev)
 
         self._ensure_recovery_stream()
 
@@ -1684,15 +1721,31 @@ class HybridLinearAttnBackend(AttentionBackend):
                         stream=self._recovery_stream,
                         capture_error_mode="thread_local",
                     ):
-                        self._fi_recovery_launch(
-                            B,
-                            stash_per_layer,
-                            pool,
-                            gated_delta_rule_mtp,
-                            init_idx_buf=self._rec_state_idx_buf,
-                            out_idx_buf=self._rec_track_idx_buf,
-                            acc_steps_buf=self._rec_track_steps_buf,
-                        )
+                        if use_cond_boundary:
+                            cap_g = torch.cuda.CUDAGraph.get_currently_capturing_graph()
+                            cap_g.begin_capture_to_if_node(self._rec_any_boundary)
+                            try:
+                                self._fi_recovery_launch(
+                                    B,
+                                    stash_per_layer,
+                                    pool,
+                                    gated_delta_rule_mtp,
+                                    init_idx_buf=self._rec_state_idx_buf,
+                                    out_idx_buf=self._rec_track_idx_buf,
+                                    acc_steps_buf=self._rec_track_steps_buf,
+                                )
+                            finally:
+                                cap_g.end_capture_to_conditional_node()
+                        else:
+                            self._fi_recovery_launch(
+                                B,
+                                stash_per_layer,
+                                pool,
+                                gated_delta_rule_mtp,
+                                init_idx_buf=self._rec_state_idx_buf,
+                                out_idx_buf=self._rec_track_idx_buf,
+                                acc_steps_buf=self._rec_track_steps_buf,
+                            )
                     self._rec_boundary_graphs[B] = gb
             self._rec_capture_bs = buckets
             if get_spec().speculative_adaptive:
@@ -1705,11 +1758,17 @@ class HybridLinearAttnBackend(AttentionBackend):
                     ), f"Missing adaptive GDN boundary graphs: {capture_bs}"
             logger.info(
                 "[gdn_recovery] captured %d recovery cuda graphs (buckets=%s, "
-                "boundary=%s)",
+                "boundary=%s, cond_if=%s)",
                 len(buckets),
                 buckets,
                 capture_boundary,
+                use_cond_boundary,
             )
+            if use_cond_boundary:
+                print(
+                    f"[hb-gdn-boundary-cond] active: captured {len(buckets)} conditional boundary graphs (buckets={buckets})",
+                    flush=True,
+                )
         except Exception as e:
             if get_spec().speculative_adaptive:
                 raise AssertionError(
@@ -1853,6 +1912,8 @@ class HybridLinearAttnBackend(AttentionBackend):
                 # checkpoint with h_0 — but that mask applies in place on the
                 # stable buffer below, which avoids torch.where's output alloc.
                 crossed = mamba_steps_to_track >= 0
+                if self._rec_any_boundary is not None:
+                    torch.any(crossed, out=self._rec_any_boundary)
                 refresh_dsts += [
                     self._rec_track_idx_buf[:B],
                     self._rec_track_steps_buf[:B],

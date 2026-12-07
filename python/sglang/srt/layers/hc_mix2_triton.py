@@ -57,10 +57,13 @@ from sglang.kernels.triton_pdl import PDL, pdl_trigger, pdl_wait
 
 logger = logging.getLogger(__name__)
 _HC_MIX2_MAX_ROWS = int(os.environ.get("SGLANG_HC_MIX2_MAX_ROWS", "16"))
-if not 16 <= _HC_MIX2_MAX_ROWS <= 64:
-    raise ValueError("SGLANG_HC_MIX2_MAX_ROWS must be in [16, 64]")
+if not 16 <= _HC_MIX2_MAX_ROWS <= 128:
+    raise ValueError("SGLANG_HC_MIX2_MAX_ROWS must be in [16, 128]")
 _HC_MIX2_LOGGED_WIDE: set[int] = set()
 _LOGGED_HC_GATE_K1 = False
+_SM120_HC_CUDA = int(os.environ.get("SGLANG_SM120_HC_MIX2_CUDA", "0"))
+_SM120_HC_K2_MAX_M = int(os.environ.get("SGLANG_SM120_HC_K2_MAX_M", "16"))
+_LOGGED_SM120_HC_CUDA = False
 _LOGGED_HC_UP_PERM = False
 
 
@@ -701,6 +704,7 @@ def hc_norm_mix2(
     hb_pack: tuple | None = None,
     gate_in_k1: bool = False,
     w_up_permuted: bool = False,
+    is_draft: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Per-branch Gemma RMSNorm followed by the gated low-rank mix.
 
@@ -743,6 +747,54 @@ def hc_norm_mix2(
         lowrank = w_down.shape[0]
     rows, k = hyper_input.shape
     device = hyper_input.device
+    if rows > 64:
+        # Seamless 64-row chunking for M=65..128 (e.g. minigun32 c=32 S=2 M=96):
+        # keeps SMEM within 64-row budget while retaining fused k1_nvfp4_k2_fp8 + FUSE_GATE_K1.
+        mixed_all = torch.empty((rows, hs), dtype=hyper_input.dtype, device=device)
+        normed_all = torch.empty_like(hyper_input)
+        gate_all = None
+        applied_all = torch.empty_like(hyper_input) if apply_inputs is not None else None
+        for m0 in range(0, rows, 64):
+            m1 = min(rows, m0 + 64)
+            app_slice = (
+                tuple(t[m0:m1] if t is not None else None for t in apply_inputs)
+                if apply_inputs is not None
+                else None
+            )
+            res = hc_norm_mix2(
+                hyper_input[m0:m1],
+                norm_w,
+                eps,
+                w_down,
+                w_up,
+                hc,
+                hs,
+                config=config,
+                s_down=s_down,
+                s_up=s_up,
+                inject_weight=inject_weight,
+                apply_inputs=app_slice,
+                after_normed=None,
+                hb_pack=hb_pack,
+                gate_in_k1=gate_in_k1,
+                w_up_permuted=w_up_permuted,
+                is_draft=is_draft,
+            )
+            mixed_all[m0:m1].copy_(res[0])
+            normed_all[m0:m1].copy_(res[1])
+            if len(res) >= 3 and res[2] is not None:
+                if gate_all is None:
+                    gate_all = torch.empty((rows, *res[2].shape[1:]), dtype=res[2].dtype, device=device)
+                gate_all[m0:m1].copy_(res[2])
+            if len(res) >= 4 and res[3] is not None and applied_all is not None:
+                applied_all[m0:m1].copy_(res[3])
+        if after_normed is not None:
+            after_normed(normed_all)
+        if apply_inputs is not None:
+            return mixed_all, normed_all, gate_all, applied_all
+        if inject_weight is not None:
+            return mixed_all, normed_all, gate_all
+        return mixed_all, normed_all
     rows_pad = 16 if rows <= 16 else (32 if rows <= 32 else 64)
     if rows > 16 and rows not in _HC_MIX2_LOGGED_WIDE:
         _HC_MIX2_LOGGED_WIDE.add(rows)
@@ -786,7 +838,12 @@ def hc_norm_mix2(
     x_for_mix = applied if fuse_apply else hyper_input
     fuse_gate_k1 = (
         gate_in_k1
-        and hb_pack is None
+        and not (is_draft and rows == 1)
+        and (
+            hb_pack is None
+            or hb_pack[0] == "k1_nvfp4_k2_fp8"
+            or (hb_pack[0] == "fp8_perm" and rows > 1)
+        )
         and inject_weight is not None
         and not redundant_stats
         and read_normed
@@ -816,6 +873,132 @@ def hc_norm_mix2(
             _LOGGED_HC_UP_PERM = True
             logger.info("[hb-normal-exact] HC Mix2 K2 pre-permuted w_up [HS,HC,LOWRANK] active")
     normed = torch.empty_like(hyper_input)
+    if (
+        is_draft
+        and rows == 1
+        and hc == 4
+        and hs == 2560
+        and lowrank == 320
+        and not redundant_stats
+        and read_normed
+        and single_tile
+        and not fuse_gate_k1
+        and (
+            (hb_pack is not None and hb_pack[0] in ("k1_nvfp4_k2_fp8", "fp8_perm"))
+            or (hb_pack is None and w_fp8)
+        )
+    ):
+        from sglang.srt.speculative.sm120_draft_fast import (
+            DRAFT_HC_K1_RPC,
+            DRAFT_HC_K2_JPC,
+            SM120_DRAFT_HC,
+            SM120_DRAFT_PDL,
+            load_sm120_draft_fast,
+        )
+
+        if SM120_DRAFT_HC:
+            ext = load_sm120_draft_fast()
+            if ext is not None:
+                pdl_on = SM120_DRAFT_PDL and bool(PDL)
+                inv_rms = torch.empty((1, hc), dtype=torch.float32, device=device)
+                t_act = torch.empty((lowrank,), dtype=torch.bfloat16, device=device)
+                ext.run_hc_k0_stats_m1(
+                    hyper_input,
+                    norm_w,
+                    applied if fuse_apply else None,
+                    normed,
+                    inv_rms,
+                    inject_weight if fuse_gate else None,
+                    gate_partials if fuse_gate else None,
+                    prev_block_output if fuse_apply else None,
+                    prev_partials if fuse_apply else None,
+                    prev_shared if fuse_shared else None,
+                    prev_sgate if fuse_shared else None,
+                    float(eps),
+                    pdl_on,
+                )
+                if after_normed is not None:
+                    after_normed(normed)
+                if hb_pack is not None and hb_pack[0] == "k1_nvfp4_k2_fp8":
+                    ext.run_hc_mix_nvfp4_k2_fp8_m1(
+                        normed,
+                        hb_pack[1],
+                        hb_pack[2],
+                        hb_pack[3],
+                        hb_pack[4],
+                        hb_pack[5],
+                        t_act,
+                        mixed,
+                        DRAFT_HC_K1_RPC,
+                        DRAFT_HC_K2_JPC,
+                        pdl_on,
+                    )
+                elif hb_pack is not None and hb_pack[0] == "fp8_perm":
+                    ext.run_hc_mix_fp8_m1(
+                        normed,
+                        hb_pack[1],
+                        hb_pack[2],
+                        hb_pack[3],
+                        hb_pack[4],
+                        t_act,
+                        mixed,
+                        True,
+                        DRAFT_HC_K1_RPC,
+                        DRAFT_HC_K2_JPC,
+                        pdl_on,
+                    )
+                else:
+                    ext.run_hc_mix_fp8_m1(
+                        normed,
+                        w_down,
+                        s_down,
+                        w_up,
+                        s_up,
+                        t_act,
+                        mixed,
+                        bool(w_up_permuted),
+                        DRAFT_HC_K1_RPC,
+                        DRAFT_HC_K2_JPC,
+                        pdl_on,
+                    )
+                if apply_inputs is not None:
+                    return mixed, normed, gate_partials, applied
+                if inject_weight is not None:
+                    return mixed, normed, gate_partials
+                return mixed, normed
+    _use_sm120_hc = (
+        _SM120_HC_CUDA > 0
+        and hc == 4
+        and hs == 2560
+        and lowrank == 320
+        and 1 <= rows <= _SM120_HC_K2_MAX_M
+        and not redundant_stats
+        and read_normed
+        and single_tile
+        and hyper_input.dtype == torch.bfloat16
+    )
+    _use_sm120_k0 = _use_sm120_hc and _SM120_HC_CUDA in (1, 2)
+    _use_sm120_k1 = (
+        _use_sm120_hc
+        and _SM120_HC_CUDA == 2
+        and not fuse_gate_k1
+        and rows <= 8
+        and hb_pack is not None
+        and hb_pack[0] == "k1_nvfp4_k2_fp8"
+    )
+    _dk = None
+    if _use_sm120_hc:
+        from sglang.srt.layers.quantization import sm120_decode_kernels as _dk
+        global _LOGGED_SM120_HC_CUDA
+        if not _LOGGED_SM120_HC_CUDA and not torch.cuda.is_current_stream_capturing():
+            _LOGGED_SM120_HC_CUDA = True
+            logger.info(
+                "[hb-v4-sub5ms] SM120 CUDA HC Mix2 active (mode=%d, k0_cuda=%s, k1_cuda_m<=8=%s, k2_cuda=True)",
+                _SM120_HC_CUDA,
+                _use_sm120_k0,
+                _SM120_HC_CUDA == 2,
+            )
+
     if redundant_stats:
         # No K0 to fold the clear into, so the graph carries a 20 KB memset.
         t_raw = torch.zeros((rows_pad, lowrank), dtype=torch.float32, device=device)
@@ -823,40 +1006,64 @@ def hc_norm_mix2(
     else:
         t_raw = torch.empty((rows_pad, lowrank), dtype=torch.float32, device=device)
         inv_rms = torch.empty((rows_pad, hc), dtype=torch.float32, device=device)
-        num_tasks = rows * hc
-        zero_span = rows * lowrank
-        _hc_branch_stats_kernel[(num_tasks,)](
-            x_for_mix,
-            norm_w,
-            inv_rms,
-            normed,
-            t_raw,
-            inject_weight if fuse_gate else normed,
-            gate_partials if (fuse_gate or fuse_gate_k1) else t_raw,
-            hyper_input,
-            prev_block_output,
-            prev_partials,
-            prev_shared,
-            prev_sgate,
-            num_tasks,
-            zero_span,
-            k,
-            hs,
-            eps,
-            HC=hc,
-            BLOCK_S=config.stats_block,
-            ZERO_BLOCK=max(64, triton.next_power_of_2(zero_span // num_tasks)),
-            WRITE_NORMED=read_normed,
-            SINGLE_TILE=single_tile,
-            FUSE_GATE=fuse_gate,
-            FUSE_APPLY=fuse_apply,
-            FUSE_SHARED=fuse_shared,
-            PREV_SPLITS=prev_splits,
-            ZERO_GATE_PARTIALS=fuse_gate_k1,
-            USE_PDL=PDL,
-            launch_pdl=PDL,
-            num_warps=config.stats_warps,
-        )
+        if _use_sm120_k0 and not fuse_gate_k1 and _dk is not None:
+            _dk.sm120_hc_k0(
+                x_for_mix,
+                norm_w,
+                inv_rms,
+                normed,
+                t_raw,
+                inject_weight if fuse_gate else normed,
+                gate_partials if fuse_gate else t_raw,
+                hyper_input,
+                prev_block_output,
+                prev_partials,
+                prev_shared,
+                prev_sgate,
+                num_rows=rows,
+                lowrank=lowrank,
+                prev_splits=prev_splits,
+                eps=eps,
+                fuse_apply=fuse_apply,
+                fuse_shared=fuse_shared,
+                fuse_gate=fuse_gate,
+                zero_traw=not _use_sm120_k1,
+            )
+        else:
+            num_tasks = rows * hc
+            zero_span = rows * lowrank
+            _hc_branch_stats_kernel[(num_tasks,)](
+                x_for_mix,
+                norm_w,
+                inv_rms,
+                normed,
+                t_raw,
+                inject_weight if fuse_gate else normed,
+                gate_partials if (fuse_gate or fuse_gate_k1) else t_raw,
+                hyper_input,
+                prev_block_output,
+                prev_partials,
+                prev_shared,
+                prev_sgate,
+                num_tasks,
+                zero_span,
+                k,
+                hs,
+                eps,
+                HC=hc,
+                BLOCK_S=config.stats_block,
+                ZERO_BLOCK=max(64, triton.next_power_of_2(zero_span // num_tasks)),
+                WRITE_NORMED=read_normed,
+                SINGLE_TILE=single_tile,
+                FUSE_GATE=fuse_gate,
+                FUSE_APPLY=fuse_apply,
+                FUSE_SHARED=fuse_shared,
+                PREV_SPLITS=prev_splits,
+                ZERO_GATE_PARTIALS=fuse_gate_k1,
+                USE_PDL=PDL,
+                launch_pdl=PDL,
+                num_warps=config.stats_warps,
+            )
         if after_normed is not None and read_normed:
             after_normed(normed)
 
@@ -870,6 +1077,9 @@ def hc_norm_mix2(
         from sglang.srt.layers.quantization.w4a16_nvfp4_gemv import NVFP4_GEMV_PTX
 
         hb_mode = hb_pack[0]
+        down_stages = min(config.down_stages, 2) if rows_pad >= 64 else config.down_stages
+        up_stages = 3 if rows_pad >= 64 else 4
+        _t_act_cuda = None
         if hb_mode == "fp8_perm":
             wd_p, sd_p, wu_p, su_p = hb_pack[1], hb_pack[2], hb_pack[3], hb_pack[4]
             if rows == 1:
@@ -889,8 +1099,12 @@ def hc_norm_mix2(
                     num_warps=4,
                 )
             else:
+                lowrank_blocks_p = triton.cdiv(lowrank, config.block_n)
                 _hc_down_kernel[
-                    (k // (config.block_k * config.block_g), triton.cdiv(lowrank, config.block_n))
+                    (
+                        k // (config.block_k * config.block_g),
+                        lowrank_blocks_p + (1 if fuse_gate_k1 else 0),
+                    )
                 ](
                     x_for_mix,
                     norm_w,
@@ -899,8 +1113,8 @@ def hc_norm_mix2(
                     normed,
                     t_raw,
                     sd_p,
-                    normed,
-                    t_raw,
+                    inject_weight if fuse_gate_k1 else normed,
+                    gate_partials if fuse_gate_k1 else t_raw,
                     rows,
                     k,
                     hs,
@@ -912,60 +1126,82 @@ def hc_norm_mix2(
                     BLOCK_K=config.block_k,
                     BLOCK_G=config.block_g,
                     BLOCK_S=config.block_s,
-                    NUM_STAGES=config.down_stages,
+                    NUM_STAGES=down_stages,
                     REDUNDANT_STATS=redundant_stats,
                     READ_NORMED=read_normed,
                     W_FP8=True,
+                    FUSE_GATE_K1=fuse_gate_k1,
+                    LOWRANK_BLOCKS=lowrank_blocks_p,
                     USE_PDL=PDL,
                     launch_pdl=PDL,
                     num_warps=config.down_warps,
                 )
         else:
             wd_q, wd_bs, wd_gs = hb_pack[1], hb_pack[2], hb_pack[3]
-            if rows == 1:
-                # 100 CTAs (1 wave on 188 SMs) + BLOCK_K=512 (exact 32B scale sector)
-                _hc_down_nvfp4_kernel[(k // 512, triton.cdiv(lowrank, 64))](
+            lowrank_blocks_nv = triton.cdiv(lowrank, 64)
+            nv_grid = (k // 512, lowrank_blocks_nv + (1 if fuse_gate_k1 else 0))
+            if _use_sm120_k1 and _dk is not None:
+                _t_act_cuda = _dk.sm120_hc_k1_nvfp4(
+                    normed, wd_q, wd_bs, wd_gs, inv_hc=1.0 / hc
+                )
+            elif rows == 1:
+                _t_act_cuda = None
+                # 100 (+20 gate) CTAs (1 wave on 188 SMs) + BLOCK_K=512 (exact 32B scale sector)
+                _hc_down_nvfp4_kernel[nv_grid](
                     normed,
                     wd_q,
                     wd_bs.view(torch.float8_e4m3fn),
                     wd_gs,
                     t_raw,
+                    inject_weight if fuse_gate_k1 else normed,
+                    gate_partials if fuse_gate_k1 else t_raw,
                     rows,
                     k,
+                    hs,
                     lowrank,
                     wd_q.stride(0),
                     wd_bs.stride(0),
                     ROWS=1,
+                    HC=hc,
                     BLOCK_N=64,
                     BLOCK_K=512,
                     BLOCK_G=1,
                     NUM_STAGES=2,
                     USE_DOT=False,
                     USE_PTX=NVFP4_GEMV_PTX,
+                    FUSE_GATE_K1=fuse_gate_k1,
+                    LOWRANK_BLOCKS=lowrank_blocks_nv,
                     USE_PDL=PDL,
                     launch_pdl=PDL,
                     num_warps=8,
                 )
             else:
-                # 100 CTAs (1 wave on 188 SMs) + BLOCK_K=512 (exact 32B scale sector)
-                _hc_down_nvfp4_kernel[(k // 512, triton.cdiv(lowrank, 64))](
+                # For ROWS=64, use BLOCK_K=256 x BLOCK_G=2 (still 512 K/CTA -> same grid) to stay well under 99 KiB SMEM.
+                nv_bk, nv_bg = (256, 2) if rows_pad >= 64 else (512, 1)
+                _hc_down_nvfp4_kernel[nv_grid](
                     normed,
                     wd_q,
                     wd_bs.view(torch.float8_e4m3fn),
                     wd_gs,
                     t_raw,
+                    inject_weight if fuse_gate_k1 else normed,
+                    gate_partials if fuse_gate_k1 else t_raw,
                     rows,
                     k,
+                    hs,
                     lowrank,
                     wd_q.stride(0),
                     wd_bs.stride(0),
                     ROWS=rows_pad,
+                    HC=hc,
                     BLOCK_N=64,
-                    BLOCK_K=512,
-                    BLOCK_G=1,
+                    BLOCK_K=nv_bk,
+                    BLOCK_G=nv_bg,
                     NUM_STAGES=2,
                     USE_DOT=True,
                     USE_PTX=NVFP4_GEMV_PTX,
+                    FUSE_GATE_K1=fuse_gate_k1,
+                    LOWRANK_BLOCKS=lowrank_blocks_nv,
                     USE_PDL=PDL,
                     launch_pdl=PDL,
                     num_warps=8,
@@ -978,28 +1214,42 @@ def hc_norm_mix2(
                 if hb_mode == "fp8_perm"
                 else (hb_pack[4], hb_pack[5])
             )
-            # USE_DOT=True (ROWS=16) is faster even at M=1 (3.98 vs 4.58 us on SM120)
-            _hc_up_fp8_perm_kernel[(triton.cdiv(hs, 16),)](
-                normed,
-                wu_p,
-                t_raw,
-                mixed,
-                su_p,
-                rows,
-                k,
-                hs,
-                lowrank,
-                1.0 / hc,
-                ROWS=rows_pad,
-                HC=hc,
-                BLOCK_J=16,
-                BLOCK_R=64,
-                NUM_STAGES=4,
-                USE_DOT=True,
-                USE_PDL=PDL,
-                launch_pdl=PDL,
-                num_warps=4,
-            )
+            if _use_sm120_hc and _dk is not None:
+                _t_k2_in = _t_act_cuda if (_use_sm120_k1 and _t_act_cuda is not None) else t_raw
+                _dk.sm120_hc_k2_fp8_perm(
+                    normed,
+                    wu_p,
+                    _t_k2_in,
+                    su_p,
+                    mixed,
+                    hs=hs,
+                    inv_hc=1.0 / hc,
+                    warps_per_cta=4,
+                    t_raw_f32=(_t_k2_in.dtype == torch.float32),
+                )
+            else:
+                # USE_DOT=True (ROWS=16) is faster even at M=1 (3.98 vs 4.58 us on SM120)
+                _hc_up_fp8_perm_kernel[(triton.cdiv(hs, 16),)](
+                    normed,
+                    wu_p,
+                    t_raw,
+                    mixed,
+                    su_p,
+                    rows,
+                    k,
+                    hs,
+                    lowrank,
+                    1.0 / hc,
+                    ROWS=rows_pad,
+                    HC=hc,
+                    BLOCK_J=16,
+                    BLOCK_R=64,
+                    NUM_STAGES=up_stages,
+                    USE_DOT=True,
+                    USE_PDL=PDL,
+                    launch_pdl=PDL,
+                    num_warps=4,
+                )
         else:
             wu_q, wu_bs, wu_gs = hb_pack[4], hb_pack[5], hb_pack[6]
             _hc_up_nvfp4_perm_kernel[(triton.cdiv(hs, 16),)](
@@ -1034,6 +1284,8 @@ def hc_norm_mix2(
         return mixed, normed
 
     lowrank_blocks = triton.cdiv(lowrank, config.block_n)
+    down_stages_std = min(config.down_stages, 2) if rows_pad >= 64 else config.down_stages
+    up_stages_std = min(config.up_stages, 3) if rows_pad >= 64 else config.up_stages
     _hc_down_kernel[
         (k // (config.block_k * config.block_g), lowrank_blocks + (1 if fuse_gate_k1 else 0))
     ](
@@ -1057,7 +1309,7 @@ def hc_norm_mix2(
         BLOCK_K=config.block_k,
         BLOCK_G=config.block_g,
         BLOCK_S=config.block_s,
-        NUM_STAGES=config.down_stages,
+        NUM_STAGES=down_stages_std,
         REDUNDANT_STATS=redundant_stats,
         READ_NORMED=read_normed,
         W_FP8=w_fp8,
@@ -1071,27 +1323,40 @@ def hc_norm_mix2(
         after_normed(normed)
 
     if w_up_permuted:
-        _hc_up_perm_kernel[(triton.cdiv(hs, config.block_j),)](
-            normed,
-            w_up,
-            t_raw,
-            mixed,
-            s_up,
-            rows,
-            k,
-            hs,
-            lowrank,
-            1.0 / hc,
-            ROWS=rows_pad,
-            HC=hc,
-            BLOCK_J=config.block_j,
-            BLOCK_R=config.block_r,
-            NUM_STAGES=config.up_stages,
-            W_FP8=w_fp8,
-            USE_PDL=PDL,
-            launch_pdl=PDL,
-            num_warps=8 if w_fp8 else config.up_warps,
-        )
+        if _use_sm120_hc and w_fp8 and _dk is not None:
+            _dk.sm120_hc_k2_fp8_perm(
+                normed,
+                w_up,
+                t_raw,
+                s_up,
+                mixed,
+                hs=hs,
+                inv_hc=1.0 / hc,
+                warps_per_cta=4,
+                t_raw_f32=True,
+            )
+        else:
+            _hc_up_perm_kernel[(triton.cdiv(hs, config.block_j),)](
+                normed,
+                w_up,
+                t_raw,
+                mixed,
+                s_up,
+                rows,
+                k,
+                hs,
+                lowrank,
+                1.0 / hc,
+                ROWS=rows_pad,
+                HC=hc,
+                BLOCK_J=config.block_j,
+                BLOCK_R=config.block_r,
+                NUM_STAGES=up_stages_std,
+                W_FP8=w_fp8,
+                USE_PDL=PDL,
+                launch_pdl=PDL,
+                num_warps=8 if w_fp8 else config.up_warps,
+            )
     else:
         _hc_up_kernel[(triton.cdiv(hs, config.block_j),)](
             normed,
@@ -1108,7 +1373,7 @@ def hc_norm_mix2(
             HC=hc,
             BLOCK_J=config.block_j,
             BLOCK_R=config.block_r,
-            NUM_STAGES=config.up_stages,
+            NUM_STAGES=up_stages_std,
             W_FP8=w_fp8,
             USE_PDL=PDL,
             launch_pdl=PDL,

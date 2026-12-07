@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 """CUDA kernels and tensor transforms for simple QSA."""
 
 from __future__ import annotations
@@ -160,7 +162,10 @@ def _expand_qsa_block_indices_kernel(
     TOKEN_TOPK: tl.constexpr,
     FINAL_TOPK: tl.constexpr,
     OUTPUT_BLOCK_SIZE: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
     row = tl.program_id(0)
     cols = tl.arange(0, OUTPUT_BLOCK_SIZE)
     sequence_length = tl.load(sequence_lengths + row)
@@ -219,6 +224,8 @@ def _expand_qsa_block_indices_kernel(
         result,
         mask=cols < FINAL_TOPK,
     )
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 def triton_expand_qsa_block_indices(
@@ -229,6 +236,8 @@ def triton_expand_qsa_block_indices(
     token_topk: int,
 ) -> torch.Tensor:
     """CUDA fast path for fast_topk_v2 output (valid blocks precede -1 padding)."""
+    from sglang.kernels.triton_pdl import PDL
+
     rows, block_topk = block_indices.shape
     final_topk = token_topk + compress_ratio - 1
     output = torch.empty(
@@ -248,6 +257,8 @@ def triton_expand_qsa_block_indices(
         TOKEN_TOPK=token_topk,
         FINAL_TOPK=final_topk,
         OUTPUT_BLOCK_SIZE=triton.next_power_of_2(final_topk),
+        USE_PDL=PDL,
+        launch_pdl=PDL,
         num_warps=8,
     )
     return output

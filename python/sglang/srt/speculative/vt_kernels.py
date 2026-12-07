@@ -137,6 +137,11 @@ def active_lengths():
     return _ACTIVE_LENGTHS
 
 
+def active_batch_size() -> int:
+    """Batch size associated with `active_lengths()`."""
+    return _ACTIVE_BATCH_SIZE
+
+
 def dense_verify_lengths(forward_batch, rows: int, device):
     """Return stable pre-capture int32[1] VT length buffer for dense dead-row skip.
 
@@ -164,7 +169,7 @@ def dense_verify_lengths(forward_batch, rows: int, device):
 
 
 def mask_verify_tail_(ids, weights):
-    if _ACTIVE_LENGTHS is None:
+    if _ACTIVE_LENGTHS is None or getattr(ids, "_hb_vt_masked", False):
         return
     if ids.ndim != 2 or ids.shape != weights.shape or not ids.is_contiguous() or not weights.is_contiguous():
         raise ValueError("VT requires contiguous matching [rows, experts] routes")

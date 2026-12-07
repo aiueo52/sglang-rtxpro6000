@@ -13,6 +13,14 @@ from sglang.kernels.ops.mamba.causal_conv1d_triton import (
 )
 from sglang.srt.configs.hybrid_arch import hybrid_gdn_config
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBackendBase
+from sglang.srt.layers.attention.linear.gdn_prefill_triton import (
+    StridedGDNPrefillInput,
+    gdn_gating_alpha_beta_from_ba,
+    gdn_prefill_zerocopy_enabled,
+    gdn_recurrent_prefill_max_m,
+    gdn_small_m_recurrent_prefill,
+    gdn_strided_conv1d_split_l2norm,
+)
 from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
 from sglang.srt.layers.attention.linear.utils import (
     LinearAttnBackends,
@@ -537,6 +545,26 @@ class GDNAttnBackend(MambaAttnBackendBase):
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         super().init_forward_metadata(forward_batch)
+        if (
+            forward_batch.extend_prefix_lens is not None
+            and not forward_batch.forward_mode.is_target_verify()
+        ):
+            self.forward_metadata.has_initial_states = (
+                forward_batch.extend_prefix_lens > 0
+            )
+            if (
+                self.forward_metadata.mamba_cache_indices is not None
+                and self.forward_metadata.query_start_loc is not None
+                and not is_cpu()
+            ):
+                self.forward_metadata.ssm_cache_indices_i64 = (
+                    self.forward_metadata.mamba_cache_indices.clamp(min=0).to(
+                        torch.int64
+                    )
+                )
+                self.forward_metadata.cu_seqlens_i64 = (
+                    self.forward_metadata.query_start_loc.to(torch.int64)
+                )
         if self.forward_metadata.has_mamba_track_mask:
             self.forward_metadata.mamba_track_mask_indices = (
                 forward_batch.mamba_track_mask.nonzero(as_tuple=True)[0]
@@ -546,7 +574,54 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     self.forward_metadata.mamba_track_mask_indices
                 ]
             )
-            if self.kernel_dispatcher.extend_uses_state_checkpoints:
+            # Direct per-sequence track plan for small-M single-kernel GDN prefill
+            # (fresh prefix_len==0 prompts only; writes aligned/unaligned checkpoints
+            # directly into ssm_states. Cached prefix_len>0 continuations use FlashInfer
+            # to stay bit-exact on long 48K/250K accumulated GDN states).
+            ext_cpu = getattr(forward_batch, "extend_seq_lens_cpu", None)
+            pre_cpu = getattr(forward_batch, "extend_prefix_lens_cpu", None)
+            total_ext = sum(int(x) for x in ext_cpu) if ext_cpu is not None else 0
+            has_any_prefix = (
+                any(int(x) > 0 for x in pre_cpu) if pre_cpu is not None else True
+            )
+            if (
+                not is_cpu()
+                and not is_npu()
+                and not has_any_prefix
+                and gdn_prefill_zerocopy_enabled()
+                and getattr(
+                    self.kernel_dispatcher.extend_kernel,
+                    "supports_pre_l2normed_alpha_beta",
+                    False,
+                )
+                and not forward_batch.forward_mode.is_target_verify()
+                and 0 < total_ext <= gdn_recurrent_prefill_max_m()
+                and forward_batch.mamba_track_seqlens is not None
+                and forward_batch.extend_prefix_lens is not None
+                and forward_batch.extend_seq_lens is not None
+            ):
+                from sglang.srt.runtime_context import mamba_cache_chunk_size
+
+                chunk_size = mamba_cache_chunk_size()
+                t_mask = forward_batch.mamba_track_mask.to(dtype=torch.bool)
+                t_idx = forward_batch.mamba_track_indices.to(dtype=torch.int32)
+                ext_l = forward_batch.extend_seq_lens.to(dtype=torch.int32)
+                rel_l = (
+                    forward_batch.mamba_track_seqlens.to(dtype=torch.int32)
+                    - forward_batch.extend_prefix_lens.to(dtype=torch.int32)
+                )
+                is_aligned = (rel_l % chunk_size) == 0
+                step_t = torch.where(
+                    is_aligned, ext_l, (rel_l // chunk_size) * chunk_size
+                )
+                valid_t = t_mask & (step_t > 0)
+                self.forward_metadata.gdn_track_dst_per_seq = torch.where(
+                    valid_t, t_idx, torch.full_like(t_idx, -1)
+                )
+                self.forward_metadata.gdn_track_step_per_seq = torch.where(
+                    valid_t, step_t, torch.zeros_like(step_t)
+                )
+            elif self.kernel_dispatcher.extend_uses_state_checkpoints:
                 from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
                     maybe_build_flashinfer_checkpoint_plan,
                 )
@@ -649,15 +724,195 @@ class GDNAttnBackend(MambaAttnBackendBase):
 
         return core_attn_out
 
+    def _forward_extend_strided_zerocopy(
+        self,
+        layer: RadixLinearAttention,
+        forward_batch: ForwardBatch,
+        packed: StridedGDNPrefillInput,
+    ):
+        qkvz = packed.qkvz
+        ba = packed.ba
+        qkvz_scale = packed.qkvz_scale
+        seq_len = qkvz.shape[0]
+
+        if _is_hip and seq_len == 0:
+            return qkvz.new_zeros((1, 0, layer.num_v_heads, layer.head_v_dim))
+
+        forward_metadata = self.forward_metadata
+        query_start_loc = forward_metadata.query_start_loc
+        cache_indices = forward_metadata.mamba_cache_indices
+
+        mamba_cache_params = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
+        conv_states = mamba_cache_params.conv[0]
+        ssm_states = mamba_cache_params.temporal
+
+        has_initial_states = forward_metadata.has_initial_states
+        if has_initial_states is None:
+            has_initial_states = forward_batch.extend_prefix_lens > 0
+
+        if forward_metadata.has_mamba_track_mask:
+            conv_dim = layer.q_dim + layer.k_dim + layer.v_dim
+            t_idx = forward_metadata.track_conv_indices
+            tracked = qkvz[:, :conv_dim][t_idx]
+            if qkvz_scale is not None:
+                tracked = tracked * qkvz_scale.to(tracked.dtype)[t_idx].unsqueeze(-1)
+            conv_states[forward_metadata.conv_states_mask_indices] = tracked.transpose(
+                1, 2
+            )
+
+        fi_fast = bool(
+            getattr(
+                self.kernel_dispatcher.extend_kernel,
+                "supports_pre_l2normed_alpha_beta",
+                False,
+            )
+        )
+        # _gdn_strided_conv1d_split_l2norm_kernel honors conv_states.stride(0) natively,
+        # so conv_states needs no gather/scatter even on non-contiguous page-major pools.
+        query, key, value = gdn_strided_conv1d_split_l2norm(
+            qkvz,
+            layer.conv_weights,
+            layer.bias,
+            conv_states,
+            has_initial_states,
+            cache_indices,
+            query_start_loc,
+            layer.num_q_heads,
+            layer.num_k_heads,
+            layer.num_v_heads,
+            layer.head_k_dim,
+            layer.head_v_dim,
+            qkvz_scale=qkvz_scale,
+            activation=layer.activation,
+            fuse_l2norm=fi_fast,
+            seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
+        )
+
+        track_dst = forward_metadata.gdn_track_dst_per_seq
+        track_step = forward_metadata.gdn_track_step_per_seq
+        has_direct_track = track_dst is not None and track_step is not None
+        needs_track_h = bool(
+            forward_metadata.has_mamba_track_mask
+            and not has_direct_track
+            and forward_metadata.track_ssm_h_src is not None
+            and forward_metadata.track_ssm_h_src.numel() > 0
+        )
+        pre_cpu = getattr(forward_batch, "extend_prefix_lens_cpu", None)
+        has_any_prefix = (
+            any(int(x) > 0 for x in pre_cpu) if pre_cpu is not None else True
+        )
+        use_small_m_recurrent = (
+            fi_fast
+            and not is_cpu()
+            and not is_npu()
+            and not has_any_prefix
+            and seq_len <= gdn_recurrent_prefill_max_m()
+            and (has_direct_track or (forward_metadata.num_state_checkpoints == 0 and not needs_track_h))
+            and layer.head_k_dim == 128
+            and layer.head_v_dim == 128
+            and layer.num_v_heads % layer.num_q_heads == 0
+        )
+        if use_small_m_recurrent:
+            core_attn_out = gdn_small_m_recurrent_prefill(
+                q=query,
+                k=key,
+                v=value,
+                ba=ba,
+                A_log=layer.A_log,
+                dt_bias=layer.dt_bias,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
+                has_initial_states=has_initial_states,
+                cu_seqlens=query_start_loc,
+                track_dst_per_seq=track_dst if has_direct_track else None,
+                track_step_per_seq=track_step if has_direct_track else None,
+            )
+            if forward_metadata.has_mamba_track_mask and not has_direct_track:
+                self._track_mamba_state_extend(
+                    forward_batch, None, ssm_states, forward_metadata
+                )
+            return core_attn_out
+        else:
+            needs_ssm_gather = (
+                not is_cpu()
+                and not fi_fast
+                and not ssm_states.is_contiguous()
+            )
+            if needs_ssm_gather:
+                ssm_states_arg = ssm_states[cache_indices].contiguous()
+                state_cache_indices = torch.arange(
+                    cache_indices.shape[0],
+                    device=cache_indices.device,
+                    dtype=cache_indices.dtype,
+                )
+            else:
+                ssm_states_arg = ssm_states
+                state_cache_indices = cache_indices
+            if fi_fast:
+                g, beta = gdn_gating_alpha_beta_from_ba(
+                    layer.A_log,
+                    ba,
+                    layer.dt_bias,
+                    layer.num_v_heads,
+                )
+            else:
+                b_s = ba[:, : layer.num_v_heads]
+                a_s = ba[:, layer.num_v_heads :]
+                g, beta = fused_gdn_gating(layer.A_log, a_s, b_s, layer.dt_bias)
+
+            core_attn_out, last_recurrent_state, h = self.kernel_dispatcher.extend(
+                q=query,
+                k=key,
+                v=value,
+                g=g,
+                beta=beta,
+                ssm_states=ssm_states_arg,
+                cache_indices=state_cache_indices,
+                query_start_loc=query_start_loc,
+                state_checkpoint_cu_starts=forward_metadata.state_checkpoint_cu_starts,
+                num_state_checkpoints=forward_metadata.num_state_checkpoints,
+                state_checkpoint_every_n_tokens=(
+                    forward_metadata.state_checkpoint_every_n_tokens
+                ),
+                pre_l2normed=fi_fast,
+                alpha_beta_ready=fi_fast,
+                ssm_cache_indices_i64=(
+                    None if needs_ssm_gather else forward_metadata.ssm_cache_indices_i64
+                ),
+                cu_seqlens_i64=forward_metadata.cu_seqlens_i64,
+            )
+
+            if is_npu() and last_recurrent_state is not None:
+                last_recurrent_state = last_recurrent_state.to(
+                    ssm_states.dtype, copy=False
+                )
+                ssm_states[cache_indices] = last_recurrent_state
+
+            if needs_ssm_gather:
+                ssm_states[cache_indices] = ssm_states_arg
+
+        if forward_metadata.has_mamba_track_mask:
+            self._track_mamba_state_extend(
+                forward_batch, h, ssm_states, forward_metadata
+            )
+
+        return core_attn_out
+
     def forward_extend(
         self,
         layer: RadixLinearAttention,
         forward_batch: ForwardBatch,
-        mixed_qkv: Union[torch.Tensor, Tuple[torch.Tensor, ...]],
-        a: torch.Tensor,
-        b: torch.Tensor,
+        mixed_qkv: Union[torch.Tensor, Tuple[torch.Tensor, ...], StridedGDNPrefillInput],
+        a: Optional[torch.Tensor],
+        b: Optional[torch.Tensor],
         **kwargs,
     ):
+        if isinstance(mixed_qkv, StridedGDNPrefillInput):
+            return self._forward_extend_strided_zerocopy(
+                layer=layer,
+                forward_batch=forward_batch,
+                packed=mixed_qkv,
+            )
         assert isinstance(mixed_qkv, torch.Tensor)
         seq_len = mixed_qkv.shape[0]
 
@@ -686,7 +941,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
             )
             intermediate_state_indices = self.verify_intermediate_state_indices
         else:
-            has_initial_states = forward_batch.extend_prefix_lens > 0
+            has_initial_states = forward_metadata.has_initial_states
+            if has_initial_states is None:
+                has_initial_states = forward_batch.extend_prefix_lens > 0
 
         # Page-major envelope: the prefill kernels (CUDA causal_conv1d_fwd,
         # chunk_gated_delta_rule) write state back in place assuming a contiguous

@@ -30,6 +30,7 @@ import multiprocessing as mp
 import os
 import random
 import signal
+import sys
 import tempfile
 import threading
 import time
@@ -898,6 +899,20 @@ class Engine(EngineScoreMixin, EngineBase):
                 )
             )
 
+            _prefork_mod = sys.modules.get("_sglang_prefork_scheduler")
+            _can_use_prefork = (
+                _prefork_mod is not None
+                and len(pp_rank_range) == 1
+                and len(tp_rank_range) == 1
+                and not server_args.enable_memory_saver
+                and not getattr(server_args, "enable_numa_binding", False)
+                and getattr(run_scheduler_process_func, "__name__", "")
+                in ("run_scheduler_process", "run_scheduler_process_trampoline")
+                and _prefork_mod.is_available()
+            )
+            if _prefork_mod is not None and not _can_use_prefork:
+                _prefork_mod.discard_preforked_scheduler()
+
             for pp_rank in pp_rank_range:
                 for tp_rank in tp_rank_range:
                     reader, writer = mp.Pipe(duplex=False)
@@ -911,31 +926,53 @@ class Engine(EngineScoreMixin, EngineBase):
                     )
 
                     with maybe_reindex_device_id(gpu_id) as gpu_id:
-                        proc = mp.Process(
-                            target=run_scheduler_process_func,
-                            args=(
-                                server_args,
-                                port_args,
-                                gpu_id,
-                                tp_rank,
-                                attn_cp_rank,
-                                moe_dp_rank,
-                                moe_ep_rank,
-                                pp_rank,
-                                None,
+                        proc = None
+                        if _can_use_prefork:
+                            proc = _prefork_mod.claim_preforked_scheduler(
+                                (
+                                    server_args,
+                                    port_args,
+                                    gpu_id,
+                                    tp_rank,
+                                    attn_cp_rank,
+                                    moe_dp_rank,
+                                    moe_ep_rank,
+                                    pp_rank,
+                                    None,
+                                ),
                                 writer,
-                            ),
-                        )
-                        with (
-                            memory_saver_adapter.configure_subprocess(),
-                            numa_utils.configure_subprocess(server_args, gpu_id),
-                        ):
-                            proc.start()
-                            front_phase("spawn_scheduler", child_pid=proc.pid)
+                            )
+                            if proc is not None:
+                                front_phase("spawn_scheduler", child_pid=proc.pid)
+                        if proc is None:
+                            proc = mp.Process(
+                                target=run_scheduler_process_func,
+                                args=(
+                                    server_args,
+                                    port_args,
+                                    gpu_id,
+                                    tp_rank,
+                                    attn_cp_rank,
+                                    moe_dp_rank,
+                                    moe_ep_rank,
+                                    pp_rank,
+                                    None,
+                                    writer,
+                                ),
+                            )
+                            with (
+                                memory_saver_adapter.configure_subprocess(),
+                                numa_utils.configure_subprocess(server_args, gpu_id),
+                            ):
+                                proc.start()
+                                front_phase("spawn_scheduler", child_pid=proc.pid)
 
                     scheduler_procs.append(proc)
                     scheduler_pipe_readers.append(reader)
         else:
+            _prefork_mod = sys.modules.get("_sglang_prefork_scheduler")
+            if _prefork_mod is not None:
+                _prefork_mod.discard_preforked_scheduler()
             # Launch the data parallel controller
             reader, writer = mp.Pipe(duplex=False)
             scheduler_pipe_readers = [reader]
@@ -1267,6 +1304,15 @@ class Engine(EngineScoreMixin, EngineBase):
 
         if on_workers_spawned is not None:
             on_workers_spawned()
+
+        if (
+            os.environ.get("SGLANG_FAST_FRONT") == "1"
+            and os.environ.get("SGLANG_FREEZE_GC_EARLY", "1") != "0"
+        ):
+            # Freeze static TokenizerManager/FastAPI objects while scheduler is
+            # still loading weights so post-warmup /freeze_gc scans ~0 objects.
+            gc.collect()
+            gc.freeze()
 
         startup_complete = False
         try:

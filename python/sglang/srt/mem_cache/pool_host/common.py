@@ -176,10 +176,17 @@ def _register_prepin_arena(
 ) -> torch.Tensor:
     logger.info("hicache prepin: start bytes=%d", n)
     start = time.perf_counter()
+    use_private = (
+        os.environ.get(
+            "SGLANG_HICACHE_PREPIN_PRIVATE",
+            "1" if os.environ.get("SGLANG_FAST_FRONT") == "1" else "0",
+        )
+        == "1"
+    )
     base = (
-        alloc_mmap((n,), torch.uint8)
+        alloc_mmap((n,), torch.uint8, private=use_private)
         if device is None
-        else alloc_mmap((n,), torch.uint8, release_gil=True)
+        else alloc_mmap((n,), torch.uint8, private=use_private, release_gil=True)
     )
     populated = time.perf_counter()
     logger.info("hicache prepin: populated bytes=%d in %.2f s", n, populated - start)
@@ -210,6 +217,19 @@ def _register_prepin_arena(
     return base
 
 
+def _host_register_yield_s() -> float:
+    """Optional micro-sleep between host-register pieces to avoid starving main-thread CUDA locks."""
+    default_us = "200" if os.environ.get("SGLANG_FAST_FRONT") == "1" else "0"
+    raw = os.environ.get("SGLANG_HOST_REGISTER_YIELD_US", default_us).strip()
+    try:
+        us = float(raw)
+    except ValueError:
+        return 0.0
+    if not math.isfinite(us) or us <= 0.0:
+        return 0.0
+    return min(us, 50_000.0) * 1e-6
+
+
 def _register_pieces_relaxed(base: torch.Tensor, n: int, piece: int, regions_out: list) -> None:
     """Register the arena piece by piece, each call in relaxed capture mode (see SGLANG_HICACHE_PREPIN_REGISTER_EARLY).
 
@@ -219,11 +239,14 @@ def _register_pieces_relaxed(base: torch.Tensor, n: int, piece: int, regions_out
     """
     flat = base.view(-1).view(torch.uint8)
     assert flat.numel() == n, (flat.numel(), n)
+    yield_s = _host_register_yield_s()
     try:
         for offset in range(0, n, piece):
             region = flat[offset : min(offset + piece, n)]
             _cuda_host_register_relaxed(region)
             regions_out.append(region)
+            if yield_s > 0.0 and offset + piece < n:
+                time.sleep(yield_s)
     except BaseException:
         done = list(regions_out)
         regions_out.clear()
@@ -609,6 +632,23 @@ def alloc_registered_memfd(
             pass  # Registration will fault in any pages that are still missing.
     populated = time.perf_counter()
 
+    if release_gil:
+        try:
+            from sglang.srt.model_loader import ple_early as _ple_early
+
+            if _ple_early.register_after_target_enabled():
+                t_rg0 = time.perf_counter()
+                _ple_early.wait_register_gate(timeout=60.0)
+                rg_wait = time.perf_counter() - t_rg0
+                if rg_wait >= 0.01:
+                    logger.info(
+                        "PLE early register gate: waited %.3fs for target weight load before cudaHostRegister",
+                        rg_wait,
+                    )
+        except Exception:
+            pass
+    reg_started = time.perf_counter()
+
     buffer = torch.frombuffer(mm, dtype=dtype, count=math.prod(dims)).reshape(dims)
     owner = (ctypes.c_uint8 * n_bytes).from_address(buffer.data_ptr())
     tensor = torch.frombuffer(owner, dtype=dtype).view(dims)
@@ -625,13 +665,13 @@ def alloc_registered_memfd(
     if pieces == 1 and populate_chunk == 1 << 30:
         logger.info(
             "Registered host memfd: bytes=%d populate=%.3fs register=%.3fs",
-            n_bytes, populated - started, time.perf_counter() - populated,
+            n_bytes, populated - started, time.perf_counter() - reg_started,
         )
     else:
         logger.info(
             "Registered host memfd: bytes=%d populate=%.3fs register=%.3fs "
             "(populate chunk %d MiB, register pieces %d)",
-            n_bytes, populated - started, time.perf_counter() - populated,
+            n_bytes, populated - started, time.perf_counter() - reg_started,
             populate_chunk >> 20, pieces,
         )
     if (
@@ -668,12 +708,15 @@ def _register_in_pieces(buffer, n_bytes, piece, cuda_device, release_gil):
     flat = buffer.view(-1).view(torch.uint8)
     assert flat.numel() == n_bytes
     regions = []
+    yield_s = _host_register_yield_s() if release_gil else 0.0
     with torch.cuda.device(cuda_device):
         try:
             for offset in range(0, n_bytes, piece):
                 region = flat[offset : min(offset + piece, n_bytes)]
                 _cuda_host_register(region, release_gil=release_gil)
                 regions.append(region)
+                if yield_s > 0.0 and offset + piece < n_bytes:
+                    time.sleep(yield_s)
         except BaseException:
             for region in regions:  # in order (the driver does not care; the CPU test mock pops in order)
                 _unregister_host_buffer(region)

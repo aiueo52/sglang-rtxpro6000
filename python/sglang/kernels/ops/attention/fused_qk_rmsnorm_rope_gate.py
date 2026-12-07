@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 """Fused Q/K GemmaRMSNorm + NeoX RoPE + gate deinterleave (Triton).
 
 Single kernel launch fusing per-head GemmaRMSNorm, partial NeoX RoPE,
@@ -43,6 +45,9 @@ def _fused_qk_rmsnorm_rope_gate_kernel(
     k_weight_ptr,
     cos_sin_cache_ptr,
     positions_ptr,
+    scale_ptr,
+    v_ptr,
+    v_out_ptr,
     stride_qg_t,
     stride_k_t,
     stride_qo_t,
@@ -50,6 +55,8 @@ def _fused_qk_rmsnorm_rope_gate_kernel(
     stride_gate_t,
     stride_cos_t,
     stride_pos_m,
+    stride_v_t,
+    stride_vo_t,
     NUM_Q_HEADS: tl.constexpr,
     NUM_KV_HEADS: tl.constexpr,
     HEAD_DIM: tl.constexpr,
@@ -67,12 +74,16 @@ def _fused_qk_rmsnorm_rope_gate_kernel(
     MROPE_SECTION_W: tl.constexpr,
     MROPE_INTERLEAVED: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
+    HAS_SCALE: tl.constexpr = False,
+    HAS_V: tl.constexpr = False,
 ):
     token = tl.program_id(0)
     head = tl.program_id(1)
     is_k = head >= NUM_Q_HEADS
     local_head = tl.where(is_k, head - NUM_Q_HEADS, head)
     out_dtype = tl.float16 if FP16 else tl.bfloat16
+    if HAS_SCALE:
+        sc = tl.load(scale_ptr + token).to(out_dtype).to(tl.float32)
 
     if is_k:
         in_base = k_ptr + token * stride_k_t + local_head * HEAD_DIM
@@ -90,6 +101,8 @@ def _fused_qk_rmsnorm_rope_gate_kernel(
     head_offs = tl.arange(0, HEAD_BLOCK)
     head_mask = head_offs < HEAD_DIM
     x = tl.load(in_base + head_offs, mask=head_mask, other=0.0).to(tl.float32)
+    if HAS_SCALE:
+        x = (x * sc).to(out_dtype).to(tl.float32)
     w = tl.load(w_ptr + head_offs, mask=head_mask, other=0.0).to(tl.float32)
     var = tl.sum(x * x, axis=0) / HEAD_DIM
     inv_rms = tl.rsqrt(var + EPS)
@@ -107,6 +120,9 @@ def _fused_qk_rmsnorm_rope_gate_kernel(
     xr2 = tl.load(in_base + HALF_ROTARY + rot_offs, mask=rot_mask, other=0.0).to(
         tl.float32
     )
+    if HAS_SCALE:
+        xr1 = (xr1 * sc).to(out_dtype).to(tl.float32)
+        xr2 = (xr2 * sc).to(out_dtype).to(tl.float32)
     wr1 = tl.load(w_ptr + rot_offs, mask=rot_mask, other=0.0).to(tl.float32)
     wr2 = tl.load(w_ptr + HALF_ROTARY + rot_offs, mask=rot_mask, other=0.0).to(
         tl.float32
@@ -162,7 +178,18 @@ def _fused_qk_rmsnorm_rope_gate_kernel(
         gate_in = in_base + HEAD_DIM
         gate_out = gate_out_ptr + token * stride_gate_t + local_head * HEAD_DIM
         g = tl.load(gate_in + head_offs, mask=head_mask, other=0.0)
+        if HAS_SCALE:
+            g = (g.to(tl.float32) * sc).to(out_dtype)
         tl.store(gate_out + head_offs, g, mask=head_mask)
+
+    # Optional V scale + contiguous copy (KV heads only)
+    if HAS_V and is_k:
+        v_in = v_ptr + token * stride_v_t + local_head * HEAD_DIM
+        v_out = v_out_ptr + token * stride_vo_t + local_head * HEAD_DIM
+        vv = tl.load(v_in + head_offs, mask=head_mask, other=0.0)
+        if HAS_SCALE:
+            vv = (vv.to(tl.float32) * sc).to(out_dtype)
+        tl.store(v_out + head_offs, vv, mask=head_mask)
 
     # PDL: signal dependent kernels (attention/allreduce) can start early.
     # Only available on NVIDIA Hopper+ (sm_90+); guarded for AMD/other backends.
@@ -244,8 +271,10 @@ def fused_qk_gemma_rmsnorm_rope_gate(
     mrope_section: Optional[Sequence[int]] = None,
     mrope_interleaved: bool = False,
     mrope_interleaved_glm: bool = False,
-) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-    """Fused QK GemmaRMSNorm + NeoX RoPE + gate deinterleave.
+    qkv_scale: Optional[torch.Tensor] = None,
+    v: Optional[torch.Tensor] = None,
+):
+    """Fused QK GemmaRMSNorm + NeoX RoPE + gate deinterleave (+ optional deferred scale & V copy).
 
     Args:
         q_gate: [T, num_q_heads * (1 + has_gate) * head_dim] — interleaved Q+Gate if has_gate
@@ -259,6 +288,8 @@ def fused_qk_gemma_rmsnorm_rope_gate(
         mrope_interleaved: round-robin axis assignment (Qwen3-VL / Qwen3.5)
             instead of contiguous per-axis sections.
         mrope_interleaved_glm: unsupported here; passing True raises.
+        qkv_scale: optional [T] fp32 deferred per-token scale from fp4_pertok qkv_proj.
+        v: optional [T, num_kv_heads * head_dim] strided V slice to scale and copy contiguously.
     """
     T = q_gate.shape[0]
     q_size = num_q_heads * head_dim
@@ -271,6 +302,14 @@ def fused_qk_gemma_rmsnorm_rope_gate(
         if has_gate
         else q_out
     )
+    has_v = v is not None
+    v_out = (
+        torch.empty(T, kv_size, dtype=v.dtype, device=v.device)
+        if has_v
+        else k_out
+    )
+    has_scale = qkv_scale is not None
+    scale_arg = qkv_scale.contiguous() if has_scale else q_weight
 
     half_rotary = rotary_dim // 2
     use_mrope = _check_positions_contract(
@@ -297,6 +336,9 @@ def fused_qk_gemma_rmsnorm_rope_gate(
         k_weight,
         cos_sin_cache,
         positions,
+        scale_arg,
+        v if has_v else k,
+        v_out,
         q_gate.stride(0),
         k.stride(0),
         q_out.stride(0),
@@ -304,6 +346,8 @@ def fused_qk_gemma_rmsnorm_rope_gate(
         gate_out.stride(0),
         cos_sin_cache.stride(0),
         stride_pos_m,
+        v.stride(0) if has_v else 0,
+        v_out.stride(0) if has_v else 0,
         NUM_Q_HEADS=num_q_heads,
         NUM_KV_HEADS=num_kv_heads,
         HEAD_DIM=head_dim,
@@ -321,6 +365,10 @@ def fused_qk_gemma_rmsnorm_rope_gate(
         MROPE_SECTION_W=sec_w,
         MROPE_INTERLEAVED=bool(mrope_interleaved),
         ENABLE_PDL=_ENABLE_PDL,
+        HAS_SCALE=has_scale,
+        HAS_V=has_v,
     )
 
+    if has_v:
+        return q_out, k_out, gate_out if has_gate else None, v_out
     return q_out, k_out, gate_out if has_gate else None

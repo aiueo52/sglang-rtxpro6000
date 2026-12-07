@@ -128,6 +128,16 @@ def _load_lib():
         ]
         lib.hb_fused_gated_rmsnorm_rht256_bf16.restype = ctypes.c_int
 
+        lib.hb_fused_gated_rmsnorm_rht256_zscale_bf16.argtypes = [
+            ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+            ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+            ctypes.c_int, ctypes.c_int,
+            ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+            ctypes.c_float, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
+        ]
+        lib.hb_fused_gated_rmsnorm_rht256_zscale_bf16.restype = ctypes.c_int
+
         lib.hb_fused_sigmoid_mul_rht256_bf16.argtypes = [
             ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
             ctypes.c_int, ctypes.c_int,
@@ -212,6 +222,7 @@ def fused_gated_rmsnorm_rht256_cuda(
     out: Optional[torch.Tensor] = None,
     warps_per_cta: Optional[int] = None,
     use_pdl: bool = True,
+    z_scale: Optional[torch.Tensor] = None,
 ) -> Optional[torch.Tensor]:
     lib = _load_lib()
     if lib is None:
@@ -232,6 +243,13 @@ def fused_gated_rmsnorm_rht256_cuda(
         or (x.shape[1] % 256) != 0
     ):
         return None
+    if z_scale is not None:
+        if (
+            z_scale.dtype != torch.float32
+            or not z_scale.is_contiguous()
+            or z_scale.numel() < x.shape[0]
+        ):
+            return None
     if out is None:
         out = torch.empty_like(x)
     elif out.dtype != torch.bfloat16 or out.stride(1) != 1 or (out.stride(0) % 8) != 0:
@@ -240,6 +258,29 @@ def fused_gated_rmsnorm_rht256_cuda(
     bpr = k // 256
     wpc = warps_per_cta if warps_per_cta is not None else _pick_warps(m * bpr)
     stream = torch.cuda.current_stream(x.device).cuda_stream
+    if z_scale is not None:
+        err = lib.hb_fused_gated_rmsnorm_rht256_zscale_bf16(
+            x.data_ptr(),
+            z.data_ptr(),
+            norm_weight.data_ptr(),
+            signs.data_ptr(),
+            out.data_ptr(),
+            z_scale.data_ptr(),
+            int(m),
+            int(bpr),
+            int(x.stride(0)),
+            int(z.stride(0)),
+            int(out.stride(0)),
+            float(eps),
+            int(bool(sigmoid_gate)),
+            int(norm_weight.dtype == torch.float32),
+            int(wpc),
+            int(bool(use_pdl)),
+            int(stream),
+        )
+        if err != 0:
+            raise RuntimeError(f"hb_fused_gated_rmsnorm_rht256_zscale_bf16 cudaError={err}")
+        return out
     err = lib.hb_fused_gated_rmsnorm_rht256_bf16(
         x.data_ptr(),
         z.data_ptr(),

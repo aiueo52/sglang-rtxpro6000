@@ -302,20 +302,6 @@ def _load_block_scales(
     s_ptr, offs_n, kb0, n_mask, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
     stride_sn, NB: tl.constexpr, GATHER: tl.constexpr,
 ):
-    """[BLOCK_N, BLOCK_K//16] e4m3 scales, broadcast to [BLOCK_N, BLOCK_K] bf16.
-
-    GATHER False loads NB scales per row and expands them in registers; GATHER True
-    re-reads each scale 16 times (an L1 hit) with no reshape. The first is fewer
-    instructions, the second is the fallback if a Triton version refuses to reshape a
-    broadcast value. They are numerically identical.
-
-    One assignment and one return, deliberately: Triton type-checks *both* arms of a
-    constexpr `if` that contains an early `return`, so a branch whose `other=` operand
-    only makes sense for the taken arm is a compile error even when it is dead. (That is
-    exactly how the E4M3-native branch this function used to carry failed -- `other=0`
-    on an fp8 pointer.) The non-native e4m3 path is gone with it; this fork targets
-    sm_120, where fp8e4nv loads are native.
-    """
     if GATHER:
         offs_k = tl.arange(0, BLOCK_K)
         p = s_ptr + offs_n[:, None] * stride_sn + (kb0 + offs_k // _FP4_BLK)[None, :]
@@ -483,13 +469,28 @@ NVFP4_GEMV_MAX_M = int(os.environ.get("SGLANG_NVFP4_GEMV_MAX_M", "16"))
 if NVFP4_GEMV_MAX_M > 64:
     raise ValueError("SGLANG_NVFP4_GEMV_MAX_M must be <= 64")
 NVFP4_EXTEND_OPT = _env_flag("SGLANG_NVFP4_EXTEND_OPT", "0")
+NVFP4_V4_TILES = _env_flag("SGLANG_NVFP4_GEMV_V4_TILES", "0")
+NVFP4_OUTPROJ_V3_CUDA = _env_flag("SGLANG_SM120_NVFP4_OUTPROJ_V3", "0")
+NVFP4_OUTPROJ_V3_MAX_M = int(os.environ.get("SGLANG_SM120_NVFP4_OUTPROJ_V3_MAX_M", "8"))
+_LOGGED_NVFP4_V4 = False
+_LOGGED_NVFP4_OUTPROJ_V3 = False
+
+_TUNED_PTX_V4: dict = {
+    # 1-wave 128x1x1 / 104x1x1 avoids choking dual-stream alt_stream (in_proj_ba / hc_combine_gate)
+    (4, 16384, 2560): (128, 256, 1, True, 4, 3),
+    (8, 16384, 2560): (128, 256, 1, True, 4, 3),
+    (4, 13312, 2560): (128, 256, 1, True, 4, 3),
+    # 80x4x1 (BLOCK_N=32, 4 warps) wins live CUPTI on out_proj across M=4/8/16
+    (4, 2560, 6144): (32, 256, 4, True, 4, 3),
+    (8, 2560, 6144): (32, 256, 4, True, 4, 3),
+    (16, 2560, 6144): (32, 256, 4, True, 4, 3),
+}
 
 
 def _m_limit(n: int = 0) -> int:
     if NVFP4_EXTEND_OPT:
-        # Part A microbench: NVFP4 has no FP8 cuBLAS fallback, so M<=32 (N>4096) and
-        # M<=64 (N<=4096) single-shot PTX GEMV strictly beats 16-row loops and dequant+mm.
-        return max(NVFP4_GEMV_MAX_M, 64 if (0 < n <= 4096) else 32)
+        # Single-pass SMEM-safe PTX GEMV up to M<=64 beats 2x32 chunking on all dense & H22 shapes.
+        return max(NVFP4_GEMV_MAX_M, 64)
     from sglang.srt.model_executor.forward_context import get_gemv_m_limit
 
     return get_gemv_m_limit(NVFP4_GEMV_MAX_M)
@@ -555,26 +556,31 @@ _TUNED_PTX: dict = {
     (8, 49152, 2560): (32, 512, 1, True, 4, 2),
     (16, 49152, 2560): (128, 256, 1, True, 4, 2),
     (32, 49152, 2560): (128, 256, 2, True, 4, 2),
+    (64, 49152, 2560): (64, 128, 1, True, 4, 3),
     # draft recurrent lm_head (33024, 2560)
     (1, 33024, 2560): (16, 256, 1, False, 4, 2),
     (4, 33024, 2560): (64, 256, 1, True, 4, 2),
     (8, 33024, 2560): (64, 256, 1, True, 4, 2),
     (16, 33024, 2560): (128, 256, 1, True, 8, 2),
     (32, 33024, 2560): (64, 256, 1, True, 4, 3),
+    (64, 33024, 2560): (64, 128, 1, True, 4, 3),
     # target lm_head (248320, 2560)
     (32, 248320, 2560): (128, 256, 1, True, 8, 2),
-    # GDN in_proj_qkvz (16384, 2560)
+    (64, 248320, 2560): (128, 256, 1, True, 8, 2),
+    # GDN in_proj_qkvz (16384, 2560) — SPLITS=1 required for alt_stream overlap safety
     (1, 16384, 2560): (16, 256, 1, False, 4, 3),
     (4, 16384, 2560): (32, 256, 1, True, 4, 3),
     (8, 16384, 2560): (32, 256, 1, True, 4, 3),
     (16, 16384, 2560): (128, 256, 1, True, 4, 3),
     (32, 16384, 2560): (128, 256, 1, True, 8, 3),
+    (64, 16384, 2560): (64, 128, 1, True, 4, 3),
     # Attention qkv_proj (13312, 2560)
     (1, 13312, 2560): (16, 256, 1, False, 4, 3),
     (4, 13312, 2560): (32, 256, 1, True, 4, 3),
     (8, 13312, 2560): (128, 256, 1, True, 8, 3),
     (16, 13312, 2560): (128, 256, 1, True, 4, 3),
     (32, 13312, 2560): (128, 256, 1, True, 8, 3),
+    (64, 13312, 2560): (64, 128, 1, True, 4, 3),
     # GDN out_proj / Attention o_proj (2560, 6144)
     (1, 2560, 6144): (16, 512, 4, False, 4, 2),
     (4, 2560, 6144): (64, 256, 4, True, 8, 3),
@@ -587,6 +593,10 @@ _TUNED_PTX: dict = {
 
 def _plan(M: int, N: int, K: int, sms: int, use_ptx: bool = NVFP4_GEMV_PTX):
     bucket = _m_bucket(M)
+    if use_ptx and NVFP4_V4_TILES:
+        v4_tuned = _TUNED_PTX_V4.get((bucket, N, K))
+        if v4_tuned is not None:
+            return _fit(M, N, v4_tuned)
     table = _TUNED_PTX if use_ptx else _TUNED
     tuned = table.get((bucket, N, K))
     if tuned is None and bucket == 8:
@@ -668,7 +678,7 @@ def w4a16_nvfp4_gemv(
     M, K = x.shape
     N = wq.shape[0]
     assert wq.shape[1] == K // 2 and bs.shape == (N, K // FP4_SCALE_BLOCK)
-    assert M <= _m_limit(N) and (M <= 32 or N <= 4096) and wq.stride(1) == 1 and bs.stride(1) == 1
+    assert M <= _m_limit(N) and M <= 64 and wq.stride(1) == 1 and bs.stride(1) == 1
     if out2 is None:
         y, y2, split_n = _out_or_new(out, M, N, x.device), None, 0
     else:
@@ -677,11 +687,51 @@ def w4a16_nvfp4_gemv(
         y = _out_or_new(out, M, split_n, x.device)
         y2 = _out_or_new(out2, M, N - split_n, x.device)
 
+    if (
+        NVFP4_OUTPROJ_V3_CUDA
+        and out2 is None
+        and split_n == 0
+        and 1 <= M <= NVFP4_OUTPROJ_V3_MAX_M
+        and N == 2560
+        and K == 6144
+        and x.dtype == torch.bfloat16
+        and x.stride(1) == 1
+        and wq.stride(1) == 1
+        and bs.stride(1) == 1
+    ):
+        from sglang.srt.layers.quantization import sm120_decode_kernels as _dk
+
+        y_v3 = _dk.sm120_nvfp4_outproj_v3(x, wq, bs, gscale, out=out)
+        if y_v3 is not None:
+            global _LOGGED_NVFP4_OUTPROJ_V3
+            if not _LOGGED_NVFP4_OUTPROJ_V3 and not torch.cuda.is_current_stream_capturing():
+                _LOGGED_NVFP4_OUTPROJ_V3 = True
+                import logging
+
+                logging.getLogger(__name__).info(
+                    "[hb-v4-sub5ms] SM120 CUDA 0-atomic 6-warp NVFP4 out_proj V3 active (2560x6144, M<=%d)",
+                    NVFP4_OUTPROJ_V3_MAX_M,
+                )
+            return y_v3
+
     g = gscale.reshape(-1)
     if g.dtype != torch.float32 or not g.is_contiguous():
         g = g.contiguous().float()
     if cfg is None:
         cfg = _plan(M, N, K, _num_sms(x.device), use_ptx=NVFP4_GEMV_PTX)
+    global _LOGGED_NVFP4_V4
+    if (
+        NVFP4_V4_TILES
+        and not _LOGGED_NVFP4_V4
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        _LOGGED_NVFP4_V4 = True
+        import logging
+
+        logging.getLogger(__name__).info(
+            "[hb-v4-sub5ms] Dense NVFP4 GEMV v4 active (v4_tiles=%s)",
+            NVFP4_V4_TILES,
+        )
     block_n, block_k, splits, use_dot, num_warps, num_stages = cfg
     assert K % block_k == 0, f"K={K} must be a multiple of BLOCK_K={block_k}"
     use_dot = use_dot or M > 1

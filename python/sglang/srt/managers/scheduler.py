@@ -21,13 +21,14 @@ import logging
 import os
 import signal
 import sys
+import threading
 import time
 from array import array
 from collections import deque
 from contextlib import contextmanager, nullcontext
 from functools import partial
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Any, Deque, Dict, List, Optional, Set, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Deque, Dict, List, Optional, Set, Tuple, Union
 
 from sglang._front_timing import front_phase
 from sglang.srt.runtime_context import (
@@ -378,6 +379,28 @@ def _accumulate_decode_moment(
 _is_npu = is_npu()
 _is_hip = is_hip()
 
+_DEFERRED_TOK_LOCK = threading.Lock()
+_DEFERRED_TOK_STARTER: Optional[Callable[[], None]] = None
+
+
+def _register_deferred_async_tokenizer_starter(fn: Callable[[], None]) -> None:
+    global _DEFERRED_TOK_STARTER
+    with _DEFERRED_TOK_LOCK:
+        _DEFERRED_TOK_STARTER = fn
+
+
+def trigger_deferred_async_tokenizer_init() -> bool:
+    """Start the deferred async tokenizer+grammar thread once (called when C++ weight I/O begins)."""
+    global _DEFERRED_TOK_STARTER
+    with _DEFERRED_TOK_LOCK:
+        fn = _DEFERRED_TOK_STARTER
+        _DEFERRED_TOK_STARTER = None
+    if fn is None:
+        return False
+    fn()
+    front_phase("tokenizer_processor_async_started")
+    return True
+
 
 class Scheduler(
     SchedulerDisaggregationDecodeMixin,
@@ -507,9 +530,23 @@ class Scheduler(
         # Init tokenizer (overlapped with model load when SGLANG_FAST_FRONT=1)
         self._tokenizer_init_thread = None
         self._tokenizer_init_exc = None
+        self._tokenizer_mm_done = False
+        self._prebuilt_grammar_backend = None
         if os.getenv("SGLANG_FAST_FRONT") == "1":
-            self._start_async_tokenizer_init()
-            front_phase("tokenizer_processor_async_started")
+            if os.getenv("SGLANG_DEFER_ASYNC_TOK_GRAMMAR", "1") != "0":
+                # Defer thread start until C++ MoE/direct weight I/O begins so
+                # transformers/AutoProcessor imports do not contend for the
+                # Python GIL & import lock during model_runner / _initialize_model.
+                self.is_generation = self.model_config.is_generation
+                self.tokenizer = None
+                self.processor = None
+                self._mm_processor = None
+                _register_deferred_async_tokenizer_starter(
+                    self._start_async_tokenizer_init
+                )
+            else:
+                self._start_async_tokenizer_init()
+                front_phase("tokenizer_processor_async_started")
         else:
             self.init_tokenizer()
             front_phase("tokenizer_processor_done")
@@ -526,6 +563,9 @@ class Scheduler(
 
         # Launch a model worker and draft model worker if using speculative decoding
         self.init_model_worker()
+        # Safety fallback if the loader never triggered deferred tokenizer init
+        # (e.g. dummy weights or non-DefaultModelLoader).
+        trigger_deferred_async_tokenizer_init()
 
         if (t := envs.SGLANG_TEST_STUCK_SCHEDULER_INIT.get()) > 0:
             time.sleep(t)
@@ -913,13 +953,37 @@ class Scheduler(
         self.tokenizer = None
         self.processor = None
         self._mm_processor = None
+        self._tokenizer_mm_done = False
+        self._prebuilt_grammar_backend = None
         if self.skip_tokenizer_init:
             return
         ctx = contextvars.copy_context()
+        async_mm_grammar = os.getenv("SGLANG_DEFER_ASYNC_TOK_GRAMMAR", "1") != "0"
 
         def _bg():
             try:
+                if os.environ.get("SGLANG_TACTIC_ROWS") == "1":
+                    try:
+                        from flashinfer.fused_moe import tactic_rows_policy
+
+                        tactic_rows_policy.load_policy(capturing=False)
+                    except Exception:
+                        pass
                 self._load_tokenizer_and_processor_objects()
+                if async_mm_grammar:
+                    self._finish_tokenizer_mm_and_reasoning()
+                    self._tokenizer_mm_done = True
+                    from sglang.srt.constrained.base_grammar_backend import (
+                        create_grammar_backend,
+                    )
+
+                    self._prebuilt_grammar_backend = create_grammar_backend(
+                        self.server_args,
+                        self.tokenizer,
+                        self.model_config.vocab_size,
+                        self.model_config.hf_eos_token_id,
+                        think_end_ids=self.model_config.think_end_ids,
+                    )
             except BaseException as exc:
                 self._tokenizer_init_exc = exc
 
@@ -933,6 +997,7 @@ class Scheduler(
         self._tokenizer_init_thread = t
 
     def _finish_async_tokenizer_init(self):
+        trigger_deferred_async_tokenizer_init()
         t = self._tokenizer_init_thread
         if t is not None:
             t.join()
@@ -941,7 +1006,9 @@ class Scheduler(
             exc = self._tokenizer_init_exc
             self._tokenizer_init_exc = None
             raise exc
-        self._finish_tokenizer_mm_and_reasoning()
+        if not getattr(self, "_tokenizer_mm_done", False):
+            self._finish_tokenizer_mm_and_reasoning()
+            self._tokenizer_mm_done = True
         front_phase("tokenizer_processor_done")
 
     def init_tokenizer(self):

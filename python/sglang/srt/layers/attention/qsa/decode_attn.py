@@ -194,6 +194,7 @@ def _qsa_decode_attn_kernel(
     F32_DOT: tl.constexpr,
     IS_BF16: tl.constexpr,
     HAS_VT: tl.constexpr = False,
+    TOPK_BY_REQ: tl.constexpr = False,
 ):
     sid = tl.program_id(0)
     kvh = tl.program_id(1)
@@ -225,6 +226,7 @@ def _qsa_decode_attn_kernel(
             q = q.to(tl.float16)
         length = tl.load(seq_lens_ptr + row)
         req = tl.load(row_req_ptr + row).to(tl.int64)
+        topk_row = req if TOPK_BY_REQ else row
         # Indexer rows and tail-after-prefix shared rows keep every valid column in front,
         # all below seq_len; other index-shared rows have holes, so every column is scanned.
         ncols = tl.minimum(length, NCOLS) if PREFIX_VALID else NCOLS
@@ -237,7 +239,7 @@ def _qsa_decode_attn_kernel(
         acc = tl.zeros([BLOCK_H, D], tl.float32)
         for n0 in range(start, end, BLOCK_N):
             cols = n0 + offs_n
-            pos = tl.load(topk_ptr + row * topk_stride + cols, mask=cols < end, other=-1)
+            pos = tl.load(topk_ptr + topk_row * topk_stride + cols, mask=cols < end, other=-1)
             valid = (pos >= 0) & (pos < length)
             slot = tl.load(
                 req_to_token_ptr + req * req_to_token_stride + pos, mask=valid, other=0
@@ -329,6 +331,7 @@ def qsa_decode_attention_supported(
     k_buffer: torch.Tensor,
     v_buffer: torch.Tensor,
     topk_indices: torch.Tensor,
+    topk_by_req: bool = False,
 ) -> bool:
     """The measured shape only: bf16 q, fp8 e4m3 KV pool, head_dim 256, GQA <= 16."""
     if q.dim() != 3 or k_buffer.dim() != 3 or topk_indices.dim() != 2:
@@ -346,7 +349,7 @@ def qsa_decode_attention_supported(
         and v_buffer.is_contiguous()
         and num_q_heads % num_kv_heads == 0
         and num_q_heads // num_kv_heads <= _BLOCK_H
-        and topk_indices.shape[0] == rows
+        and (topk_by_req or topk_indices.shape[0] == rows)
     )
 
 
@@ -363,6 +366,7 @@ def qsa_decode_attention(
     workspace: QSADecodeAttnWorkspace,
     prefix_valid: bool,
     vt_lens: torch.Tensor | None = None,
+    topk_by_req: bool = False,
 ) -> torch.Tensor:
     """Attention of q [rows, q heads, D] bf16 over the KV pool [slots, kv heads, D]
     fp8 or bf16 at the top-k logical indices [rows, C] int32 of each row's request.
@@ -414,6 +418,7 @@ def qsa_decode_attention(
         F32_DOT=_INTERPRET,
         IS_BF16=is_bf16,
         HAS_VT=vt_lens is not None,
+        TOPK_BY_REQ=topk_by_req,
         num_warps=num_warps,
         # The pipeliner splits num_stages over the topk -> slot -> K/V chain;
         # 3 * kv_stages - 2 leaves kv_stages buffers for the K/V tiles.

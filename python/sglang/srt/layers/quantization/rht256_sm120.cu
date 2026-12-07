@@ -135,13 +135,14 @@ __global__ void rht256_forward_bf16_kernel(
     store_f32_to_bf16x8(out_ptr + m * stride_om + col, v);
 }
 
-template <int WARPS_PER_CTA, bool SIGMOID_GATE, bool NW_FP32, bool USE_PDL>
+template <int WARPS_PER_CTA, bool SIGMOID_GATE, bool NW_FP32, bool USE_PDL, bool HAS_Z_SCALE = false>
 __global__ void fused_gated_rmsnorm_rht256_bf16_kernel(
     const __nv_bfloat16* __restrict__ x_ptr,
     const __nv_bfloat16* __restrict__ z_ptr,
     const void* __restrict__ nw_ptr,
     const float* __restrict__ signs_ptr,
     __nv_bfloat16* __restrict__ out_ptr,
+    const float* __restrict__ z_scale_ptr,
     int total_blocks,
     int blocks_per_row,
     int64_t stride_xm,
@@ -178,6 +179,13 @@ __global__ void fused_gated_rmsnorm_rht256_bf16_kernel(
     float x[8], z[8];
     load_bf16x8_to_f32(x_ptr + m * stride_xm + col, x);
     load_bf16x8_to_f32(z_ptr + m * stride_zm + col, z);
+    if constexpr (HAS_Z_SCALE) {
+        const float zs = __bfloat162float(__float2bfloat16_rn(z_scale_ptr[m]));
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            z[k] = __bfloat162float(__float2bfloat16_rn(z[k] * zs));
+        }
+    }
 
     // 2 independent 128-element heads: lanes 0..15 and lanes 16..31
     float sum_sq = 0.0f;
@@ -344,13 +352,14 @@ int hb_fused_gated_rmsnorm_rht256_bf16(
     const void* nwp = reinterpret_cast<const void*>(nw_ptr);
     const auto* sp = reinterpret_cast<const float*>(signs_ptr);
     auto* op = reinterpret_cast<__nv_bfloat16*>(out_ptr);
+    const float* zsp = nullptr;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_u64);
 
 #define DISPATCH_NORM(W, SG, NWF, PDL_B) \
     launch_kernel_ex( \
-        fused_gated_rmsnorm_rht256_bf16_kernel<W, SG, NWF, PDL_B>, \
+        fused_gated_rmsnorm_rht256_bf16_kernel<W, SG, NWF, PDL_B, false>, \
         (total + (W) - 1) / (W), (W) * 32, (PDL_B) ? 1 : 0, stream, \
-        xp, zp, nwp, sp, op, total, blocks_per_row, stride_xm, stride_zm, stride_om, eps)
+        xp, zp, nwp, sp, op, zsp, total, blocks_per_row, stride_xm, stride_zm, stride_om, eps)
 
 #define DISPATCH_W(W) \
     if (sigmoid_gate) { \
@@ -366,6 +375,57 @@ int hb_fused_gated_rmsnorm_rht256_bf16(
     else { DISPATCH_W(4) }
 #undef DISPATCH_W
 #undef DISPATCH_NORM
+}
+
+int hb_fused_gated_rmsnorm_rht256_zscale_bf16(
+    uint64_t x_ptr,
+    uint64_t z_ptr,
+    uint64_t nw_ptr,
+    uint64_t signs_ptr,
+    uint64_t out_ptr,
+    uint64_t z_scale_ptr,
+    int m,
+    int blocks_per_row,
+    int64_t stride_xm,
+    int64_t stride_zm,
+    int64_t stride_om,
+    float eps,
+    int sigmoid_gate,
+    int nw_fp32,
+    int warps_per_cta,
+    int use_pdl,
+    uint64_t stream_u64
+) {
+    const int total = m * blocks_per_row;
+    if (total <= 0) return 0;
+    const auto* xp = reinterpret_cast<const __nv_bfloat16*>(x_ptr);
+    const auto* zp = reinterpret_cast<const __nv_bfloat16*>(z_ptr);
+    const void* nwp = reinterpret_cast<const void*>(nw_ptr);
+    const auto* sp = reinterpret_cast<const float*>(signs_ptr);
+    auto* op = reinterpret_cast<__nv_bfloat16*>(out_ptr);
+    const auto* zsp = reinterpret_cast<const float*>(z_scale_ptr);
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_u64);
+
+#define DISPATCH_NORM_ZS(W, SG, NWF, PDL_B) \
+    launch_kernel_ex( \
+        fused_gated_rmsnorm_rht256_bf16_kernel<W, SG, NWF, PDL_B, true>, \
+        (total + (W) - 1) / (W), (W) * 32, (PDL_B) ? 1 : 0, stream, \
+        xp, zp, nwp, sp, op, zsp, total, blocks_per_row, stride_xm, stride_zm, stride_om, eps)
+
+#define DISPATCH_W_ZS(W) \
+    if (sigmoid_gate) { \
+        if (nw_fp32) return use_pdl ? DISPATCH_NORM_ZS(W, true, true, true) : DISPATCH_NORM_ZS(W, true, true, false); \
+        else return use_pdl ? DISPATCH_NORM_ZS(W, true, false, true) : DISPATCH_NORM_ZS(W, true, false, false); \
+    } else { \
+        if (nw_fp32) return use_pdl ? DISPATCH_NORM_ZS(W, false, true, true) : DISPATCH_NORM_ZS(W, false, true, false); \
+        else return use_pdl ? DISPATCH_NORM_ZS(W, false, false, true) : DISPATCH_NORM_ZS(W, false, false, false); \
+    }
+
+    if (warps_per_cta == 1) { DISPATCH_W_ZS(1) }
+    else if (warps_per_cta == 2) { DISPATCH_W_ZS(2) }
+    else { DISPATCH_W_ZS(4) }
+#undef DISPATCH_W_ZS
+#undef DISPATCH_NORM_ZS
 }
 
 int hb_fused_sigmoid_mul_rht256_bf16(

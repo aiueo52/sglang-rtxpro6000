@@ -21,6 +21,7 @@ import functools
 import hashlib
 import json
 import logging
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Optional
 
@@ -288,6 +289,27 @@ def flashinfer_autotune_context(model_runner: ModelRunner, *, run_lm_head: bool)
         ), autotune_dummy_run_mode(run_lm_head=run_lm_head):
             yield
     torch.cuda.current_stream().wait_stream(mr.forward_stream)
+    if (
+        envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.get()
+        and os.getenv("SGLANG_FAST_FRONT") == "1"
+        and os.getenv("SGLANG_FAST_AUTOTUNE_CACHE", "1") != "0"
+        and not Path(autotune_cache).is_file()
+    ):
+        # Under SGLANG_TACTIC_ROWS=1, FlashInfer AutoTuner may profile 0 ops
+        # so _dirty stays False and no JSON file is written, defeating
+        # _try_fast_load_autotune_cache on every subsequent boot. Persist an
+        # atomic metadata-stamped empty marker so Boot 2+ hits FAST_CACHE_HIT.
+        try:
+            marker_path = Path(autotune_cache)
+            marker_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = marker_path.with_suffix(f".json.tmp.{os.getpid()}")
+            marker_payload = {
+                "_metadata": _collect_metadata(),
+            }
+            tmp_path.write_text(json.dumps(marker_payload, indent=2) + "\n")
+            os.replace(tmp_path, marker_path)
+        except OSError:
+            pass
     if os.getenv("SGLANG_FRONT_TIMING") == "1":
         logger.info(
             "[hb-boot-prof] flashinfer_autotune is_draft=%s run_lm_head=%s elapsed=%.3fs",
@@ -340,11 +362,20 @@ def _try_fast_load_autotune_cache(model_runner: ModelRunner) -> bool:
             tuner._file_configs.clear()
             tuner._logged_file_hits.clear()
         ok = tuner.load_configs(str(cache_path))
+        empty_ok = False
+        if ok and not tuner._file_configs:
+            try:
+                raw_meta = json.loads(cache_path.read_text())
+                empty_ok = isinstance(raw_meta, dict) and set(raw_meta.keys()) == {
+                    "_metadata"
+                }
+            except (OSError, ValueError):
+                empty_ok = False
         with tuner._lock:
             loaded_configs = dict(tuner._file_configs)
             tuner._file_configs.clear()
             tuner._file_configs.update(prev_configs)
-            if ok and loaded_configs:
+            if ok and (loaded_configs or empty_ok):
                 tuner._file_configs.update(loaded_configs)
                 _FAST_AUTOTUNE_FILE_CACHE[cache_key] = loaded_configs
             else:

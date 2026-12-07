@@ -143,6 +143,10 @@ logger = logging.getLogger(__name__)
 _SHARED_GATEUP_FUSED = os.environ.get("SGLANG_SHARED_GATEUP_FUSED", "0") == "1"
 _SKIP_MOE_SHARED_CLONE = os.environ.get("SGLANG_SKIP_MOE_SHARED_CLONE", "1") == "1"
 _LOGGED_SKIP_SHARED_CLONE = False
+_SM120_ROUTER_SOFTMAX_CUDA = os.environ.get("SGLANG_SM120_ROUTER_SOFTMAX_CUDA", "0") == "1"
+_LOGGED_SM120_ROUTER = False
+_SM120_SHARED_EXPERT_CUDA = os.environ.get("SGLANG_SM120_SHARED_EXPERT_CUDA", "0") == "1"
+_LOGGED_SM120_SHARED = False
 _SHARED_GATEUP_FUSED_MAX_M = int(os.environ.get("SGLANG_FP8_W8A16_GEMV_MAX_M", "16"))
 if _SHARED_GATEUP_FUSED_MAX_M > 64:
     raise ValueError("SGLANG_FP8_W8A16_GEMV_MAX_M must be <= 64")
@@ -784,9 +788,134 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         router_logits, _ = self.gate(hidden_states)
         return router_logits
 
+    def _sm120_shared_expert_ok(self, hidden_states: torch.Tensor) -> bool:
+        if (
+            not _SM120_SHARED_EXPERT_CUDA
+            or self.is_nextn
+            or self.shared_expert is None
+            or self.tp_size != 1
+            or self.shared_expert._enable_silu_fp4_quant_fusion
+            or not isinstance(hidden_states, torch.Tensor)
+            or hidden_states.dim() != 2
+            or not (1 <= hidden_states.shape[0] <= 16)
+            or hidden_states.dtype != torch.bfloat16
+            or not hidden_states.is_contiguous()
+        ):
+            return False
+        cached = getattr(self, "_sm120_se_ok_cached", None)
+        if cached is not None:
+            return cached
+        from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+
+        gu = self.shared_expert.gate_up_proj
+        dn = self.shared_expert.down_proj
+        gu_w = gu.weight.t()
+        dn_w = dn.weight.t()
+        inter_size = gu_w.shape[0] // 2
+        ok = (
+            _gateup_fused_layer_ok(gu)
+            and getattr(dn, "bias", None) is None
+            and isinstance(getattr(dn, "quant_method", None), Fp8LinearMethod)
+            and not dn.quant_method.block_quant
+            and not dn.quant_method.use_marlin
+            and not dn.quant_method.use_mxfp8
+            and gu_w.is_contiguous()
+            and dn_w.is_contiguous()
+            and gu_w.shape[1] == 2560
+            and gu_w.shape[0] == 2 * inter_size
+            and inter_size > 0
+            and (inter_size % 64) == 0
+            and dn_w.shape == (2560, inter_size)
+        )
+        self._sm120_se_ok_cached = ok
+        return ok
+
     def _forward_router_experts(self, hidden_states: torch.Tensor):
+        if (
+            self.is_nextn
+            and not self.enable_shared_expert_fusion
+            and hidden_states.is_cuda
+            and hidden_states.shape == (1, 2560)
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.is_contiguous()
+            and getattr(self.gate, "bias", None) is None
+            and getattr(self.gate, "weight", None) is not None
+            and self.gate.weight.shape == (512, 2560)
+            and self.gate.weight.dtype == torch.bfloat16
+            and self.gate.weight.is_contiguous()
+            and getattr(getattr(self.topk, "topk_config", None), "top_k", 0) == 10
+        ):
+            from sglang.srt.speculative.sm120_draft_fast import (
+                DRAFT_ROUTER_RPC,
+                SM120_DRAFT_PDL,
+                SM120_DRAFT_ROUTER,
+                load_sm120_draft_fast,
+            )
+
+            if SM120_DRAFT_ROUTER:
+                ext = load_sm120_draft_fast()
+                if ext is not None:
+                    dev = hidden_states.device
+                    router_logits = torch.empty((1, 512), dtype=torch.float32, device=dev)
+                    topk_weights = torch.empty((1, 10), dtype=torch.float32, device=dev)
+                    topk_ids = torch.empty((1, 10), dtype=torch.int32, device=dev)
+                    renorm = bool(getattr(self.topk.topk_config, "renormalize", False))
+                    ext.run_router_topk_m1(
+                        hidden_states,
+                        self.gate.weight,
+                        router_logits,
+                        topk_weights,
+                        topk_ids,
+                        DRAFT_ROUTER_RPC,
+                        renorm,
+                        SM120_DRAFT_PDL,
+                    )
+                    topk_output = StandardTopKOutput(
+                        topk_weights=topk_weights,
+                        topk_ids=topk_ids,
+                        router_logits=router_logits,
+                    )
+                    return self.experts(hidden_states, topk_output)
         # router_logits: (num_tokens, n_experts)
         router_logits = self._forward_router_logits(hidden_states)
+        if (
+            _SM120_ROUTER_SOFTMAX_CUDA
+            and not self.is_nextn
+            and not self.enable_shared_expert_fusion
+            and router_logits.dim() == 2
+            and 1 <= router_logits.shape[0] <= 32
+            and router_logits.shape[1] == 512
+            and router_logits.dtype == torch.bfloat16
+            and router_logits.is_contiguous()
+            and getattr(self.topk.topk_config, "top_k", 0) == 10
+            and getattr(self.topk.topk_config, "renormalize", False)
+            and getattr(self.topk.topk_config, "correction_bias", None) is None
+            and not getattr(self.topk.topk_config, "use_grouped_topk", False)
+        ):
+            from sglang.srt.layers.quantization import sm120_decode_kernels as _dk
+            from sglang.srt.speculative.vt_kernels import (
+                active_batch_size,
+                active_lengths,
+            )
+
+            vt_lens = active_lengths()
+            vt_bs = active_batch_size() if vt_lens is not None else 1
+            res = _dk.sm120_router_softmax_top10_vt(
+                router_logits, vt_lens=vt_lens, vt_batch_size=vt_bs
+            )
+            if res is not None:
+                global _LOGGED_SM120_ROUTER
+                if not _LOGGED_SM120_ROUTER and not torch.cuda.is_current_stream_capturing():
+                    _LOGGED_SM120_ROUTER = True
+                    logger.info(
+                        "[hb-v4-sub5ms] SM120 CUDA parallel router softmax top-10 + VT MaskTail active"
+                    )
+                topk_weights, topk_ids = res
+                if vt_lens is not None:
+                    topk_ids._hb_vt_masked = True
+                topk_output = StandardTopKOutput(topk_weights, topk_ids, router_logits)
+                return self.experts(hidden_states, topk_output)
+
         topk_output = self.topk(hidden_states, router_logits)
         if self.enable_shared_expert_fusion and TopKOutputChecker.format_is_standard(
             topk_output
@@ -802,9 +931,22 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
     ) -> torch.Tensor:
         current_stream = torch.cuda.current_stream()
         self.alt_stream.wait_stream(current_stream)
+        use_sm120_se = self._sm120_shared_expert_ok(hidden_states)
+        sgate_w_fused = (
+            self.shared_expert_gate.weight.squeeze()
+            if (
+                use_sm120_se
+                and gate_early
+                and self.shared_expert_gate is not None
+                and not self.shared_expert_gate_fp8
+                and self.shared_expert_gate.weight.dtype == torch.bfloat16
+                and self.shared_expert_gate.weight.is_contiguous()
+            )
+            else None
+        )
         # R6: after the fork, so the routed experts on the alt stream do not
         # wait for it; the shared expert next to it is the shorter branch.
-        if gate_early:
+        if gate_early and sgate_w_fused is None:
             self._shared_expert_gate_early(hidden_states)
         # When routed experts run with inplace=False, neither stream mutates
         # hidden_states, so the per-layer D2D clone is bit-identically redundant.
@@ -822,13 +964,43 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             shared_in = hidden_states
         else:
             shared_in = hidden_states.clone() if self.shared_expert is not None else None
-        shared_output = (
-            self._forward_shared_experts(
-                shared_in, apply_gate=not use_fused_gate
+        if use_sm120_se:
+            from sglang.srt.layers.quantization import sm120_decode_kernels as _dk
+
+            global _LOGGED_SM120_SHARED
+            if not _LOGGED_SM120_SHARED and not torch.cuda.is_current_stream_capturing():
+                _LOGGED_SM120_SHARED = True
+                logger.info(
+                    "[hb-v4-sub5ms] SM120 CUDA 2-launch Shared Expert (gate_up+exact_BF16_SiLU+sgate + down) active"
+                )
+            mid, sgo = _dk.sm120_shared_gate_up_silu_sgate(
+                shared_in,
+                self.shared_expert.gate_up_proj.weight.t(),
+                self.shared_expert.gate_up_proj.weight_scale,
+                sgate_w=sgate_w_fused,
             )
-            if self.shared_expert is not None
-            else None
-        )
+            if sgate_w_fused is not None:
+                self._early_gate_value = sgo
+            shared_output = _dk.sm120_fp8_gemv(
+                mid,
+                self.shared_expert.down_proj.weight.t(),
+                self.shared_expert.down_proj.weight_scale,
+                warps_k=5,
+            )
+            if self.shared_expert_gate is not None and not use_fused_gate:
+                if self.shared_expert_gate_fp8:
+                    gate, _ = self.shared_expert_gate(shared_in)
+                else:
+                    gate = self.shared_expert_gate(shared_in)
+                shared_output = F.sigmoid(gate) * shared_output
+        else:
+            shared_output = (
+                self._forward_shared_experts(
+                    shared_in, apply_gate=not use_fused_gate
+                )
+                if self.shared_expert is not None
+                else None
+            )
 
         # ===== TO BE REFACTORED ====
         # Shared-add overlap (SGLANG_OPT_LORA_SHARED_ADD_OVERLAP): hand the add to the LoRA

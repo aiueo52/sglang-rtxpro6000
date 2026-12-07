@@ -185,6 +185,40 @@ def draft_recur_fused_head_m1(
     cap_n = tail_w_t.shape[0]
     k = x.shape[1]
     assert x.shape[0] == 1 and prefix_n % block_n == 0 and cap_n % block_n == 0
+    if (
+        k == 2560
+        and block_n in (32, 64, 128)
+        and wq.is_contiguous()
+        and bs.is_contiguous()
+        and tail_w_t.is_contiguous()
+    ):
+        from sglang.srt.speculative.sm120_draft_fast import (
+            SM120_DRAFT_HEAD,
+            SM120_DRAFT_PDL,
+            load_sm120_draft_fast,
+        )
+
+        if SM120_DRAFT_HEAD:
+            ext = load_sm120_draft_fast()
+            if ext is not None:
+                ext.run_draft_head_4in1_m1(
+                    x,
+                    wq,
+                    bs,
+                    gscale.reshape(-1),
+                    tail_w_t,
+                    tail_scale.reshape(-1),
+                    resident_tokens,
+                    prefix_mask,
+                    full_vocab,
+                    logits_out,
+                    pkeys_out,
+                    pmax_out,
+                    psum_out,
+                    block_n,
+                    SM120_DRAFT_PDL and bool(PDL),
+                )
+                return logits_out, pkeys_out, pmax_out, psum_out
     total_ctas = (prefix_n + cap_n) // block_n
     has_pmask = prefix_mask is not None
     pmask_arg = prefix_mask if has_pmask else resident_tokens
@@ -1007,21 +1041,27 @@ def _hc_down_nvfp4_kernel(
     bs_ptr,
     gs_ptr,
     t_raw_ptr,
+    inject_w_ptr,
+    gate_partials_ptr,
     num_rows,
     K,
+    HS,
     LOWRANK,
     stride_qn,
     stride_sn,
     ROWS: tl.constexpr,
+    HC: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
     BLOCK_G: tl.constexpr,
     NUM_STAGES: tl.constexpr,
     USE_DOT: tl.constexpr,
     USE_PTX: tl.constexpr,
+    FUSE_GATE_K1: tl.constexpr = False,
+    LOWRANK_BLOCKS: tl.constexpr = 5,
     USE_PDL: tl.constexpr = False,
 ):
-    """Blackwell PTX per-channel NVFP4 HC K1 down-projection."""
+    """Blackwell PTX per-channel NVFP4 HC K1 down-projection (with optional K1-fused combine gate)."""
     kg = tl.program_id(0)
     nb = tl.program_id(1)
     BLOCK_KB: tl.constexpr = BLOCK_K // 2
@@ -1031,6 +1071,59 @@ def _hc_down_nvfp4_kernel(
     k0 = kg * (BLOCK_K * BLOCK_G)
     offs_k = tl.arange(0, BLOCK_K)
     offs_kb = tl.arange(0, BLOCK_KB)
+
+    if FUSE_GATE_K1 and nb == LOWRANK_BLOCKS:
+        c = k0 // HS
+        offs_g = tl.arange(0, 16)
+        mask_g = offs_g < HC
+        if USE_DOT:
+            offs_m = tl.arange(0, ROWS)
+            mask_m = offs_m < num_rows
+            acc_g = tl.zeros((ROWS, 16), dtype=tl.float32)
+            for g in tl.range(0, BLOCK_G, num_stages=NUM_STAGES):
+                kc = k0 + g * BLOCK_K
+                x = tl.load(
+                    normed_ptr + offs_m[:, None] * K + (kc + offs_k)[None, :],
+                    mask=mask_m[:, None],
+                    other=0.0,
+                )
+                gw = tl.load(
+                    inject_w_ptr + offs_g[:, None] * K + (kc + offs_k)[None, :],
+                    mask=mask_g[:, None],
+                    other=0.0,
+                )
+                acc_g = tl.dot(x, tl.trans(gw), acc_g)
+            tl.atomic_add(
+                gate_partials_ptr
+                + offs_m[:, None] * (HC * HC)
+                + c * HC
+                + offs_g[None, :],
+                acc_g,
+                mask=mask_m[:, None] & mask_g[None, :],
+                sem="relaxed",
+                scope="gpu",
+            )
+        else:
+            acc_g = tl.zeros((16,), dtype=tl.float32)
+            for g in tl.range(0, BLOCK_G, num_stages=NUM_STAGES):
+                kc = k0 + g * BLOCK_K
+                xv = tl.load(normed_ptr + (kc + offs_k)).to(tl.float32)
+                gw = tl.load(
+                    inject_w_ptr + offs_g[:, None] * K + (kc + offs_k)[None, :],
+                    mask=mask_g[:, None],
+                    other=0.0,
+                ).to(tl.float32)
+                acc_g += tl.sum(gw * xv[None, :], axis=1)
+            tl.atomic_add(
+                gate_partials_ptr + c * HC + offs_g,
+                acc_g,
+                mask=mask_g,
+                sem="relaxed",
+                scope="gpu",
+            )
+        pdl_trigger(USE_PDL)
+        return
+
     n = nb * BLOCK_N + tl.arange(0, BLOCK_N)
     mask_n = n < LOWRANK
 

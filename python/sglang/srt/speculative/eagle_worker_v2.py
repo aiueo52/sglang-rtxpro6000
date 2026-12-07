@@ -182,6 +182,13 @@ if _LMHEAD_H22 in ("0", "false", "off", "none"):
 _PB_TRIM4 = os.environ.get("HBMTP_PB_TRIM4", "0") == "1"
 
 
+def _capture_query_empty_cache() -> bool:
+    return not (
+        os.environ.get("SGLANG_FAST_FRONT") == "1"
+        and os.environ.get("SGLANG_FAST_ADAPTIVE_MEM_QUERY", "1") != "0"
+    )
+
+
 def _qsa_index_share_requested(hf_config) -> bool:
     """--json-model-override-args writes top-level hf_config attributes, while
     checkpoint configs carry the flag on the nested text_config; read both."""
@@ -267,6 +274,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         self._vt_grammar = vt_grammar_enabled() if self._vt_enabled else True
         self._dl_tau = dl_tau()
         self._dl_enabled = self._dl_tau > 0
+        self._pld_engine = None
         _validate_hostw_startup(server_args, target_worker.model_runner.model_config.hf_config)
         if self._vt_enabled and (self.topk != 1 or not _is_cuda):
             raise ValueError("VT requires CUDA and speculative_eagle_topk=1")
@@ -436,6 +444,35 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     f"vocab ({draft_config_vocab}) to equal the target vocab "
                     f"({self._rs_vocab_size})."
                 )
+
+        from sglang.srt.speculative.hybrid_pld import HybridPLDEngine, hybrid_pld_enabled
+
+        if (
+            hybrid_pld_enabled()
+            and self._dl_enabled
+            and self.topk == 1
+            and _is_cuda
+            and (self.sparse_rs or not get_spec().speculative_use_rejection_sampling)
+            and req_to_token_pool is not None
+        ):
+            support_k = (
+                min(
+                    RS_DRAFT_TOPK,
+                    self.hot_token_id.numel()
+                    if self.hot_token_id is not None
+                    else self.target_worker.model_config.vocab_size,
+                )
+                if self.sparse_rs
+                else 1
+            )
+            self._pld_engine = HybridPLDEngine(
+                device=self.device,
+                vocab_size=self.target_worker.model_config.vocab_size,
+                req_pool_size=req_to_token_pool.req_to_token.shape[0],
+                max_slots=max((get_schedule().max_running_requests or 4) * 2, 8),
+                sparse_rs=self.sparse_rs,
+                support_k=support_k,
+            )
 
     def init_attention_backends(self):
         with (
@@ -1087,7 +1124,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             self.cuda_graph_runner = Device2DraftCudaGraphRunner[
                 self.target_worker.device
             ](self)
-            after_mem = get_available_gpu_memory(self.device, self.gpu_id)
+            after_mem = get_available_gpu_memory(
+                self.device, self.gpu_id, empty_cache=_capture_query_empty_cache()
+            )
             capture_time = time.perf_counter() - tic
             self._specialized_graph_memory_usage["draft_decode"] = (
                 self._specialized_graph_memory_usage.get("draft_decode", 0.0)
@@ -1199,7 +1238,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             ](self)
             # draft_extend is the step's last shared-buffer-reading phase; its
             # read-done event is what the scheduler's WAR barrier waits on.
-            after_mem = get_available_gpu_memory(self.device, self.gpu_id)
+            after_mem = get_available_gpu_memory(
+                self.device, self.gpu_id, empty_cache=_capture_query_empty_cache()
+            )
             capture_time = time.perf_counter() - tic
             self._specialized_graph_memory_usage["draft_extend"] = (
                 self._specialized_graph_memory_usage.get("draft_extend", 0.0)
@@ -1285,9 +1326,20 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             and not forward_batch.forward_mode.is_idle()
         ):
             # Copy before draft-extend overwrites column 0 for the next chain.
+            # In sparse_rs + DL/VT mode at bs==1, per-step confidences land in _vt_conf_buf.
+            bs_cur = batch.seq_lens.shape[0]
+            conf_src = (
+                self._vt_conf_buf
+                if (
+                    self._vt_conf_buf is not None
+                    and bs_cur == 1
+                    and self.sparse_rs
+                )
+                else self._chain_conf_buf
+            )
             self._conf_channel.record_chain(
-                self._chain_conf_buf,
-                bs=batch.seq_lens.shape[0],
+                conf_src,
+                bs=bs_cur,
                 steps=self.speculative_num_steps,
             )
 
@@ -1569,6 +1621,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 vt_conf_buf[:bs, 0].copy_(p0)
         topk1_conf_buf = vt_conf_buf if vt_conf_buf is not None else chain_conf_buf
 
+        dl_while = False
         if dl_enabled:
             from sglang.srt.speculative.dl_graph import conditional_if
             from sglang.srt.speculative.dl_kernels import advance
@@ -1578,6 +1631,218 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             dl_threshold = dl_tau(steps=self.speculative_num_steps)
             if draft_tokens_topk1 is None or bs != 1:
                 raise ValueError("DL requires materialized topk=1 chains")
+
+            if (
+                pb_fused
+                and self.speculative_num_steps > 1
+                and self.index_share_for_mtp_iteration
+                and os.environ.get("SGLANG_MTP_SPARSE_IDX_ONCE", "0") == "1"
+                and self.draft_runner.model_config.hf_config.architectures[0]
+                != "Qwen3MoeForCausalLMMTP"
+                and getattr(self.draft_runner, "canary_manager", None) is None
+                and hidden_states is not None
+                and hidden_states.dtype == torch.bfloat16
+                and hidden_states.is_contiguous()
+                and out_cache_loc.dtype == torch.int64
+            ):
+                from sglang.srt.speculative.sm120_draft_fast import (
+                    DL_WHILE_ENABLED,
+                    SM120_DRAFT_PDL,
+                    conditional_while,
+                    create_while_handle,
+                    load_sm120_draft_fast,
+                    parse_tau_vec,
+                )
+
+                if DL_WHILE_ENABLED:
+                    _while_ext = load_sm120_draft_fast()
+                    _b0 = self.draft_attn_backend.attn_backends[0]
+                    _b0_meta = getattr(_b0, "forward_metadata", None)
+                    _b0_seq = getattr(_b0_meta, "sequence_lengths", None)
+                    if (
+                        _while_ext is not None
+                        and isinstance(_b0_seq, torch.Tensor)
+                        and _b0_seq.dtype == torch.int32
+                        and _b0_seq.numel() == 1
+                        and _b0_seq.is_contiguous()
+                    ):
+                        dl_while = True
+
+            if dl_while:
+                dev = topk_index.device
+                tau_cache = getattr(self, "_dl_tau_vecs", None)
+                if tau_cache is None:
+                    tau_cache = {}
+                    self._dl_tau_vecs = tau_cache
+                tau_vec = tau_cache.get(self.speculative_num_steps)
+                if tau_vec is None:
+                    tau_vec = parse_tau_vec(self.speculative_num_steps, dl_threshold, dev)
+                    tau_cache[self.speculative_num_steps] = tau_vec
+
+                all_cache_loc = out_cache_loc.reshape(-1).contiguous()
+                while_cur_token = torch.empty((1,), dtype=torch.int64, device=dev)
+                while_cur_hidden = torch.empty_like(hidden_states)
+                while_cur_cache_loc = torch.empty((1,), dtype=torch.int64, device=dev)
+                while_iter = torch.empty((1,), dtype=torch.int32, device=dev)
+                while_handle = create_while_handle()
+
+                _while_ext.run_reset_chain_while_m1(
+                    topk_index.reshape(-1),
+                    p0.reshape(-1),
+                    spec_info.draft_support_probs,
+                    spec_info.draft_support_tokens,
+                    hidden_states,
+                    all_cache_loc,
+                    draft_tokens_topk1,
+                    vt_conf_buf,
+                    chain_conf_buf,
+                    draft_support_probs,
+                    draft_support_tokens,
+                    self._dl_product,
+                    self._dl_lengths,
+                    self._dl_predicate,
+                    self._dl_forwards,
+                    while_cur_token,
+                    while_cur_hidden,
+                    while_cur_cache_loc,
+                    while_iter,
+                    tau_vec,
+                    self.speculative_num_steps,
+                    0 if self._pld_engine is not None else while_handle,
+                )
+
+                if self._pld_engine is not None:
+                    self._pld_engine.try_propose_gpu(
+                        req_pool_indices=forward_batch.req_pool_indices,
+                        draft_tokens=draft_tokens_topk1,
+                        draft_support_probs=draft_support_probs,
+                        draft_support_tokens=draft_support_tokens,
+                        vt_conf_buf=vt_conf_buf,
+                        dl_lengths=self._dl_lengths,
+                        dl_predicate=self._dl_predicate,
+                        top_ks=forward_batch.sampling_info.top_ks,
+                        num_steps=self.speculative_num_steps,
+                    )
+                    if while_handle != 0:
+                        _while_ext.run_set_while_handle_from_pred(
+                            self._dl_predicate,
+                            while_handle,
+                        )
+
+                seq_lens_0 = self.draft_attn_backend.attn_backends[0].forward_metadata.sequence_lengths
+                is_capturing = while_handle != 0
+                if is_capturing:
+                    logged_steps = getattr(self, "_dl_while_logged_steps", None)
+                    if logged_steps is None:
+                        logged_steps = set()
+                        self._dl_while_logged_steps = logged_steps
+                    if self.speculative_num_steps not in logged_steps:
+                        logged_steps.add(self.speculative_num_steps)
+                        logger.info(
+                            "[hb-v4-draft-fast] CUDA 13 native WHILE draft graph active "
+                            "(steps=%d, tau=%.4f, pld=%s)",
+                            self.speculative_num_steps,
+                            dl_threshold,
+                            self._pld_engine is not None,
+                        )
+
+                def _run_while_body():
+                    forward_batch.input_ids = while_cur_token
+                    forward_batch.out_cache_loc = while_cur_cache_loc
+                    spec_info.hidden_states = while_cur_hidden
+                    with forward_context(
+                        ForwardContext(attn_backend=self.draft_attn_backend.attn_backends[0])
+                    ):
+                        logits_output = self.draft_runner.forward(forward_batch).logits_output
+                    logits = logits_output.next_token_logits
+                    vocab = logits.shape[-1]
+                    hb_partials = getattr(logits_output, "_hb_recur_partials", None)
+                    if hb_partials is not None:
+                        pkeys, pmax, psum = hb_partials
+                        cta_bn = vocab // pmax.shape[1]
+                    else:
+                        cta_bn = 128
+                        n_blk = (vocab + 127) // 128
+                        pb_cache = getattr(self, "_dl_while_pb_bufs", None)
+                        if pb_cache is None or pb_cache[0] != n_blk:
+                            pb_cache = (
+                                n_blk,
+                                torch.empty((1, n_blk), dtype=torch.int64, device=dev),
+                                torch.empty((1, n_blk), dtype=torch.float32, device=dev),
+                                torch.empty((1, n_blk), dtype=torch.float32, device=dev),
+                            )
+                            self._dl_while_pb_bufs = pb_cache
+                        _, pkeys, pmax, psum = pb_cache
+                        _while_ext.run_partial_blockmax_m1(
+                            logits, pkeys, pmax, psum, SM120_DRAFT_PDL
+                        )
+                    k_eff = min(RS_DRAFT_TOPK, vocab)
+                    kb_eff = 1 << (k_eff - 1).bit_length()
+                    _while_ext.run_draft_finalize_while_m1(
+                        logits,
+                        pkeys,
+                        pmax,
+                        psum,
+                        forward_batch.sampling_info.temperatures,
+                        forward_batch.sampling_info.top_ks,
+                        forward_batch.sampling_info.top_ps,
+                        forward_batch.sampling_info.min_ps if SPEC_MIN_P else None,
+                        uniforms,
+                        decode_token_map,
+                        draft_support_probs,
+                        draft_support_tokens,
+                        draft_tokens_topk1,
+                        vt_conf_buf,
+                        chain_conf_buf,
+                        forward_batch.positions,
+                        seq_lens_0,
+                        all_cache_loc,
+                        while_cur_token,
+                        logits_output.hidden_states,
+                        while_cur_hidden,
+                        while_cur_cache_loc,
+                        while_iter,
+                        self._dl_product,
+                        self._dl_lengths,
+                        self._dl_predicate,
+                        self._dl_forwards,
+                        tau_vec,
+                        cta_bn,
+                        k_eff,
+                        kb_eff,
+                        self.speculative_num_steps,
+                        RS_DRAFT_TEMP_SCALE,
+                        RS_DRAFT_ONEHOT_ABOVE,
+                        bool(RS_GREEDY_FAST),
+                        while_handle,
+                        SM120_DRAFT_PDL,
+                    )
+
+                with IndexTopKShareState.mtp_iteration(
+                    forward_batch,
+                    enabled=self.index_share_for_mtp_iteration,
+                    keep_carry_seed=self.seed_dsa_topk_from_draft_extend,
+                ):
+                    if is_capturing:
+                        with conditional_while(while_handle):
+                            _run_while_body()
+                    else:
+                        # Eager warmup before CUDA graph capture: warm up every body kernel once
+                        # and restore seq_lens_0 so warmup does not drift metadata.
+                        _run_while_body()
+                        seq_lens_0.sub_(1)
+
+                top_scores_index = self._topk1_score_indices_prealloc[:bs]
+                parent_list = self._topk1_parents_prealloc[:bs]
+                return (
+                    parent_list,
+                    top_scores_index,
+                    draft_tokens_topk1,
+                    None,
+                    draft_support_probs,
+                    draft_support_tokens,
+                )
+
             # Reset every replay, including after a longer adaptive-width stage.
             # Zero is an in-range token ID, not a semantic padding token.
             if pb_fused:
@@ -1602,6 +1867,18 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 advance(vt_conf_buf[:bs], self._dl_product, self._dl_lengths,
                         self._dl_predicate, self._dl_forwards, 0,
                         self.speculative_num_steps, dl_threshold)
+            if self._pld_engine is not None:
+                self._pld_engine.try_propose_gpu(
+                    req_pool_indices=forward_batch.req_pool_indices,
+                    draft_tokens=draft_tokens_topk1,
+                    draft_support_probs=draft_support_probs,
+                    draft_support_tokens=draft_support_tokens,
+                    vt_conf_buf=vt_conf_buf,
+                    dl_lengths=self._dl_lengths,
+                    dl_predicate=self._dl_predicate,
+                    top_ks=forward_batch.sampling_info.top_ks,
+                    num_steps=self.speculative_num_steps,
+                )
 
         # Forward multiple steps
         scores = None
@@ -1850,6 +2127,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                         ctxv.update_prefill(req.output_ids)
                         req._rnd_ctxv_prefill_state = ctxv
                 ctxv.update_committed(tail_tokens, None, 1)
+            if self._pld_engine is not None:
+                self._pld_engine.seed_prefill(batch, next_token_ids)
             new_input_ids = torch.empty_like(batch.input_ids)
             pt = 0
             for i, extend_len in enumerate(batch.extend_lens):
@@ -1982,13 +2261,20 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # The topk == 1 branch of _draft_extend_for_decode in two launches; p0 is
         # top1_prob of the gathered rows (bit-exact) unless FUSED_CONF is on.
         conf_on = self._conf_channel is not None or self._vt_position0 is not None
+        logits = draft_logits_output.next_token_logits
+        is_compacted = (
+            logits.shape[0] == accept_lens.shape[0]
+            and self.speculative_num_draft_tokens > 1
+        )
+        eff_accept = torch.ones_like(accept_lens) if is_compacted else accept_lens
+        eff_tpr = 1 if is_compacted else self.speculative_num_draft_tokens
         topk_p, topk_index, hidden_states, rows, conf = draft_extend_select_topk1(
-            next_token_logits=draft_logits_output.next_token_logits,
+            next_token_logits=logits,
             hidden_states=draft_logits_output.hidden_states,
             write_rows=conf_on and not self._draft_tail_fused_conf,
             write_prob=conf_on and self._draft_tail_fused_conf,
-            accept_lens=accept_lens,
-            num_tokens_per_req=self.speculative_num_draft_tokens,
+            accept_lens=eff_accept,
+            num_tokens_per_req=eff_tpr,
         )
         if conf_on:
             p0 = conf if self._draft_tail_fused_conf else top1_prob(rows)
@@ -2012,29 +2298,70 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # gathers; p0 is top1_prob of the copied rows (bit-exact) unless FUSED_CONF.
         conf_on = self._conf_channel is not None or self._vt_position0 is not None
         logits = draft_logits_output.next_token_logits
-        support_probs, support_tokens, topk_p, topk_index, hidden_states, rows, conf = (
-            rs_draft_extend_proposal_sparse(
+        is_compacted = (
+            logits.shape[0] == accept_lens.shape[0]
+            and self.speculative_num_draft_tokens > 1
+        )
+        hb_partials = getattr(draft_logits_output, "_hb_recur_partials", None)
+        if (
+            is_compacted
+            and logits.shape[0] == 1
+            and hb_partials is not None
+            and (not conf_on or self._rs_extend_fused_conf)
+        ):
+            p0_buf = (
+                torch.empty((1,), dtype=torch.float32, device=logits.device)
+                if conf_on
+                else None
+            )
+            support_probs, support_tokens, topk_p, topk_index = rs_draft_proposal_sparse(
                 next_token_logits=logits,
-                accept_lens=accept_lens,
-                num_tokens_per_req=self.speculative_num_draft_tokens,
                 temperatures=sampling_info.temperatures,
                 top_ks=sampling_info.top_ks,
                 top_ps=sampling_info.top_ps,
                 min_ps=sampling_info.min_ps if SPEC_MIN_P else None,
-                uniforms=torch.rand((accept_lens.shape[0],), device=logits.device),
-                hot_token_id=self.hot_token_id,
+                uniforms=torch.rand((1,), device=logits.device),
                 k=RS_DRAFT_TOPK,
-                hidden_states=draft_logits_output.hidden_states,
-                write_rows=conf_on and not self._rs_extend_fused_conf,
-                write_prob=conf_on and self._rs_extend_fused_conf,
                 temp_scale=RS_DRAFT_TEMP_SCALE,
                 onehot_above=RS_DRAFT_ONEHOT_ABOVE,
-                greedy_fast=RS_GREEDY_FAST,
+                **({"greedy_fast": True} if RS_GREEDY_FAST else {}),
+                hot_token_id=self.hot_token_id,
+                **({"conf_out": p0_buf} if p0_buf is not None else {}),
+                hb_partials=hb_partials,
             )
-        )
-        if conf_on:
-            p0 = conf if self._rs_extend_fused_conf else top1_prob(rows)
-            self._store_position0_confidence(p0)
+            hidden_states = (
+                draft_logits_output.hidden_states.clone()
+                if draft_logits_output.hidden_states is not None
+                else None
+            )
+            if p0_buf is not None:
+                self._store_position0_confidence(p0_buf)
+        else:
+            eff_accept = torch.ones_like(accept_lens) if is_compacted else accept_lens
+            eff_tpr = 1 if is_compacted else self.speculative_num_draft_tokens
+            support_probs, support_tokens, topk_p, topk_index, hidden_states, rows, conf = (
+                rs_draft_extend_proposal_sparse(
+                    next_token_logits=logits,
+                    accept_lens=eff_accept,
+                    num_tokens_per_req=eff_tpr,
+                    temperatures=sampling_info.temperatures,
+                    top_ks=sampling_info.top_ks,
+                    top_ps=sampling_info.top_ps,
+                    min_ps=sampling_info.min_ps if SPEC_MIN_P else None,
+                    uniforms=torch.rand((accept_lens.shape[0],), device=logits.device),
+                    hot_token_id=self.hot_token_id,
+                    k=RS_DRAFT_TOPK,
+                    hidden_states=draft_logits_output.hidden_states,
+                    write_rows=conf_on and not self._rs_extend_fused_conf,
+                    write_prob=conf_on and self._rs_extend_fused_conf,
+                    temp_scale=RS_DRAFT_TEMP_SCALE,
+                    onehot_above=RS_DRAFT_ONEHOT_ABOVE,
+                    greedy_fast=RS_GREEDY_FAST,
+                )
+            )
+            if conf_on:
+                p0 = conf if self._rs_extend_fused_conf else top1_prob(rows)
+                self._store_position0_confidence(p0)
         next_draft_input.topk_p = topk_p
         next_draft_input.topk_index = (
             self.hot_token_id[topk_index]
@@ -2047,6 +2374,13 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         next_draft_input.draft_probs = None
 
     def _update_context_from_verify(self, batch, batch_result):
+        if self._pld_engine is not None and not batch.forward_mode.is_idle():
+            self._pld_engine.commit_verify_gpu(
+                req_pool_indices=batch.req_pool_indices,
+                next_token_ids=batch_result.next_token_ids,
+                accept_lens=batch_result.accept_lens,
+                stride=self.speculative_num_draft_tokens,
+            )
         ctxv = getattr(self, "_draft_ctx_vocab", None)
         if ctxv is None or batch.forward_mode.is_idle():
             return
@@ -2192,13 +2526,17 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             if self.seed_dsa_topk_from_draft_extend:
                 batch_result.next_draft_input.dsa_topk_indices = dsa_seed_topk_indices
             return
-        draft_logits_output.next_token_logits = draft_logits_output.next_token_logits[
-            select_index
-        ]
-        if draft_logits_output.hidden_states is not None:
-            draft_logits_output.hidden_states = draft_logits_output.hidden_states[
-                select_index
-            ]
+        if (
+            draft_logits_output.next_token_logits.shape[0]
+            != batch_result.accept_lens.shape[0]
+        ):
+            draft_logits_output.next_token_logits = (
+                draft_logits_output.next_token_logits[select_index]
+            )
+            if draft_logits_output.hidden_states is not None:
+                draft_logits_output.hidden_states = draft_logits_output.hidden_states[
+                    select_index
+                ]
         # The draft-extend graph only anchors full logits; selected-row topk is
         # owned by the worker for both graph and eager paths.
         if self.sparse_rs:
@@ -2486,6 +2824,8 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 # runs, keeping draft KV warm for when the batch shrinks.
                 verify_input = self._build_trivial_verify_input(batch)
             else:
+                if self.draft_worker._pld_engine is not None:
+                    self.draft_worker._pld_engine.flush_pending_rule_uploads()
                 with (
                     self.draft_worker.draft_tp_context(
                         self.draft_worker.draft_runner.tp_group
@@ -2644,6 +2984,17 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 num_correct_drafts_per_req, batch_size=batch_size
             )
 
+    def on_tokens_committed_cpu(self, reqs) -> None:
+        pld = getattr(self._draft_worker, "_pld_engine", None)
+        if pld is not None:
+            pld.on_tokens_committed_cpu(reqs)
+
+    def clear_cache_pool(self):
+        super().clear_cache_pool()
+        pld = getattr(self._draft_worker, "_pld_engine", None)
+        if pld is not None:
+            pld.clear()
+
     def activate_step_by_batch(self, batch_size: int) -> None:
         if self.adaptive_controller is None:
             return
@@ -2666,7 +3017,10 @@ class EAGLEWorkerV2(BaseSpecWorker):
     ) -> SpecRuntimeState:
         """Build a SpecRuntimeState for the given step configuration."""
         tic = time.perf_counter()
-        before_mem = get_available_gpu_memory(self.device, self.gpu_id)
+        _query_empty_cache = _capture_query_empty_cache()
+        before_mem = get_available_gpu_memory(
+            self.device, self.gpu_id, empty_cache=_query_empty_cache
+        )
 
         with self._override_worker_state(
             speculative_num_steps,
@@ -2742,7 +3096,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     NPUGraphRunner if _is_npu else DecodeCudaGraphRunner
                 )
                 target_graph_before_mem = get_available_gpu_memory(
-                    self.device, self.gpu_id
+                    self.device, self.gpu_id, empty_cache=_query_empty_cache
                 )
                 target_graph_tic = time.perf_counter()
                 from sglang.srt.model_executor.input_buffers import (
@@ -2766,7 +3120,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     )
                 _set_private(_backup_private_t)
                 target_graph_after_mem = get_available_gpu_memory(
-                    self.device, self.gpu_id
+                    self.device, self.gpu_id, empty_cache=_query_empty_cache
                 )
                 target_graph_time = time.perf_counter() - target_graph_tic
                 self._additional_graph_memory_usage["target_verify"] = (
@@ -2795,7 +3149,9 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 ),
             )
 
-        after_mem = get_available_gpu_memory(self.device, self.gpu_id)
+        after_mem = get_available_gpu_memory(
+            self.device, self.gpu_id, empty_cache=_query_empty_cache
+        )
         log_info_on_rank0(
             logger,
             f"Built adaptive runtime state steps={speculative_num_steps}: "

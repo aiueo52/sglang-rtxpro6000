@@ -99,6 +99,14 @@ def _prompt_tokens(token_ids, vocab_size):
     VLM warmup's image request stopped the scheduler on them). In-vocabulary
     input gives exactly the tokens ``_tokens`` gives.
     """
+    if isinstance(token_ids, (list, tuple)):
+        out = []
+        for token in token_ids:
+            if type(token) is not int:
+                token = _integer(token, "token")
+            if 0 <= token < vocab_size:
+                out.append(token)
+        return out
     tokens = tuple(_integer(token, "token") for token in token_ids)
     return tuple(token for token in tokens if 0 <= token < vocab_size)
 

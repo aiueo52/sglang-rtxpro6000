@@ -135,8 +135,13 @@ class _PlanError(ValueError):
 
 
 def _plan(model_dir):
-    with (model_dir / _INDEX).open() as index:
-        weight_map = json.load(index)["weight_map"]
+    raw_idx = (model_dir / _INDEX).read_bytes()
+    try:
+        import msgspec
+
+        weight_map = msgspec.json.decode(raw_idx)["weight_map"]
+    except Exception:
+        weight_map = json.loads(raw_idx)["weight_map"]
     prefixes = set()
     by_file = {}
     for key, name in weight_map.items():

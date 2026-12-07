@@ -983,12 +983,15 @@ def _init_adaptive_speculative_params(server_args: ServerArgs) -> None:
     )
 
     from sglang.srt.speculative.dl_policy import dl_hostw_enabled, dl_hostw_steps
+    from sglang.srt.speculative.hybrid_pld import hybrid_pld_extra_steps
 
     candidate_steps = resolve_candidate_steps_from_config(
         cfg_path=cfg.speculative_adaptive_config,
         include_hostw=False,
     )
-    runtime_steps = sorted(set(candidate_steps).union(dl_hostw_steps()))
+    runtime_steps = sorted(
+        set(candidate_steps).union(dl_hostw_steps()).union(hybrid_pld_extra_steps())
+    )
 
     if cfg.speculative_eagle_topk is None:
         declare_resolution(
@@ -1011,7 +1014,7 @@ def _init_adaptive_speculative_params(server_args: ServerArgs) -> None:
             "Pass one of those values."
         )
 
-    if dl_hostw_enabled():
+    if dl_hostw_enabled() or hybrid_pld_extra_steps():
         # Reserve maximum launch dimensions before capture, but seed C1/EMA
         # from the original explicit choice (or the original config median).
         policy_initial_steps = cfg._speculative_adaptive_initial_steps

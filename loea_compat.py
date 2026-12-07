@@ -54,7 +54,64 @@ def build_loea_cells_host(
     return cells
 
 
+def _apply_cell_overrides(
+    base_cells: list[list[int]],
+    k0_outer_raw: str,
+    k0_attn_raw: str,
+    k0_inner_raw: str,
+    theta_raw: str,
+    min_cnt_raw: str,
+) -> list[list[int]]:
+    if not (k0_outer_raw or k0_attn_raw or k0_inner_raw or theta_raw or min_cnt_raw):
+        return base_cells
+    k0_outer_ov = int(k0_outer_raw) if k0_outer_raw else None
+    k0_attn_ov = int(k0_attn_raw) if k0_attn_raw else None
+    k0_inner_ov = int(k0_inner_raw) if k0_inner_raw else None
+    theta_override = float(theta_raw) if theta_raw else None
+    min_cnt_override = int(min_cnt_raw) if min_cnt_raw else None
+    patched_cells: list[list[int]] = []
+    for lid, (word0, word1) in enumerate(base_cells):
+        k0 = word0 & 0xFFFF
+        theta_q14 = (word0 >> 16) & 0xFFFF
+        min_rows = word1 & 0xFFFF
+        min_cnt = (word1 >> 16) & 0xFFFF
+        if theta_q14 > 0:
+            if k0_inner_ov is not None:
+                assert 1 <= k0_inner_ov <= 9
+                k0 = k0_inner_ov
+            if theta_override is not None:
+                theta_q14 = int(round(theta_override * 16384.0)) if theta_override > 0.0 else 0
+                assert 0 <= theta_q14 <= 32767
+            if min_cnt_override is not None:
+                assert 0 <= min_cnt_override <= 64
+                min_cnt = min_cnt_override
+        elif lid <= 2 or lid >= 44:
+            if k0_outer_ov is not None:
+                assert 1 <= k0_outer_ov <= 9
+                k0 = k0_outer_ov
+        else:
+            if k0_attn_ov is not None:
+                assert 1 <= k0_attn_ov <= 9
+                k0 = k0_attn_ov
+        new_w0 = k0 | (theta_q14 << 16) if theta_q14 > 0 else k0
+        new_w1 = min_rows | (min_cnt << 16) if theta_q14 > 0 else min_rows
+        patched_cells.append([new_w0, new_w1])
+    return patched_cells
+
+
+_GET_CELL_FN = None
+
+
+def get_loea_k0(num_rows: int, device=None):
+    """Return per-layer int32[2] Q14 L-OEA cell tensor for the active layer/batch, or None."""
+    fn = _GET_CELL_FN
+    if fn is None:
+        return None
+    return fn(num_rows, device=device)
+
+
 def install() -> None:
+    global _GET_CELL_FN
     preset = os.environ.get("SGLANG_LOEA_PRESET", "").strip()
     if not preset:
         return
@@ -69,10 +126,11 @@ def install() -> None:
 
     # Guarantee lowm_moe_compat wraps _run_flashinfer_cutlass INSIDE loea_compat's outer wrapper
     # regardless of lazy-import order so _LAYER_ID is always set before oea_prologue.call_kwargs().
-    if (
+    _want_lowm = (
         os.environ.get("SGLANG_SM120_LOWM_MOE", "0").lower() in ("1", "true", "yes", "on")
-        and not getattr(fc_mod, "_hb_lowm_moe_installed", False)
-    ):
+        or os.environ.get("SGLANG_EXPERT_TIER_MOE_OPT", "0").lower() in ("1", "true", "yes", "on")
+    )
+    if _want_lowm and not getattr(fc_mod, "_hb_lowm_moe_installed", False):
         import importlib.util
 
         _lm_path = REPO_ROOT / "lowm_moe_compat.py"
@@ -87,6 +145,7 @@ def install() -> None:
         int(x) for x in os.environ.get("SGLANG_LOEA_WIDTHS", "8,16").split(",") if x.strip()
     )
     max_bs = int(os.environ.get("SGLANG_LOEA_MAX_BS", "1"))
+    batch_min_bs = max(2, int(os.environ.get("SGLANG_LOEA_BATCH_MIN_BS", "2") or "2"))
     batch_min_rows = int(os.environ.get("SGLANG_LOEA_BATCH_MIN_ROWS", "8"))
     batch_max_rows = int(os.environ.get("SGLANG_LOEA_BATCH_MAX_ROWS", "32"))
     batch_preset = os.environ.get("SGLANG_LOEA_BATCH_PRESET", "").strip()
@@ -95,50 +154,48 @@ def install() -> None:
     batch_k0_inner_raw = os.environ.get("SGLANG_LOEA_BATCH_K0_INNER", "").strip()
     batch_theta_raw = os.environ.get("SGLANG_LOEA_BATCH_THETA", "").strip()
     batch_min_cnt_raw = os.environ.get("SGLANG_LOEA_BATCH_MIN_CNT", "").strip()
+
+    hi_min_rows = int(os.environ.get("SGLANG_LOEA_HI_MIN_ROWS", "0") or "0")
+    hi_preset = os.environ.get("SGLANG_LOEA_HI_PRESET", "").strip()
+    hi_k0_outer_raw = os.environ.get("SGLANG_LOEA_HI_K0_OUTER", "").strip()
+    hi_k0_attn_raw = os.environ.get("SGLANG_LOEA_HI_K0_ATTN", "").strip()
+    hi_k0_inner_raw = os.environ.get("SGLANG_LOEA_HI_K0_INNER", "").strip()
+    hi_theta_raw = os.environ.get("SGLANG_LOEA_HI_THETA", "").strip()
+    hi_min_cnt_raw = os.environ.get("SGLANG_LOEA_HI_MIN_CNT", "").strip()
+
+    tier_active = int(os.environ.get("SGLANG_EXPERT_TIER_K", "0") or "0") > 0
+
     init_cells = build_loea_cells_host(preset, config_path)
-    init_batch_cells = build_loea_cells_host(batch_preset or preset, config_path)
-    if batch_k0_outer_raw or batch_k0_attn_raw or batch_k0_inner_raw or batch_theta_raw or batch_min_cnt_raw:
-        k0_outer_ov = int(batch_k0_outer_raw) if batch_k0_outer_raw else None
-        k0_attn_ov = int(batch_k0_attn_raw) if batch_k0_attn_raw else None
-        k0_inner_ov = int(batch_k0_inner_raw) if batch_k0_inner_raw else None
-        theta_override = float(batch_theta_raw) if batch_theta_raw else None
-        min_cnt_override = int(batch_min_cnt_raw) if batch_min_cnt_raw else None
-        patched_cells: list[list[int]] = []
-        for lid, (word0, word1) in enumerate(init_batch_cells):
-            k0 = word0 & 0xFFFF
-            theta_q14 = (word0 >> 16) & 0xFFFF
-            min_rows = word1 & 0xFFFF
-            min_cnt = (word1 >> 16) & 0xFFFF
-            if theta_q14 > 0:
-                if k0_inner_ov is not None:
-                    assert 1 <= k0_inner_ov <= 9
-                    k0 = k0_inner_ov
-                if theta_override is not None:
-                    theta_q14 = int(round(theta_override * 16384.0)) if theta_override > 0.0 else 0
-                    assert 0 <= theta_q14 <= 32767
-                if min_cnt_override is not None:
-                    assert 0 <= min_cnt_override <= 64
-                    min_cnt = min_cnt_override
-            elif lid <= 2 or lid >= 44:
-                if k0_outer_ov is not None:
-                    assert 1 <= k0_outer_ov <= 9
-                    k0 = k0_outer_ov
-            else:
-                if k0_attn_ov is not None:
-                    assert 1 <= k0_attn_ov <= 9
-                    k0 = k0_attn_ov
-            new_w0 = k0 | (theta_q14 << 16) if theta_q14 > 0 else k0
-            new_w1 = min_rows | (min_cnt << 16) if theta_q14 > 0 else min_rows
-            patched_cells.append([new_w0, new_w1])
-        init_batch_cells = patched_cells
+    init_batch_cells = _apply_cell_overrides(
+        build_loea_cells_host(batch_preset or preset, config_path),
+        batch_k0_outer_raw,
+        batch_k0_attn_raw,
+        batch_k0_inner_raw,
+        batch_theta_raw,
+        batch_min_cnt_raw,
+    )
+    if hi_min_rows > 0:
+        init_hi_cells = _apply_cell_overrides(
+            build_loea_cells_host(hi_preset or batch_preset or preset, config_path),
+            hi_k0_outer_raw,
+            hi_k0_attn_raw,
+            hi_k0_inner_raw,
+            hi_theta_raw,
+            hi_min_cnt_raw,
+        )
+    else:
+        init_hi_cells = None
 
     print(
         f"[hb-loea-h47] installing in-prologue L-OEA hook: preset={preset} "
         f"widths={sorted(allowed_widths)} max_bs={max_bs} "
-        f"batch_rows=[{batch_min_rows},{batch_max_rows}] "
+        f"batch_min_bs={batch_min_bs} batch_rows=[{batch_min_rows},{batch_max_rows}] "
         f"batch_preset={batch_preset or preset} "
         f"batch_overrides=(outer={batch_k0_outer_raw or '-'},attn={batch_k0_attn_raw or '-'},"
-        f"inner={batch_k0_inner_raw or '-'},theta={batch_theta_raw or '-'},min_cnt={batch_min_cnt_raw or '-'})",
+        f"inner={batch_k0_inner_raw or '-'},theta={batch_theta_raw or '-'},min_cnt={batch_min_cnt_raw or '-'}) "
+        f"hi_min_rows={hi_min_rows} hi_overrides=(outer={hi_k0_outer_raw or '-'},attn={hi_k0_attn_raw or '-'},"
+        f"inner={hi_k0_inner_raw or '-'},theta={hi_theta_raw or '-'},min_cnt={hi_min_cnt_raw or '-'}) "
+        f"tier_active={int(tier_active)}",
         flush=True,
     )
 
@@ -159,7 +216,12 @@ def install() -> None:
             if dev not in _STATE:
                 cells = torch.tensor(init_cells, dtype=torch.int32, device=dev).contiguous()
                 batch_cells = torch.tensor(init_batch_cells, dtype=torch.int32, device=dev).contiguous()
-                _STATE[dev] = dict(cells=cells, batch_cells=batch_cells, preset=preset)
+                hi_cells = (
+                    torch.tensor(init_hi_cells, dtype=torch.int32, device=dev).contiguous()
+                    if init_hi_cells is not None
+                    else None
+                )
+                _STATE[dev] = dict(cells=cells, batch_cells=batch_cells, hi_cells=hi_cells, preset=preset)
         return _STATE[dev]
 
     orig_q4_forward = q4_mod.Qwen4ExpForConditionalGeneration.forward
@@ -206,35 +268,64 @@ def install() -> None:
 
     fc_mod._run_flashinfer_cutlass = _wrapped_run_fc
 
-    orig_call_kwargs = oea_prologue.call_kwargs
-
-    def _wrapped_call_kwargs(num_rows, *, device=None):
+    def _resolve_cell(num_rows: int, *, device=None):
         ctx = _CTX.get()
         lid = _LAYER_ID.get()
         if ctx is not None and lid is not None and 0 <= lid < 48:
             is_verify, width, bs = ctx
             if is_verify and bs <= max_bs and num_rows >= 2:
                 bs1_ok = (bs == 1 and width in allowed_widths)
-                batch_ok = (bs >= 2 and batch_min_rows <= num_rows <= batch_max_rows)
-                if bs1_ok or batch_ok:
+                batch_ok = (bs >= batch_min_bs and batch_min_rows <= num_rows <= batch_max_rows)
+                bs_low_fallback = (
+                    not tier_active
+                    and 2 <= bs < batch_min_bs
+                    and batch_min_rows <= num_rows <= batch_max_rows
+                )
+                if bs1_ok or batch_ok or bs_low_fallback:
                     dev = torch.device("cuda", torch.cuda.current_device()) if device is None else torch.device(device)
                     st = _get_state(dev)
-                    cell_tbl = st["cells"] if bs == 1 else st["batch_cells"]
+                    use_hi = (bs >= batch_min_bs and hi_min_rows > 0 and num_rows >= hi_min_rows and st["hi_cells"] is not None)
+                    if bs == 1 or bs_low_fallback:
+                        cell_tbl = st["cells"]
+                        cell_host = init_cells[lid]
+                        bucket_tag = "bs1" if bs == 1 else "lowbs_base"
+                    elif use_hi:
+                        cell_tbl = st["hi_cells"]
+                        cell_host = init_hi_cells[lid]
+                        bucket_tag = "hi"
+                    else:
+                        cell_tbl = st["batch_cells"]
+                        cell_host = init_batch_cells[lid]
+                        bucket_tag = "batch"
                     capturing = torch.cuda.is_current_stream_capturing() if dev.type == "cuda" else False
-                    shape_key = (bs, width, num_rows, capturing)
+                    shape_key = (bs, width, num_rows, capturing, bucket_tag)
                     if lid == 4 and shape_key not in _LOGGED_SHAPES:
                         _LOGGED_SHAPES.add(shape_key)
-                        cell_host = init_cells[lid] if bs == 1 else init_batch_cells[lid]
                         print(
-                            f"[hb-loea-h47] active: preset={st['preset']} bs={bs} width={width} "
+                            f"[hb-loea-h47] active: preset={st['preset']} bucket={bucket_tag} bs={bs} width={width} "
                             f"M={num_rows} capturing={capturing} layer={lid} cell={cell_host}",
                             flush=True,
                         )
-                    return {"oea_k0": cell_tbl[lid]}
+                    return cell_tbl[lid]
+        return None
+
+    _GET_CELL_FN = _resolve_cell
+
+    orig_call_kwargs = oea_prologue.call_kwargs
+
+    def _wrapped_call_kwargs(num_rows, *, device=None):
+        if tier_active:
+            # Expert-tier path applies Q14 L-OEA via lowm_moe_compat -> route_only before decide();
+            # never forward oea_k0 to flashinfer-vt cutlass_fused_moe.
+            return {}
+        cell = _resolve_cell(num_rows, device=device)
+        if cell is not None:
+            return {"oea_k0": cell}
         return orig_call_kwargs(num_rows, device=device)
 
     oea_prologue.call_kwargs = _wrapped_call_kwargs
     oea_prologue._hb_loea_installed = True
+    oea_prologue._hb_loea_get_cell = _resolve_cell
 
 
 def install_lazy() -> None:

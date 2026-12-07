@@ -12,7 +12,7 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["BATCH", "WIDTH"])
 def _plan_context_vocab_kernel(
     Ids,
     Lengths,
@@ -20,8 +20,8 @@ def _plan_context_vocab_kernel(
     Resident,
     Cursor,
     Dirty,
-    BATCH: tl.constexpr,
-    WIDTH: tl.constexpr,
+    BATCH,
+    WIDTH,
     VOCAB: tl.constexpr,
     CAPACITY: tl.constexpr,
     HAS_LENGTHS: tl.constexpr,

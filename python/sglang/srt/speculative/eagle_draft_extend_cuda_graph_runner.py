@@ -465,15 +465,21 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
 
             forward_batch.out_cache_loc = output_cache_loc_backup
             forward_batch.spec_info.hidden_states = hidden_states_backup
-            if getattr(self.eagle_worker, "_vt_position0", None) is not None:
+            if getattr(self.eagle_worker, "_vt_position0", None) is not None and not (
+                getattr(self.eagle_worker, "_rs_extend_tail", False)
+                or getattr(self.eagle_worker, "_draft_tail_select", False)
+            ):
                 from sglang.kernels.ops.speculative.topk1 import draft_extend_select_topk1
 
                 # Position zero belongs to the NEXT chain. Capture its full
                 # untempered max/LSE reduction here, before worker-side sampling.
+                # (Skipped when _rs_extend_tail or _draft_tail_select is active,
+                #  as those worker tails immediately compute and overwrite _vt_position0.)
+                is_compacted = ret.next_token_logits.shape[0] == bs and self.captured_req_width > 1
                 _, _, _, _, confidence = draft_extend_select_topk1(
                     ret.next_token_logits,
-                    accept_lens=num_accept_tokens,
-                    num_tokens_per_req=self.captured_req_width,
+                    accept_lens=torch.ones_like(num_accept_tokens) if is_compacted else num_accept_tokens,
+                    num_tokens_per_req=1 if is_compacted else self.captured_req_width,
                     write_prob=True,
                 )
                 self.eagle_worker._vt_position0[:bs].copy_(confidence)
@@ -648,8 +654,22 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         with device_timer_ctx(self.model_runner.device_timer, "eagle_draft_extend"):
             out = self._replay_graph(shape_key, forward_batch)
 
-        out = LogitsProcessorOutput(
-            next_token_logits=out.next_token_logits[:num_tokens],
-            hidden_states=out.hidden_states[:num_tokens],
+        hb_partials = getattr(out, "_hb_recur_partials", None)
+        out_rows = (
+            raw_bs
+            if (
+                out.next_token_logits is not None
+                and out.next_token_logits.shape[0] == bs
+                and self.captured_req_width > 1
+            )
+            else num_tokens
         )
+        out = LogitsProcessorOutput(
+            next_token_logits=out.next_token_logits[:out_rows],
+            hidden_states=(
+                out.hidden_states[:out_rows] if out.hidden_states is not None else None
+            ),
+        )
+        if hb_partials is not None and raw_bs == 1 and bs == 1:
+            out._hb_recur_partials = hb_partials
         return out

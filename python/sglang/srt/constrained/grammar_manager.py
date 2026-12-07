@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 from __future__ import annotations
 
 import logging
@@ -29,13 +31,18 @@ class GrammarManager:
         self.server_args = scheduler.server_args
         self.grammar_queue: List[Req] = []
         if not self.server_args.skip_tokenizer_init:
-            self.grammar_backend = create_grammar_backend(
-                self.server_args,
-                scheduler.tokenizer,
-                scheduler.model_config.vocab_size,
-                scheduler.model_config.hf_eos_token_id,
-                think_end_ids=scheduler.model_config.think_end_ids,
-            )
+            prebuilt = getattr(scheduler, "_prebuilt_grammar_backend", None)
+            if prebuilt is not None:
+                self.grammar_backend = prebuilt
+                scheduler._prebuilt_grammar_backend = None
+            else:
+                self.grammar_backend = create_grammar_backend(
+                    self.server_args,
+                    scheduler.tokenizer,
+                    scheduler.model_config.vocab_size,
+                    scheduler.model_config.hf_eos_token_id,
+                    think_end_ids=scheduler.model_config.think_end_ids,
+                )
         else:
             self.grammar_backend = None
 

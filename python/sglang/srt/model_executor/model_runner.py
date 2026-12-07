@@ -1099,6 +1099,9 @@ class ModelRunner:
         )
 
     def init_cuda_graphs(self, capture_decode_cuda_graph: bool = True):
+        wait_ple = getattr(self.model, "wait_for_ple_host_weights", None)
+        if wait_ple is not None:
+            wait_ple()
         capture = capture_cuda_graphs(
             model_runner=self, capture_decode_cuda_graph=capture_decode_cuda_graph
         )

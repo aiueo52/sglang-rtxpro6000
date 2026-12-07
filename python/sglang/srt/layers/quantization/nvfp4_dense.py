@@ -69,8 +69,9 @@ def find_shard(model_dir: str, tensor_name: str) -> str:
     """
     idx = _index_path(model_dir)
     if idx is not None:
-        with open(idx) as f:
-            wm = json.load(f).get("weight_map", {})
+        from sglang.srt.model_loader.boot_fast_utils import load_safetensors_index_cached
+
+        wm = load_safetensors_index_cached(idx).get("weight_map", {})
         if tensor_name in wm:
             return os.path.join(model_dir, wm[tensor_name])
     from safetensors import safe_open
@@ -191,6 +192,15 @@ _CHUNK_M_MAX = 128
 #: Minimum eager (non-captured) M at which `_wide_m` skips the chunked GEMV loop and
 #: goes directly to Triton PTX dequant + BF16 cuBLAS mm (129 preserves legacy behavior).
 _WIDE_DEQ_MIN_M = int(os.environ.get("SGLANG_NVFP4_WIDE_DEQ_MIN_M", "129"))
+#: Minimum eager (non-captured) M for SM120 FP4 prefill GEMM.
+#: Keeping 129 preserves exact W4A16 (unquantized BF16 activations) for short queries M<=128
+#: (e.g. 64-tok 48K/250K needle queries, matching v3 baseline logprobs) while routing
+#: M>=129 prefill chunks through SM120 CUTLASS FP4xFP4.
+_NVFP4_PREFILL_MIN_M = int(os.environ.get("SGLANG_NVFP4_PREFILL_MIN_M", "129"))
+#: Defer fp4_pertok per-token `y.mul_(tok_scale)` into downstream kernels when supported.
+_NVFP4_DEFER_SCALE = os.environ.get("SGLANG_DENSE_NVFP4_DEFER_SCALE", "1") == "1"
+#: Cache static interleaved block scales `bsf` per layer (saves 98 launches/short, 392/32K).
+_NVFP4_CACHE_BSF = os.environ.get("SGLANG_NVFP4_CACHE_BSF", "1") == "1"
 _WIDE_DEQ_LOGGED = [False]
 
 _FP4_GEMM_RUNNER_STATE = None
@@ -240,16 +250,22 @@ def _get_sm120_fp4_gemm():
             return None
         from flashinfer import SfLayout, block_scale_interleave, nvfp4_quantize
         from flashinfer.gemm.gemm_base import get_cutlass_fp4_gemm_module
+        from flashinfer.quantization.fp4_quantization import get_fp4_quantization_module
 
+        major, minor = torch.cuda.get_device_capability()
         mod = get_cutlass_fp4_gemm_module(12, 0)
         runner = mod.cutlass_fp4_gemm_runner()
         n_tactics = len(runner.get_valid_tactics([], None))
+        qmod = get_fp4_quantization_module(f"{major * 10 + minor}")
+        quant_pertok_fn = getattr(qmod, "nvfp4_quant_and_per_token_scale_sm100", None)
         _FP4_GEMM_RUNNER_STATE = (
             runner._fp4_gemm_runner,
             n_tactics,
             nvfp4_quantize,
             block_scale_interleave,
             SfLayout,
+            quant_pertok_fn,
+            SfLayout.layout_128x4.value,
         )
         return _FP4_GEMM_RUNNER_STATE
     except Exception as exc:
@@ -315,7 +331,7 @@ class NVFP4DenseLinearMethod:
             wq is not None
             and x.dim() == 2
             and x.shape[0] <= _m_limit(wq.shape[0])
-            and (x.shape[0] <= 32 or wq.shape[0] <= 4096)
+            and x.shape[0] <= 64
             and x.dtype == torch.bfloat16
             and x.is_cuda
             and x.stride(1) == 1
@@ -326,6 +342,43 @@ class NVFP4DenseLinearMethod:
     ):
         from sglang.srt.layers.quantization.w4a16_nvfp4_gemv import w4a16_nvfp4_gemv
 
+        if (
+            getattr(layer, "_hb_is_draft", False)
+            and bias is None
+            and x.shape == (1, 2560)
+            and self._ok(layer, x)
+            and layer.nvfp4_wq.is_contiguous()
+            and layer.nvfp4_bs.is_contiguous()
+        ):
+            from sglang.kernels.triton_pdl import PDL
+            from sglang.srt.speculative.sm120_draft_fast import (
+                DRAFT_QKV_RPC,
+                SM120_DRAFT_PDL,
+                SM120_DRAFT_QKV,
+                load_sm120_draft_fast,
+            )
+
+            if SM120_DRAFT_QKV:
+                ext = load_sm120_draft_fast()
+                if ext is not None:
+                    out = torch.empty(
+                        (1, layer.nvfp4_wq.shape[0]),
+                        dtype=torch.bfloat16,
+                        device=x.device,
+                    )
+                    g = layer.nvfp4_gscale.reshape(-1)
+                    if g.dtype != torch.float32 or not g.is_contiguous():
+                        g = g.contiguous().float()
+                    ext.run_nvfp4_gemv_m1(
+                        x,
+                        layer.nvfp4_wq,
+                        layer.nvfp4_bs,
+                        g,
+                        out,
+                        DRAFT_QKV_RPC,
+                        SM120_DRAFT_PDL and bool(PDL),
+                    )
+                    return out
         if self._ok(layer, x):
             cfg = getattr(layer, "_gemv_cfg", None)
             if callable(cfg):
@@ -352,6 +405,37 @@ class NVFP4DenseLinearMethod:
     ):
         """Apply when caller already rotated `x` (e.g. fused_sigmoid_mul_rht256)."""
         return self._apply_rotated(layer, x, bias)
+
+    def apply_deferred_scale(
+        self, layer, x: torch.Tensor, bias: Optional[torch.Tensor] = None
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """Like `apply`, returning `(y, tok_scale_or_None)` so downstream kernels fold fp4_pertok scaling."""
+        if bias is not None or not _NVFP4_DEFER_SCALE:
+            return self.apply(layer, x, bias), None
+        rht_signs = getattr(layer, "_rht_signs", None)
+        if rht_signs is not None:
+            from sglang.srt.layers.quantization.rht_4bit_gemv import rht_forward
+
+            x = rht_forward(x, rht_signs)
+        return self.apply_pre_rotated_deferred_scale(layer, x, None)
+
+    def apply_pre_rotated_deferred_scale(
+        self, layer, x: torch.Tensor, bias: Optional[torch.Tensor] = None
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """Like `apply_pre_rotated`, deferring fp4_pertok `y.mul_(tok_scale)` when eligible."""
+        if bias is not None or not _NVFP4_DEFER_SCALE:
+            return self._apply_rotated(layer, x, bias), None
+        from sglang.srt.layers.quantization.w4a16_nvfp4_gemv import w4a16_nvfp4_gemv
+
+        if self._ok(layer, x):
+            cfg = getattr(layer, "_gemv_cfg", None)
+            if callable(cfg):
+                cfg = cfg(x.shape[0])
+            y = w4a16_nvfp4_gemv(
+                x, layer.nvfp4_wq, layer.nvfp4_bs, layer.nvfp4_gscale, cfg=cfg
+            )
+            return y, None
+        return self._wide_m(layer, x, defer_scale=True)
 
     def apply_sigmoid_gated(
         self,
@@ -385,6 +469,45 @@ class NVFP4DenseLinearMethod:
                 return None
         else:
             return None
+        if (
+            getattr(layer, "_hb_is_draft", False)
+            and attn_output.shape == (1, 6144)
+            and layer.nvfp4_wq.is_contiguous()
+            and layer.nvfp4_bs.is_contiguous()
+        ):
+            from sglang.kernels.triton_pdl import PDL
+            from sglang.srt.speculative.sm120_draft_fast import (
+                DRAFT_O_RPC,
+                SM120_DRAFT_O,
+                SM120_DRAFT_PDL,
+                load_sm120_draft_fast,
+            )
+
+            if SM120_DRAFT_O:
+                ext = load_sm120_draft_fast()
+                if ext is not None:
+                    stride_gh = gate.stride(1) if gate.ndim == 3 else 256
+                    if stride_gh % 8 == 0:
+                        out = torch.empty(
+                            (1, layer.nvfp4_wq.shape[0]),
+                            dtype=torch.bfloat16,
+                            device=attn_output.device,
+                        )
+                        g = layer.nvfp4_gscale.reshape(-1)
+                        if g.dtype != torch.float32 or not g.is_contiguous():
+                            g = g.contiguous().float()
+                        ext.run_nvfp4_sigmoid_gemv_m1(
+                            attn_output,
+                            gate,
+                            stride_gh,
+                            layer.nvfp4_wq,
+                            layer.nvfp4_bs,
+                            g,
+                            out,
+                            DRAFT_O_RPC,
+                            SM120_DRAFT_PDL and bool(PDL),
+                        )
+                        return out
         from sglang.srt.layers.quantization.hb_1k_kernels import (
             w4a16_nvfp4_gemv_sigmoid_gated,
         )
@@ -411,7 +534,9 @@ class NVFP4DenseLinearMethod:
         eps: float,
         sigmoid_gate: bool = False,
         bias: Optional[torch.Tensor] = None,
-    ) -> Optional[torch.Tensor]:
+        z_scale: Optional[torch.Tensor] = None,
+        defer_scale: bool = False,
+    ):
         """H1-B fused gated RMSNorm (+ optional RHT) for GDN out_proj in NVFP4."""
         if bias is not None:
             return None
@@ -421,7 +546,7 @@ class NVFP4DenseLinearMethod:
             and getattr(layer, "nvfp4_wq", None) is not None
             and getattr(layer, "_rht_signs", None) is not None
             and x.dim() == 2
-            and x.shape[0] > _CHUNK_M_MAX
+            and x.shape[0] >= _NVFP4_PREFILL_MIN_M
             and x.dtype == torch.bfloat16
             and x.is_cuda
             and x.is_contiguous()
@@ -435,7 +560,8 @@ class NVFP4DenseLinearMethod:
             or x.shape[1] % 128 != 0
             or tuple(z.shape) != tuple(x.shape)
             or z.dtype != x.dtype
-            or not z.is_contiguous()
+            or z.stride(1) != 1
+            or (z.stride(0) % 8 != 0)
             or norm_weight.numel() != group_size
             or not norm_weight.is_contiguous()
         ):
@@ -462,15 +588,17 @@ class NVFP4DenseLinearMethod:
                 rht_signs,
                 head_dim=group_size,
                 sigmoid_gate=sigmoid_gate,
+                z_scale=z_scale,
             )
-            return self._wide_m(layer, x_rot)
+            return self._wide_m(layer, x_rot, defer_scale=defer_scale)
         gdn_mode = getattr(layer, "_rht_gdn_mode", "fused_norht" if rht_signs is None else "2k_256")
         if rht_signs is None or gdn_mode == "fused_norht":
             if x.shape[0] > 32:
                 return None
-            return w4a16_nvfp4_gemv_norm_gated(
+            z_in = (z * z_scale.to(z.dtype)[:, None]) if z_scale is not None else z
+            out = w4a16_nvfp4_gemv_norm_gated(
                 x,
-                z,
+                z_in,
                 norm_weight,
                 eps,
                 layer.nvfp4_wq,
@@ -479,10 +607,12 @@ class NVFP4DenseLinearMethod:
                 sigmoid_gate=sigmoid_gate,
                 rmat_t_bf16=None,
             )
+            return (out, None) if defer_scale else out
         if gdn_mode == "fused_128" and x.shape[0] <= 32:
-            return w4a16_nvfp4_gemv_norm_gated(
+            z_in = (z * z_scale.to(z.dtype)[:, None]) if z_scale is not None else z
+            out = w4a16_nvfp4_gemv_norm_gated(
                 x,
-                z,
+                z_in,
                 norm_weight,
                 eps,
                 layer.nvfp4_wq,
@@ -491,6 +621,7 @@ class NVFP4DenseLinearMethod:
                 sigmoid_gate=sigmoid_gate,
                 rmat_t_bf16=layer._rht_mat_t_bf16,
             )
+            return (out, None) if defer_scale else out
         # 2-kernel fused_gated_rmsnorm_rht (D=128 or 256) + PTX NVFP4 GEMV
         x_rot = fused_gated_rmsnorm_rht(
             x,
@@ -500,13 +631,15 @@ class NVFP4DenseLinearMethod:
             rht_signs,
             head_dim=group_size,
             sigmoid_gate=sigmoid_gate,
+            z_scale=z_scale,
         )
         cfg = getattr(layer, "_gemv_cfg", None)
         if callable(cfg):
             cfg = cfg(x.shape[0])
-        return w4a16_nvfp4_gemv(
+        out = w4a16_nvfp4_gemv(
             x_rot, layer.nvfp4_wq, layer.nvfp4_bs, layer.nvfp4_gscale, cfg=cfg
         )
+        return (out, None) if defer_scale else out
 
     def apply_into(
         self, layer, x: torch.Tensor, out: torch.Tensor,
@@ -562,19 +695,16 @@ class NVFP4DenseLinearMethod:
         )
         return True
 
-    def _wide_m(self, layer, x: torch.Tensor) -> torch.Tensor:
+    def _wide_m(self, layer, x: torch.Tensor, *, defer_scale: bool = False):
         """The M > NVFP4_GEMV_MAX_M path the decode GEMV cannot serve.
 
         Two regimes, because they have different constraints:
 
-        - **Modest M (<= _CHUNK_M_MAX): loop the GEMV over knob-sized slices.** This is the
-          draft-extend path, and draft-extend *is* CUDA-graph captured, so it has to be
-          capture-safe -- no host->device copies, no syncs, no data-dependent shapes.
-          Re-streaming the weight per slice costs bandwidth, but at these M it is a
-          handful of slices.
-        - **Large M: fast Triton PTX dequantise in row chunks and BF16 GEMM.** Real prefill,
-          never captured. Chunking the dequant by output rows keeps the transient bounded
-          while running at ~1.5 TB/s on Blackwell.
+        - **Modest M (<= _CHUNK_M_MAX) under capture (or bf16 mode): loop the GEMV over
+          knob-sized slices.** Capture-safe -- no host->device copies, no syncs, no
+          data-dependent shapes.
+        - **Eager prefill (M >= _NVFP4_PREFILL_MIN_M): Blackwell SM120 CUTLASS FP4xFP4
+          GEMM (with optional deferred per-token scale and cached interleaved `bsf`).**
         """
         from sglang.srt.layers.quantization.w4a16_nvfp4_gemv import (
             _m_limit,
@@ -586,21 +716,30 @@ class NVFP4DenseLinearMethod:
         wq, bs, gs = layer.nvfp4_wq, layer.nvfp4_bs, layer.nvfp4_gscale
         M, N = x.shape[0], wq.shape[0]
         K = wq.shape[1] * 2
-        chunk_m = min(_m_limit(N), 32 if N > 4096 else 64)
+        chunk_m = min(_m_limit(N), 64)
         use_fast_deq = x.is_cuda and (K % 256 == 0)
         from sglang.srt.layers.quantization.w4a16_nvfp4_gemv import NVFP4_EXTEND_OPT
 
+        in_capture = _in_cuda_graph_capture()
+        prefill_mode = (
+            _dense_nvfp4_prefill_mode()
+            if (not in_capture and x.is_cuda and gs.numel() == 1 and M >= _NVFP4_PREFILL_MIN_M)
+            else "bf16"
+        )
         eager_deq_cutoff = (65 if N <= 4096 else 129) if NVFP4_EXTEND_OPT else _WIDE_DEQ_MIN_M
         skip_chunk_for_eager_deq = (
-            use_fast_deq
-            and M >= eager_deq_cutoff
-            and not _in_cuda_graph_capture()
+            (prefill_mode != "bf16")
+            or (
+                use_fast_deq
+                and M >= eager_deq_cutoff
+                and not in_capture
+            )
         )
         if skip_chunk_for_eager_deq and M <= _CHUNK_M_MAX and not _WIDE_DEQ_LOGGED[0]:
             _WIDE_DEQ_LOGGED[0] = True
             logger.info(
-                "[hb-nvfp4-wide] active eager fast-deq: M=%d N=%d K=%d cutoff=%d chunk_m=%d",
-                M, N, K, eager_deq_cutoff, chunk_m,
+                "[hb-nvfp4-wide] active eager prefill: mode=%s M=%d N=%d K=%d min_m=%d chunk_m=%d",
+                prefill_mode, M, N, K, _NVFP4_PREFILL_MIN_M, chunk_m,
             )
         if (
             not skip_chunk_for_eager_deq
@@ -613,13 +752,9 @@ class NVFP4DenseLinearMethod:
             for m0 in range(0, M, chunk_m):
                 m1 = min(M, m0 + chunk_m)
                 w4a16_nvfp4_gemv(x[m0:m1], wq, bs, gs, out=y[m0:m1])
-            return y
+            return (y, None) if defer_scale else y
 
-        mode = (
-            _dense_nvfp4_prefill_mode()
-            if (M > _CHUNK_M_MAX and x.is_cuda and gs.numel() == 1 and not _in_cuda_graph_capture())
-            else "bf16"
-        )
+        mode = prefill_mode
         if mode != "bf16":
             has_rht = getattr(layer, "_rht_signs", None) is not None
             want_fp4 = (mode in ("fp4", "fp4_pertok")) or (mode == "hybrid" and has_rht)
@@ -632,26 +767,57 @@ class NVFP4DenseLinearMethod:
             if want_fp4 and N % 128 == 0 and K % 64 == 0:
                 sm120 = _get_sm120_fp4_gemm()
                 if sm120 is not None:
-                    fp4_gemm_fn, n_tactics, nvfp4_quantize, block_scale_interleave, SfLayout = sm120
+                    (
+                        fp4_gemm_fn,
+                        n_tactics,
+                        nvfp4_quantize,
+                        block_scale_interleave,
+                        SfLayout,
+                        quant_pertok_fn,
+                        sf_layout_128x4_val,
+                    ) = sm120
                     ws = _get_fp4_workspace(xb.device)
                     gs_f32 = gs.reshape(1)
                     if gs_f32.dtype != torch.float32:
                         gs_f32 = gs_f32.float()
-                    bsf = block_scale_interleave(bs).view(N, K // 16)
+                    if _NVFP4_CACHE_BSF:
+                        cached_bsf = getattr(layer, "_nvfp4_bsf_cache", None)
+                        bs_ptr = bs.data_ptr()
+                        if cached_bsf is not None and cached_bsf[0] == bs_ptr:
+                            bsf = cached_bsf[1]
+                        else:
+                            bsf = block_scale_interleave(bs).view(N, K // 16)
+                            layer._nvfp4_bsf_cache = (bs_ptr, bsf)
+                    else:
+                        bsf = block_scale_interleave(bs).view(N, K // 16)
                     tid = _sm120_fp4_tactic(M, N, K, n_tactics)
                     y = torch.empty((M, N), dtype=torch.bfloat16, device=xb.device)
                     # K > N (gdn_out, attn_o) or explicit fp4_pertok: per-token dynamic quant
                     # skips amax pass and isolates each row from BOS/outlier tokens.
                     # N >= K (gdn_qkvz, attn_qkv) in fp4 mode: per-tensor skips [M, N] post-scale.
                     if K > N or mode == "fp4_pertok":
-                        a_fp4, a_sf, tok_scale = nvfp4_quantize(
-                            xb,
-                            1.0 / 2688.0,
-                            sfLayout=SfLayout.layout_128x4,
-                            do_shuffle=False,
-                            per_token_activation=True,
-                        )
+                        if quant_pertok_fn is not None:
+                            a_fp4, a_sf, tok_scale = quant_pertok_fn(
+                                xb, 1.0 / 2688.0, None, sf_layout_128x4_val
+                            )
+                        else:
+                            a_fp4, a_sf, tok_scale = nvfp4_quantize(
+                                xb,
+                                1.0 / 2688.0,
+                                sfLayout=SfLayout.layout_128x4,
+                                do_shuffle=False,
+                                per_token_activation=True,
+                            )
                         fp4_gemm_fn(a_fp4, wq, a_sf.view(torch.uint8), bsf, gs_f32, y, ws, tid)
+                        if defer_scale and _NVFP4_DEFER_SCALE:
+                            tag = f"fp4_pertok_def_{N}x{K}"
+                            if tag not in _FP4_PREFILL_LOGGED:
+                                _FP4_PREFILL_LOGGED.add(tag)
+                                logger.info(
+                                    "[hb-prefill-fast] DENSE_NVFP4_PREFILL active: mode=%s path=%s M=%d N=%d K=%d rht=%d tactic=%d",
+                                    mode, tag, M, N, K, int(has_rht), tid,
+                                )
+                            return y, tok_scale
                         y.mul_(tok_scale.to(torch.bfloat16)[:, None])
                         tag = f"fp4_pertok_{N}x{K}"
                     else:
@@ -672,7 +838,7 @@ class NVFP4DenseLinearMethod:
                             "[hb-prefill-fast] DENSE_NVFP4_PREFILL active: mode=%s path=%s M=%d N=%d K=%d rht=%d tactic=%d",
                             mode, tag, M, N, K, int(has_rht), tid,
                         )
-                    return y
+                    return (y, None) if defer_scale else y
                 want_fp8 = True  # graceful fallback if SM120 FP4 runner unavailable
             if want_fp8 and K % 256 == 0 and N <= _FALLBACK_ROW_CHUNK:
                 from sgl_kernel import fp8_scaled_mm
@@ -697,7 +863,7 @@ class NVFP4DenseLinearMethod:
                         "[hb-prefill-fast] DENSE_NVFP4_PREFILL active: mode=%s path=%s M=%d N=%d K=%d rht=%d",
                         mode, tag, M, N, K, int(has_rht),
                     )
-                return out_fp8
+                return (out_fp8, None) if defer_scale else out_fp8
 
         y = torch.empty((M, N), dtype=torch.bfloat16, device=x.device)
         use_fast_deq = x.is_cuda and (K % 256 == 0)
@@ -709,7 +875,7 @@ class NVFP4DenseLinearMethod:
                 w = dequantize_nvfp4(wq[r0:r1], bs[r0:r1], gs).to(torch.bfloat16)
             torch.mm(x.to(torch.bfloat16), w.t(), out=y[:, r0:r1])
             del w
-        return y
+        return (y, None) if defer_scale else y
 
 
 # ---------------------------------------------------------------------------
@@ -737,7 +903,7 @@ class MXFP4DenseLinearMethod:
             wq is not None
             and x.dim() == 2
             and x.shape[0] <= _m_limit(wq.shape[0])
-            and (x.shape[0] <= 32 or wq.shape[0] <= 4096)
+            and x.shape[0] <= 64
             and x.dtype == torch.bfloat16
             and x.is_cuda
             and x.stride(1) == 1
@@ -870,14 +1036,6 @@ def build_or_load_h22_cold(
 ):
     """Stream cold BF16 rows lazily from safetensors, apply RHT + MSE-opt 4-bit, cache atomically."""
     import time
-    from safetensors import safe_open
-    from sglang.srt.layers.quantization.rht_4bit_gemv import (
-        ALPHAS_NV4_MSE,
-        apply_rht_torch,
-        build_rht_signs,
-        quantize_mxfp4_mse,
-        quantize_nvfp4_mse,
-    )
 
     assert mode in ("nvfp4", "mxfp4"), f"Invalid H22 mode: {mode}"
     shard = find_shard(model_dir, tensor_name)
@@ -891,7 +1049,7 @@ def build_or_load_h22_cold(
             mode,
             str(rht_dim),
             str(seed),
-            str(ALPHAS_NV4_MSE),
+            str(_ALPHAS_NV4_MSE),
         ]
     )
     key = hashlib.sha256(raw.encode()).hexdigest()[:32]
@@ -907,6 +1065,14 @@ def build_or_load_h22_cold(
             os.path.basename(path),
         )
         return blob
+
+    from safetensors import safe_open
+    from sglang.srt.layers.quantization.rht_4bit_gemv import (
+        apply_rht_torch,
+        build_rht_signs,
+        quantize_mxfp4_mse,
+        quantize_nvfp4_mse,
+    )
 
     t0 = time.time()
     cold_list = cold_idx_cpu.tolist()
@@ -980,7 +1146,7 @@ class H22HybridLMHeadLinearMethod:
         return (
             hasattr(layer, "h22_hot_w")
             and x.dim() == 2
-            and x.shape[0] <= min(_m_limit(), 32)
+            and x.shape[0] <= min(_m_limit(), 64)
             and x.dtype == torch.bfloat16
             and x.is_cuda
             and x.stride(1) == 1
@@ -1062,9 +1228,12 @@ class H22HybridLMHeadLinearMethod:
             and x.is_cuda
             and x.stride(1) == 1
         ):
+            from sglang.srt.layers.quantization.w4a16_nvfp4_gemv import _m_limit
+
             m = x.shape[0]
-            for m0 in range(0, m, 32):
-                m1 = min(m, m0 + 32)
+            chunk = max(16, min(_m_limit(), 64))
+            for m0 in range(0, m, chunk):
+                m1 = min(m, m0 + chunk)
                 self._run_fast_into(layer, x[m0:m1], out[m0:m1])
             return out
         return None
@@ -1222,6 +1391,7 @@ def _dense_rht_dim(prefix: str) -> int:
 # target layers vs ~3.5s online MSE+RHT-256 quantization) and written
 # atomically via temp file + fsync + os.replace on miss.
 
+_ALPHAS_NV4_MSE = (0.68, 0.74, 0.80, 0.86, 0.92, 0.98, 1.02)
 _DENSE_CACHE_FORMAT_VERSION = "d4_bundle_v1"
 _DENSE_CACHE_ALIGN = 4096
 _DENSE_ST_DTYPES = {
@@ -1299,8 +1469,6 @@ def dense_cache_key(
     shard_paths: Optional[Sequence[str]] = None,
 ) -> str:
     """Compute staleness-proof SHA256 cache key for packed dense 4-bit weights."""
-    from sglang.srt.layers.quantization.rht_4bit_gemv import ALPHAS_NV4_MSE
-
     use_mse = _env_on("SGLANG_DENSE_NVFP4_MSE", "0")
     use_mxfp4 = _env_on("SGLANG_DENSE_MXFP4", "0")
     rht_raw = os.environ.get("SGLANG_DENSE_RHT", "0").strip().lower()
@@ -1322,7 +1490,7 @@ def dense_cache_key(
         f"mxfp4={int(use_mxfp4)}",
         f"rht={rht_raw}",
         f"gdn_mode={rht_gdn_mode}",
-        f"alphas={ALPHAS_NV4_MSE if use_mse else (1.0,)}",
+        f"alphas={_ALPHAS_NV4_MSE if use_mse else (1.0,)}",
         "rht_seed=20261201",
         f"tp={tp_size}:{tp_rank}",
     ]
@@ -1330,14 +1498,21 @@ def dense_cache_key(
 
 
 def _read_file_to_mmap(path: str) -> Tuple[mmap.mmap, int, bool]:
-    """Read `path` into one page-aligned anonymous mmap via 4-thread O_DIRECT (fallback buffered)."""
+    """Read `path` into one page-aligned anonymous mmap via buffered page-cache or 4-thread O_DIRECT."""
     from concurrent.futures import ThreadPoolExecutor
+    from sglang.srt.model_loader.boot_fast_utils import should_use_page_cache_reads
 
     size = os.path.getsize(path)
     if size <= 8:
         raise ValueError(f"dense cache file too small: {size}")
     aligned = (size + _DENSE_CACHE_ALIGN - 1) // _DENSE_CACHE_ALIGN * _DENSE_CACHE_ALIGN
-    direct = hasattr(os, "O_DIRECT") and hasattr(os, "preadv") and sys.byteorder == "little"
+    use_page_cache = should_use_page_cache_reads("SGLANG_DENSE_CACHE_PAGE_CACHE")
+    direct = (
+        not use_page_cache
+        and hasattr(os, "O_DIRECT")
+        and hasattr(os, "preadv")
+        and sys.byteorder == "little"
+    )
     fd = -1
     if direct:
         try:
@@ -1356,9 +1531,10 @@ def _read_file_to_mmap(path: str) -> Tuple[mmap.mmap, int, bool]:
         def _read_one(off: int, length: int) -> None:
             needed = min(length, size - off)
             pos = 0
+            read_end = off + (length if direct else needed)
             with memoryview(mm) as mv:
                 while pos < needed:
-                    with mv[off + pos : off + length] as sub:
+                    with mv[off + pos : read_end] as sub:
                         n = os.preadv(fd, [sub], off + pos)
                     if n <= 0:
                         raise EOFError("short read from dense cache")
@@ -1423,59 +1599,182 @@ class _DenseCacheBundle:
         self.t_io = 0.0
         self.t_h2d = 0.0
         self.t_pack = 0.0
+        self._load_lock = threading.Lock()
+        self._preload_thread: Optional[threading.Thread] = None
 
-    def _ensure_loaded(self) -> None:
-        if self.loaded or self.load_failed:
-            return
+    def peek_verified_header(self) -> Optional[Tuple[Dict[str, str], Dict[str, dict]]]:
+        """Read only the safetensors JSON header (<1 ms) and verify cache_key."""
         if not os.path.isfile(self.path):
-            self.load_failed = True
-            return
-        t0 = time.perf_counter()
-        mm = None
+            return None
         try:
-            mm, size, direct = _read_file_to_mmap(self.path)
-            (hlen,) = struct.unpack("<Q", mm[:8])
-            base = 8 + hlen
-            if hlen <= 0 or base > size:
-                raise ValueError("invalid safetensors header length")
-            header = json.loads(bytes(mm[8:base]))
+            size = os.path.getsize(self.path)
+            if size <= 8:
+                return None
+            with open(self.path, "rb") as fh:
+                (hlen,) = struct.unpack("<Q", fh.read(8))
+                if hlen <= 0 or 8 + hlen > size:
+                    return None
+                header = json.loads(fh.read(hlen))
             meta = header.pop("__metadata__", None) or {}
             if (
                 meta.get("format_version") != _DENSE_CACHE_FORMAT_VERSION
                 or meta.get("cache_key") != self.key
             ):
-                raise ValueError("dense cache metadata mismatch")
-            views: Dict[str, torch.Tensor] = {}
-            for name, info in header.items():
-                dtype = _DENSE_ST_DTYPES.get(info["dtype"])
-                if dtype is None:
-                    raise ValueError(f"unsupported dtype {info['dtype']} in dense cache")
-                s, e = info["data_offsets"]
-                if s < 0 or e < s or base + e > size:
-                    raise ValueError(f"out-of-bounds tensor {name} in dense cache")
-                count = (e - s) // dtype.itemsize
-                views[name] = torch.frombuffer(
-                    mm, dtype=dtype, count=count, offset=base + s
-                ).reshape(info["shape"])
-            self._mm = mm
-            self._views = views
-            self._meta = meta
-            self.direct = direct
-            self.loaded = True
-            self.t_io = time.perf_counter() - t0
-        except Exception as exc:
-            self._views.clear()
-            if mm is not None:
-                try:
-                    mm.close()
-                except Exception:
-                    pass
-            self.load_failed = True
-            logger.warning(
-                "DENSE_NVFP4 cache unreadable (%s), falling back to online pack: %s",
-                os.path.basename(self.path),
-                exc,
+                return None
+            return meta, header
+        except Exception:
+            return None
+
+    def cached_skip_checkpoint_keys(self, model: torch.nn.Module) -> set:
+        """Return checkpoint .weight keys safely skipped because this bundle has a verified hit.
+
+        Only skips exact linear `.weight` keys whose corresponding target modules
+        match `_match_dense_nvfp4`, have non-unquantized quant_method, and have
+        verified metadata + tensor shapes in the on-disk bundle header.
+        """
+        peeked = self.peek_verified_header()
+        if peeked is None:
+            return set()
+        meta, header = peeked
+        use_mxfp4_env = _env_on("SGLANG_DENSE_MXFP4", "0")
+        skip_keys: set = set()
+        for _, layer in model.named_modules():
+            prefix = getattr(layer, "prefix", "") or ""
+            if not prefix or not _match_dense_nvfp4(prefix, self.cats):
+                continue
+            qm = getattr(layer, "quant_method", None)
+            if qm is None or type(qm).__name__ == "UnquantizedLinearMethod":
+                continue
+            w = getattr(layer, "weight", None)
+            if w is None or w.dim() != 2 or w.dtype not in (torch.bfloat16, torch.float16):
+                continue
+            n, k = int(w.shape[0]), int(w.shape[1])
+            if k % FP4_SCALE_BLOCK:
+                continue
+            rht_dim = _dense_rht_dim(prefix)
+            eff_rht_dim = rht_dim if (rht_dim > 0 and k % rht_dim == 0) else 0
+            parts = tuple(p for p in prefix.split(".") if p)
+            is_out_proj = (
+                "mtp" not in parts
+                and len(parts) >= 2
+                and (
+                    (parts[-2] == "linear_attn" and parts[-1] == "out_proj")
+                    or (parts[-2] == "self_attn" and parts[-1] == "o_proj")
+                )
             )
+            use_mxfp4 = use_mxfp4_env and is_out_proj and (k % 32 == 0)
+            if use_mxfp4:
+                if meta.get(f"cfg.{prefix}") != f"mxfp4:{eff_rht_dim}":
+                    continue
+                wq_info = header.get(f"{prefix}.wq")
+                e8_info = header.get(f"{prefix}.e8")
+                if (
+                    wq_info is None
+                    or e8_info is None
+                    or tuple(wq_info.get("shape", ())) != (n, k // 2)
+                    or tuple(e8_info.get("shape", ())) != (n, k // 32)
+                ):
+                    continue
+            else:
+                if meta.get(f"cfg.{prefix}") != f"nvfp4:{eff_rht_dim}":
+                    continue
+                wq_info = header.get(f"{prefix}.wq")
+                bs_info = header.get(f"{prefix}.bs")
+                gs_info = header.get(f"{prefix}.gs")
+                if (
+                    wq_info is None
+                    or bs_info is None
+                    or gs_info is None
+                    or tuple(wq_info.get("shape", ())) != (n, k // 2)
+                    or tuple(bs_info.get("shape", ())) != (n, k // FP4_SCALE_BLOCK)
+                    or tuple(gs_info.get("shape", ())) != (1,)
+                ):
+                    continue
+            # Map fused module prefix -> exact checkpoint .weight key(s) only.
+            if prefix.endswith(".self_attn.qkv_proj"):
+                base = prefix[: -len("qkv_proj")]
+                skip_keys.add(base + "q_proj.weight")
+                skip_keys.add(base + "k_proj.weight")
+                skip_keys.add(base + "v_proj.weight")
+                skip_keys.add(prefix + ".weight")
+            elif prefix.endswith(".linear_attn.in_proj_qkvz"):
+                base = prefix[: -len("in_proj_qkvz")]
+                skip_keys.add(base + "in_proj_qkv.weight")
+                skip_keys.add(base + "in_proj_z.weight")
+                skip_keys.add(prefix + ".weight")
+            else:
+                skip_keys.add(prefix + ".weight")
+        return skip_keys
+
+    def start_async_preload(self) -> None:
+        """Read the on-disk bundle into memory in a background thread."""
+        if self.loaded or self.load_failed or self._preload_thread is not None:
+            return
+        if not os.path.isfile(self.path):
+            return
+        t = threading.Thread(
+            target=self._ensure_loaded,
+            name=f"sglang-d4-preload-{self.scope}",
+            daemon=True,
+        )
+        self._preload_thread = t
+        t.start()
+
+    def _ensure_loaded(self) -> None:
+        if self.loaded or self.load_failed:
+            return
+        with self._load_lock:
+            if self.loaded or self.load_failed:
+                return
+            if not os.path.isfile(self.path):
+                self.load_failed = True
+                return
+            t0 = time.perf_counter()
+            mm = None
+            try:
+                mm, size, direct = _read_file_to_mmap(self.path)
+                (hlen,) = struct.unpack("<Q", mm[:8])
+                base = 8 + hlen
+                if hlen <= 0 or base > size:
+                    raise ValueError("invalid safetensors header length")
+                header = json.loads(bytes(mm[8:base]))
+                meta = header.pop("__metadata__", None) or {}
+                if (
+                    meta.get("format_version") != _DENSE_CACHE_FORMAT_VERSION
+                    or meta.get("cache_key") != self.key
+                ):
+                    raise ValueError("dense cache metadata mismatch")
+                views: Dict[str, torch.Tensor] = {}
+                for name, info in header.items():
+                    dtype = _DENSE_ST_DTYPES.get(info["dtype"])
+                    if dtype is None:
+                        raise ValueError(f"unsupported dtype {info['dtype']} in dense cache")
+                    s, e = info["data_offsets"]
+                    if s < 0 or e < s or base + e > size:
+                        raise ValueError(f"out-of-bounds tensor {name} in dense cache")
+                    count = (e - s) // dtype.itemsize
+                    views[name] = torch.frombuffer(
+                        mm, dtype=dtype, count=count, offset=base + s
+                    ).reshape(info["shape"])
+                self._mm = mm
+                self._views = views
+                self._meta = meta
+                self.direct = direct
+                self.loaded = True
+                self.t_io = time.perf_counter() - t0
+            except Exception as exc:
+                self._views.clear()
+                if mm is not None:
+                    try:
+                        mm.close()
+                    except Exception:
+                        pass
+                self.load_failed = True
+                logger.warning(
+                    "DENSE_NVFP4 cache unreadable (%s), falling back to online pack: %s",
+                    os.path.basename(self.path),
+                    exc,
+                )
 
     def try_get_nvfp4(
         self, prefix: str, shape: Tuple[int, int], eff_rht_dim: int, device: torch.device
@@ -1606,6 +1905,10 @@ class _DenseCacheBundle:
                     os.path.basename(self.path),
                 )
         finally:
+            t_pre = getattr(self, "_preload_thread", None)
+            if t_pre is not None and t_pre.is_alive():
+                t_pre.join(timeout=30.0)
+            self._preload_thread = None
             self._save_tensors.clear()
             self._views.clear()
             if self._mm is not None:

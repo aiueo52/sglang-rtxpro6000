@@ -1245,7 +1245,14 @@ class DefaultModelLoader(BaseModelLoader):
                 free_before, _ = torch.cuda.mem_get_info(target_device)
                 allocated_before = torch.cuda.memory_allocated(target_device)
                 reserved_before = torch.cuda.memory_reserved(target_device)
-                gc.collect()
+                if (
+                    os.environ.get("SGLANG_FAST_FRONT") == "1"
+                    and os.environ.get("SGLANG_FAST_MTP_GC", "1") != "0"
+                    and free_before >= 4 * (1 << 30)
+                ):
+                    gc.collect(0)
+                else:
+                    gc.collect()
                 empty_device_cache(torch.cuda)
                 free_after, _ = torch.cuda.mem_get_info(target_device)
                 logger.info(
@@ -1264,7 +1271,8 @@ class DefaultModelLoader(BaseModelLoader):
         )
         ple_early = None
         ple_early_enabled = False
-        if os.environ.get("SGLANG_PLE_EARLY_READ") == "1":
+        is_mtp_draft_cls = hasattr(model_class, "accepts_mtp_checkpoint_weight")
+        if not is_mtp_draft_cls and os.environ.get("SGLANG_PLE_EARLY_READ") == "1":
             from sglang.srt.model_loader import ple_early
 
             # A pin task can claim the fd during model construction and the
@@ -1272,6 +1280,7 @@ class DefaultModelLoader(BaseModelLoader):
             ple_early_enabled = ple_early.enabled()
             if ple_early_enabled:
                 ple_early.reset_pin_gate()
+                ple_early.reset_register_gate()
         time_phases = os.environ.get("HBN_TIME_LOG") == "1"
         try:
             with set_default_torch_dtype(model_config.dtype):
@@ -1439,17 +1448,140 @@ class DefaultModelLoader(BaseModelLoader):
                     dense_nvfp4_cache_scope,
                 )
 
-                dense_scope = (
-                    "draft" if hasattr(model, "accepts_mtp_checkpoint_weight") else "target"
-                )
-                with dense_nvfp4_cache_scope(model_config.model_path, scope=dense_scope):
+                is_mtp_draft = hasattr(model, "accepts_mtp_checkpoint_weight")
+                dense_scope = "draft" if is_mtp_draft else "target"
+                with dense_nvfp4_cache_scope(
+                    model_config.model_path, scope=dense_scope
+                ) as dense_bundle:
                     if bulk_loader is not None:
+                        # B6a/B6b: prune MTP keys and verified DENSE_NVFP4-cached
+                        # BF16 keys from target WeightDirectRead (sparse=True).
+                        if (
+                            not is_mtp_draft
+                            and bulk_source is not None
+                            and bulk_source.keys_by_file is not None
+                            and os.environ.get("SGLANG_FAST_FRONT") == "1"
+                        ):
+                            skip_keys: set[str] = set()
+                            skipped_mtp = 0
+                            skipped_d4 = 0
+                            if (
+                                os.environ.get("SGLANG_TARGET_SKIP_MTP_KEYS", "1") != "0"
+                                and hasattr(model, "mtp_draft_prefetch_filter")
+                            ):
+                                for ks in bulk_source.keys_by_file.values():
+                                    for k in ks:
+                                        if k.startswith("mtp.") or k.startswith(
+                                            "model.mtp."
+                                        ):
+                                            skip_keys.add(k)
+                                            skipped_mtp += 1
+                            if (
+                                dense_bundle is not None
+                                and os.environ.get(
+                                    "SGLANG_DENSE_NVFP4_SKIP_BF16_READ", "1"
+                                )
+                                != "0"
+                            ):
+                                d4_skip = dense_bundle.cached_skip_checkpoint_keys(
+                                    model
+                                )
+                                if d4_skip:
+                                    for ks in bulk_source.keys_by_file.values():
+                                        for k in ks:
+                                            if k in d4_skip and k not in skip_keys:
+                                                skip_keys.add(k)
+                                                skipped_d4 += 1
+                            if skip_keys:
+                                new_kbf = {
+                                    p: [k for k in ks if k not in skip_keys]
+                                    for p, ks in bulk_source.keys_by_file.items()
+                                }
+                                new_files = tuple(
+                                    p for p in bulk_source.weight_files if new_kbf.get(p)
+                                )
+                                new_kbf = {p: new_kbf[p] for p in new_files}
+                                bulk_source = dataclasses.replace(
+                                    bulk_source,
+                                    weight_files=new_files,
+                                    keys_by_file=new_kbf,
+                                )
+                                logger.info(
+                                    "Target sparse weight filter: skipped %d MTP keys + %d DENSE_NVFP4-cached BF16 keys",
+                                    skipped_mtp,
+                                    skipped_d4,
+                                )
+
+                        # B3/D3: unless deferred until after target weight load, launch
+                        # async tokenizer+mm+grammar init now that weight I/O begins.
+                        defer_tok_after_target = (
+                            not is_mtp_draft
+                            and os.environ.get("SGLANG_FAST_FRONT") == "1"
+                            and os.environ.get("SGLANG_DEFER_ASYNC_TOK_AFTER_TARGET", "1")
+                            != "0"
+                        )
+                        if not is_mtp_draft and not defer_tok_after_target:
+                            try:
+                                from sglang.srt.managers.scheduler import (
+                                    trigger_deferred_async_tokenizer_init,
+                                )
+
+                                trigger_deferred_async_tokenizer_init()
+                            except Exception:
+                                pass
+
                         weights = self._get_all_weights(
                             model_config,
                             model,
                             read_stats=read_stats,
                             bulk_source=bulk_source,
                         )
+
+                        # After sparse target WeightDirectRead finishes (while MoE
+                        # bulk load is still running its tail), preload d4_target
+                        # and mtp_experts caches sequentially in one background thread.
+                        if not is_mtp_draft and os.environ.get("SGLANG_FAST_FRONT") == "1":
+                            _preload_model_dir = model_config.model_path
+
+                            def _with_tail_preloads(iterator):
+                                yield from iterator
+                                import threading as _th
+
+                                def _bg_preload():
+                                    if dense_bundle is not None:
+                                        dense_bundle._ensure_loaded()
+                                    try:
+                                        from sglang.srt.model_loader import (
+                                            mtp_expert_cache as _mec,
+                                        )
+
+                                        _mec.maybe_start_async_preload(
+                                            _preload_model_dir
+                                        )
+                                    except Exception:
+                                        pass
+                                    try:
+                                        from sglang.srt.model_loader import (
+                                            mtp_embed_cache as _mec_emb,
+                                        )
+
+                                        _mec_emb.maybe_start_async_preload(
+                                            _preload_model_dir
+                                        )
+                                    except Exception:
+                                        pass
+
+                                _t_pre = _th.Thread(
+                                    target=_bg_preload,
+                                    name="sglang-tail-cache-preload",
+                                    daemon=True,
+                                )
+                                if dense_bundle is not None:
+                                    dense_bundle._preload_thread = _t_pre
+                                _t_pre.start()
+
+                            weights = _with_tail_preloads(weights)
+
                         if ple_job is not None and ple_mode == 2:
 
                             def start_ple_after_weights(iterator):
@@ -1464,17 +1596,93 @@ class DefaultModelLoader(BaseModelLoader):
                             bulk_loader=bulk_loader,
                         )
                     else:
+                        mtp_cache_session = None
+                        mtp_filtered_source = None
+                        if is_mtp_draft and os.environ.get("SGLANG_FAST_FRONT") == "1":
+                            try:
+                                from sglang.srt.model_loader.mtp_expert_cache import (
+                                    MtpExpertCacheSession,
+                                )
+
+                                mtp_cache_session = MtpExpertCacheSession(
+                                    model_config.model_path, model
+                                )
+                                if mtp_cache_session.hit:
+                                    primary = DefaultModelLoader.Source.init_new(
+                                        model_config, model
+                                    )
+                                    resolved = self._resolve_source(primary)
+                                    if resolved.keys_by_file is not None:
+                                        skip_exp = (
+                                            mtp_cache_session.checkpoint_expert_keys()
+                                        )
+                                        new_kbf = {
+                                            p: [k for k in ks if k not in skip_exp]
+                                            for p, ks in resolved.keys_by_file.items()
+                                        }
+                                        new_files = tuple(
+                                            p
+                                            for p in resolved.weight_files
+                                            if new_kbf.get(p)
+                                        )
+                                        new_kbf = {p: new_kbf[p] for p in new_files}
+                                        mtp_filtered_source = dataclasses.replace(
+                                            resolved,
+                                            weight_files=new_files,
+                                            keys_by_file=new_kbf,
+                                        )
+                                    else:
+                                        mtp_cache_session = None
+                            except Exception as _mec_exc:
+                                logger.warning(
+                                    "MTP_EXPERT_CACHE init failed: %s", _mec_exc
+                                )
+                                mtp_cache_session = None
+                                mtp_filtered_source = None
+
+                        weights_iter = (
+                            self._get_all_weights(
+                                model_config,
+                                model,
+                                read_stats=read_stats,
+                                bulk_source=mtp_filtered_source,
+                            )
+                            if mtp_filtered_source is not None
+                            else self._get_all_weights(
+                                model_config, model, read_stats=read_stats
+                            )
+                        )
                         self.load_weights_and_postprocess(
                             model,
-                            self._get_all_weights(
-                                model_config, model, read_stats=read_stats
-                            ),
+                            weights_iter,
                             target_device,
+                            mtp_expert_cache_session=mtp_cache_session,
                         )
+                if ple_early_enabled:
+                    # D2b: target MoE bulk + WeightDirectRead finished; allow PLE
+                    # memfd cudaHostRegister to run without colliding on driver locks.
+                    ple_early.release_register_gate()
+                if not is_mtp_draft:
+                    try:
+                        from sglang.srt.managers.scheduler import (
+                            trigger_deferred_async_tokenizer_init,
+                        )
+
+                        trigger_deferred_async_tokenizer_init()
+                    except Exception:
+                        pass
                 if ple_job is not None:
                     ple_job.start()
                 elif (ple_early_taken or ple_checksum) and ple_copier is not None:
                     copy_fn, tables = ple_copier
+                    defer_ple_join = (
+                        ple_early_taken
+                        and not ple_checksum
+                        and not envs.SGLANG_LOAD_CHECKSUM.get()
+                        and not envs.SGLANG_LOAD_CHECKSUM_FILE.get()
+                        and os.environ.get("SGLANG_FAST_FRONT") == "1"
+                        and os.environ.get("SGLANG_PLE_EARLY_JOIN_AT_GRAPHS", "1") != "0"
+                    )
                     if ple_early_deferred_claim and ple_early_requests is not None:
                         claim_timeout = ple_early.wait_seconds() + 5
                         t_join0 = time.perf_counter()
@@ -1515,10 +1723,18 @@ class DefaultModelLoader(BaseModelLoader):
                             if ple_checksum:
                                 ple_defer.log_sample_checksum(ple_tables_fb, "target load end")
                             ple_tables = ple_tables_fb
+                        elif defer_ple_join:
+                            logger.info(
+                                "PLE early registration join deferred to init_cuda_graphs"
+                            )
                         else:
                             ple_tables = tables()  # Join any early PLE registration before graph capture.
                             if ple_checksum:
                                 ple_defer.log_sample_checksum(ple_tables, "target load end")
+                    elif defer_ple_join:
+                        logger.info(
+                            "PLE early registration join deferred to init_cuda_graphs"
+                        )
                     else:
                         ple_tables = tables()  # Join any early PLE registration before graph capture.
                         if ple_checksum:
@@ -1528,6 +1744,16 @@ class DefaultModelLoader(BaseModelLoader):
         finally:
             if ple_early_enabled:
                 ple_early.release_pin_gate()
+                ple_early.release_register_gate()
+            if not is_mtp_draft_cls:
+                try:
+                    from sglang.srt.managers.scheduler import (
+                        trigger_deferred_async_tokenizer_init,
+                    )
+
+                    trigger_deferred_async_tokenizer_init()
+                except Exception:
+                    pass
 
         self.counter_after_loading_weights = time.perf_counter()
         if read_stats is not None:
@@ -1555,7 +1781,14 @@ class DefaultModelLoader(BaseModelLoader):
                 free_before, _ = torch.cuda.mem_get_info(target_device)
                 allocated_before = torch.cuda.memory_allocated(target_device)
                 reserved_before = torch.cuda.memory_reserved(target_device)
-                gc.collect()
+                if (
+                    os.environ.get("SGLANG_FAST_FRONT") == "1"
+                    and os.environ.get("SGLANG_FAST_MTP_GC", "1") != "0"
+                    and free_before >= 4 * (1 << 30)
+                ):
+                    gc.collect(0)
+                else:
+                    gc.collect()
                 empty_device_cache(torch.cuda)
                 free_after, _ = torch.cuda.mem_get_info(target_device)
                 logger.info(
@@ -1571,7 +1804,14 @@ class DefaultModelLoader(BaseModelLoader):
         return model.eval()
 
     @staticmethod
-    def load_weights_and_postprocess(model, weights, target_device, *, bulk_loader=None):
+    def load_weights_and_postprocess(
+        model,
+        weights,
+        target_device,
+        *,
+        bulk_loader=None,
+        mtp_expert_cache_session=None,
+    ):
         # Used in tests to verify memory savings when using online quantization.
         if is_cuda_alike():
             peak_memory = torch.cuda.max_memory_allocated()
@@ -1612,6 +1852,15 @@ class DefaultModelLoader(BaseModelLoader):
             ):
                 with staged_h2d(envs.SGLANG_MOE_STAGED_H2D.get()):
                     model.load_weights(weights)
+            if mtp_expert_cache_session is not None:
+                if mtp_expert_cache_session.hit:
+                    if not mtp_expert_cache_session.apply_hit():
+                        raise RuntimeError(
+                            "MTP_EXPERT_CACHE hit failed during apply_hit; "
+                            "retry with SGLANG_MTP_EXPERT_CACHE=0"
+                        )
+                else:
+                    mtp_expert_cache_session.save_miss()
             if target_device.type == "cuda":
                 torch.cuda.synchronize()
                 torch.cuda.empty_cache()

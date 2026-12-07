@@ -179,6 +179,8 @@ class TestSm120LowMMoe(unittest.TestCase):
             ("M16_VT3_L4cons", 16, 3, l4_cell, 0.08),
             ("M16_VT0_L4cons", 16, 0, l4_cell, 0.08),
             ("M32_p2", 32, None, None, 0.08),
+            ("M48_p2", 48, None, None, 0.08),
+            ("M64_p2", 64, None, None, 0.08),
         ]
         for name, m, vt_l, cell, tau in scenarios:
             # Concentrate experts into 0..40 so consensus/c_d>=9 buckets exercise thoroughly
@@ -214,39 +216,59 @@ class TestSm120LowMMoe(unittest.TestCase):
             for e_id in ref:
                 self.assertEqual([t for t, _ in got[e_id]], [t for t, _ in sorted(ref[e_id])], f"{name}: e={e_id} tokens")
 
-        # 2. Exact FP32 numerical parity (synthetic small active expert pool 0..23 inside E=512 buffer)
+        # 2. Exact FP32 numerical parity (synthetic active expert pool 0..127 inside E=512 buffer)
         w13 = torch.zeros((E, 2 * I, H // 2), dtype=torch.uint8, device=dev)
         w2 = torch.zeros((E, H, I // 2), dtype=torch.uint8, device=dev)
-        w13[:24].random_(0, 256)
-        w2[:24].random_(0, 256)
+        w13[:128].random_(0, 256)
+        w2[:128].random_(0, 256)
         # Positive finite E4M3 scales in [0.125, 1.5]
         sf13_lin = torch.full((E, 2 * I, H // 16), 0.5, dtype=torch.float32, device=dev).to(torch.float8_e4m3fn).view(torch.uint8)
         sf2_lin = torch.full((E, H, I // 16), 0.5, dtype=torch.float32, device=dev).to(torch.float8_e4m3fn).view(torch.uint8)
-        sf13_lin[:24] = (0.25 + torch.rand((24, 2 * I, H // 16), device=dev)).to(torch.float8_e4m3fn).view(torch.uint8)
-        sf2_lin[:24] = (0.25 + torch.rand((24, H, I // 16), device=dev)).to(torch.float8_e4m3fn).view(torch.uint8)
-        sf13_swz = _swizzle_128x4(sf13_lin)
-        sf2_swz = _swizzle_128x4(sf2_lin)
+        sf13_lin[:128] = (0.25 + torch.rand((128, 2 * I, H // 16), device=dev)).to(torch.float8_e4m3fn).view(torch.uint8)
+        sf2_lin[:128] = (0.25 + torch.rand((128, H, I // 16), device=dev)).to(torch.float8_e4m3fn).view(torch.uint8)
+        sf13_swz = _swizzle_128x4(sf13_lin).view(torch.float8_e4m3fn)
+        sf2_swz = _swizzle_128x4(sf2_lin).view(torch.float8_e4m3fn)
 
         g1 = torch.full((E,), 0.02, dtype=torch.float32, device=dev)
         g2 = torch.full((E,), 0.02, dtype=torch.float32, device=dev)
         a1 = torch.tensor([0.5], dtype=torch.float32, device=dev)
         a2 = torch.tensor([0.5], dtype=torch.float32, device=dev)
 
-        for m in (1, 4, 8, 16, 32):
+        # Cover dense high-c_d (pool=20: c_d up to >32) AND sparse mixed c_d=1/2/3+ (pool=64/128: exercises
+        # unified in-kernel c_d<=2 GEMV + c_d>=3 TC paths simultaneously for both W8 and W4!)
+        parity_cases = [
+            (1, 20), (4, 20), (4, 40), (8, 20), (8, 64),
+            (16, 20), (16, 128), (32, 20), (32, 128), (48, 20), (64, 20),
+        ]
+        for m, pool in parity_cases:
             x = (torch.randn((m, H), device=dev, dtype=torch.bfloat16) * 0.5).contiguous()
-            # Force some experts to have c_d > 8 (up to 16) at M=16/32
-            ids_t = torch.stack([torch.randperm(20, device=dev)[:TOPK] for _ in range(m)]).to(torch.int32).contiguous()
+            ids_t = torch.stack([torch.randperm(pool, device=dev)[:TOPK] for _ in range(m)]).to(torch.int32).contiguous()
             w_t = torch.softmax(torch.randn((m, TOPK), device=dev, dtype=torch.float32), dim=-1).contiguous()
             out = torch.empty((m, H), dtype=torch.bfloat16, device=dev)
 
             ext.forward(
                 x, ids_t, w_t, w13, sf13_swz, g1, a1, w2, sf2_swz, g2, a2,
                 out, ws["ws_int"], ws["ws_w"], ws["ws_act"], ws["ws_f32_out"],
-                None, None, 0.0, 1, 2, 64, 0, False, True, False,
+                None, None, 0.0, 1, 2, 64, 0, 2, True, True,
             )
             torch.cuda.synchronize()
             self.assertFalse(torch.isnan(out).any().item(), f"M={m}: NaN in output")
             self.assertFalse(torch.isinf(out).any().item(), f"M={m}: Inf in output")
+
+            # Verify 100% bit-determinism across 20 runs!
+            out_ref_det = out.clone()
+            for r_idx in range(20):
+                out.fill_(float("nan"))
+                ext.forward(
+                    x, ids_t, w_t, w13, sf13_swz, g1, a1, w2, sf2_swz, g2, a2,
+                    out, ws["ws_int"], ws["ws_w"], ws["ws_act"], ws["ws_f32_out"],
+                    None, None, 0.0, 1, 2, 64, 0, 2, True, False,
+                )
+                torch.cuda.synchronize()
+                self.assertTrue(
+                    torch.equal(out, out_ref_det),
+                    f"M={m}: non-deterministic output at run {r_idx}",
+                )
 
             # Exact FP32 reference
             ref = torch.zeros((m, H), dtype=torch.float32, device=dev)
@@ -268,36 +290,41 @@ class TestSm120LowMMoe(unittest.TestCase):
             out_f32 = out.to(torch.float32)
             rel_l2 = float((out_f32 - ref).norm() / (ref.norm() + 1e-8))
             cos = float(torch.nn.functional.cosine_similarity(out_f32.reshape(1, -1), ref.reshape(1, -1)).item())
-            self.assertLess(rel_l2, 0.015, f"M={m}: relL2={rel_l2:.5f} >= 0.015")
-            self.assertGreater(cos, 0.9999, f"M={m}: cos={cos:.6f} <= 0.9999")
+            self.assertLess(rel_l2, 0.006, f"M={m}: relL2={rel_l2:.5f} >= 0.006")
+            self.assertGreater(cos, 0.99998, f"M={m}: cos={cos:.6f} <= 0.99998")
 
-        # 3. CUDA Graph capture + replay parity (M=4 and M=16 with VT + OEA)
-        for m, vt_l in ((4, 2), (16, 7)):
+        # 3. CUDA Graph capture + replay exact bit-parity (M=1, 4, 16, 64 with VT + OEA)
+        for m, vt_l in ((1, None), (4, 2), (16, 7), (64, 5)):
             x = torch.randn((m, H), device=dev, dtype=torch.bfloat16)
             ids_t = torch.stack([torch.randperm(20, device=dev)[:TOPK] for _ in range(m)]).to(torch.int32).contiguous()
             w_t = torch.softmax(torch.randn((m, TOPK), device=dev, dtype=torch.float32), dim=-1).contiguous()
-            vt_t = torch.tensor([vt_l], dtype=torch.int32, device=dev)
-            oea_t = torch.tensor(list(l4_cell), dtype=torch.int32, device=dev)
+            vt_t = (
+                torch.tensor([vt_l] * (4 if m == 64 else 1), dtype=torch.int32, device=dev)
+                if vt_l is not None
+                else None
+            )
+            oea_t = torch.tensor(list(l4_cell), dtype=torch.int32, device=dev) if m <= 32 and vt_l is not None else None
             out_eager = torch.empty((m, H), dtype=torch.bfloat16, device=dev)
             out_graph = torch.empty((m, H), dtype=torch.bfloat16, device=dev)
 
             ext.forward(
                 x, ids_t, w_t, w13, sf13_swz, g1, a1, w2, sf2_swz, g2, a2,
                 out_eager, ws["ws_int"], ws["ws_w"], ws["ws_act"], ws["ws_f32_out"],
-                vt_t, oea_t, 0.08, 1, 2, 64, 0, False, True, False,
+                vt_t, oea_t, 0.08 if vt_t is not None else 0.0, 1, 2, 64, 0, 2, True, False,
             )
             g_obj = torch.cuda.CUDAGraph()
             with torch.cuda.graph(g_obj):
                 ext.forward(
                     x, ids_t, w_t, w13, sf13_swz, g1, a1, w2, sf2_swz, g2, a2,
                     out_graph, ws["ws_int"], ws["ws_w"], ws["ws_act"], ws["ws_f32_out"],
-                    vt_t, oea_t, 0.08, 1, 2, 64, 0, False, True, False,
+                    vt_t, oea_t, 0.08 if vt_t is not None else 0.0, 1, 2, 64, 0, 2, True, False,
                 )
             g_obj.replay()
             torch.cuda.synchronize()
-            diff = float((out_eager.float() - out_graph.float()).abs().max().item())
-            # Note: hardware red.bf16x2 is atomic (non-deterministic ordering up to 1-2 ULP across replays)
-            self.assertLess(diff, 0.05, f"CUDAGraph M={m} max abs diff={diff}")
+            self.assertTrue(
+                torch.equal(out_eager, out_graph),
+                f"CUDAGraph M={m} not bit-identical! max_abs={(out_eager.float() - out_graph.float()).abs().max().item()}",
+            )
 
 
 if __name__ == "__main__":

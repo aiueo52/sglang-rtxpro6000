@@ -667,6 +667,22 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         if SPEC_SPARSE_RS:
             copy_dsts.extend([buffers.draft_support_probs[:raw_bs], buffers.draft_support_tokens[:raw_bs]])
             copy_srcs.extend([forward_batch.spec_info.draft_support_probs, forward_batch.spec_info.draft_support_tokens])
+        if (
+            self.model_runner.server_args.speculative_use_rejection_sampling
+            and forward_batch.sampling_info is not None
+        ):
+            copy_dsts.extend([
+                self.temperatures[:raw_bs],
+                self.top_ks[:raw_bs],
+                self.top_ps[:raw_bs],
+                self.min_ps[:raw_bs],
+            ])
+            copy_srcs.extend([
+                forward_batch.sampling_info.temperatures[:raw_bs],
+                forward_batch.sampling_info.top_ks[:raw_bs],
+                forward_batch.sampling_info.top_ps[:raw_bs],
+                forward_batch.sampling_info.min_ps[:raw_bs],
+            ])
         _grouped_foreach_copy_(copy_dsts, copy_srcs)
 
         # hidden_states is large + contiguous: copy_() uses the cudaMemcpyAsync
@@ -687,18 +703,6 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                 buffers.dsa_seed_topk[:raw_bs].copy_(seed)
             else:
                 buffers.dsa_seed_topk[:raw_bs].zero_()
-        # Only rejection sampling reads temperatures (renorm_draft_probs); skip
-        # the copy otherwise to keep the non-RS path free of extra work.
-        if (
-            self.model_runner.server_args.speculative_use_rejection_sampling
-            and forward_batch.sampling_info is not None
-        ):
-            self.temperatures[:raw_bs].copy_(
-                forward_batch.sampling_info.temperatures[:raw_bs]
-            )
-            self.top_ks[:raw_bs].copy_(forward_batch.sampling_info.top_ks[:raw_bs])
-            self.top_ps[:raw_bs].copy_(forward_batch.sampling_info.top_ps[:raw_bs])
-            self.min_ps[:raw_bs].copy_(forward_batch.sampling_info.min_ps[:raw_bs])
 
         # TODO(ch-wan): support num_token_non_padded
         if self.require_gathered_buffer:

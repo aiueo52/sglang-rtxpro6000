@@ -37,6 +37,8 @@ _PB_TRIM3 = os.environ.get("HBMTP_PB_TRIM3", "0") == "1"
 # decode sizes (SGLANG_MTP_FC_GEMV=1).
 _MTP_FC_GEMV = os.environ.get("SGLANG_MTP_FC_GEMV", "0") == "1"
 _HB_1K_MTP_FC_MODE = os.environ.get("HB_1K_MTP_FC_MODE", "").strip().lower()
+_HB_DRAFT_EXTEND_COMPACT = os.environ.get("SGLANG_DRAFT_EXTEND_COMPACT", "0") == "1"
+_LOGGED_DRAFT_EXTEND_COMPACT = False
 
 
 def _embed_table_enabled() -> bool:
@@ -51,7 +53,12 @@ def _embed_table_enabled() -> bool:
 # Rows built per gather+norm batch, bounding the staging buffers.
 _EMBED_TABLE_CHUNK = int(os.environ.get("SGLANG_MTP_EMBED_TABLE_CHUNK", "8192"))
 # Ids sampled after the build to check table == live computation (-1: all ids).
-_EMBED_TABLE_CHECK = int(os.environ.get("SGLANG_MTP_EMBED_TABLE_CHECK", "256"))
+_EMBED_TABLE_CHECK = int(
+    os.environ.get(
+        "SGLANG_MTP_EMBED_TABLE_CHECK",
+        "16" if os.environ.get("SGLANG_FAST_FRONT") == "1" else "256",
+    )
+)
 # Device memory left free after the table; below this the build is skipped and
 # the live path stays in place.
 _EMBED_TABLE_RESERVE_GB = float(
@@ -426,46 +433,115 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
             from sglang.srt.layers.quantization.w8a16_gemv import bf16_gemv_rows
 
         start_time = time.perf_counter()
+        table = None
+        cache_key = None
+        cache_model_dir = None
+        cache_hit_stats = None
         try:
-            table = torch.empty((rows, hidden), dtype=dtype, device=device)
-            chunk = max(1, _EMBED_TABLE_CHUNK)
-            for lo in range(0, rows, chunk):
-                hi = min(lo + chunk, rows)
-                ids = torch.arange(lo, hi, device=device, dtype=torch.int64)
-                # The norm is a per-row reduction, so it is bit-exact batched;
-                # only the projection is sensitive to M.
-                normed = self.pre_fc_norm_embedding(embed_tokens(ids))
-                if batch_gemv and normed.dtype == torch.bfloat16:
-                    bf16_gemv_rows(normed, self.fc_embedding.weight, out=table[lo:hi])
-                    via = "bf16_gemv_rows"
-                else:
-                    for i in range(hi - lo):
-                        self._fc_embedding_row(
-                            normed[i : i + 1], out=table[lo + i : lo + i + 1]
-                        )
-            if device.type == "cuda":
-                torch.cuda.synchronize(device)
-        except torch.cuda.OutOfMemoryError:
-            logger.warning("MTP embed table: OOM while building; keeping the live path")
-            table = None
-            if device.type == "cuda":
-                torch.cuda.empty_cache()
-            return
-        build_s = time.perf_counter() - start_time
+            from sglang.srt.model_loader import mtp_embed_cache as _mec_emb
 
-        checked, exact, max_abs = self._check_fc_embed_table(table, embed_tokens)
-        if checked and exact != checked:
-            logger.warning(
-                "MTP embed table: %d/%d sampled rows are not bit-identical to the "
-                "live path (max|diff| %.3e); keeping the live path",
-                checked - exact,
-                checked,
-                max_abs,
-            )
-            del table
-            if device.type == "cuda":
-                torch.cuda.empty_cache()
-            return
+            if _mec_emb.cache_enabled():
+                cache_model_dir = getattr(get_model(), "model_path", None)
+                if cache_model_dir and os.path.isdir(cache_model_dir):
+                    cache_key = _mec_emb.compute_cache_key(
+                        cache_model_dir,
+                        rows=rows,
+                        hidden=hidden,
+                        dtype=dtype,
+                        variance_epsilon=float(
+                            self.pre_fc_norm_embedding.variance_epsilon
+                        ),
+                        mtp_fc_gemv=bool(_MTP_FC_GEMV),
+                        batch_gemv=bool(batch_gemv),
+                    )
+                    if cache_key is not None:
+                        loaded = _mec_emb.try_load_cached(
+                            cache_key,
+                            rows=rows,
+                            hidden=hidden,
+                            dtype=dtype,
+                            device=device,
+                        )
+                        if loaded is not None:
+                            cand_table, cand_stats = loaded
+                            c_chk, c_ok, c_diff = self._check_fc_embed_table(
+                                cand_table, embed_tokens
+                            )
+                            if not c_chk or c_ok == c_chk:
+                                table = cand_table
+                                cache_hit_stats = cand_stats
+                                checked, exact, max_abs = c_chk, c_ok, c_diff
+                                via = (
+                                    f"mtp_embed_cache(preloaded={cand_stats['preloaded']}, "
+                                    f"io_wait={cand_stats['t_io_wait']:.3f}s, "
+                                    f"h2d={cand_stats['t_h2d']:.3f}s, "
+                                    f"direct={cand_stats['direct']})"
+                                )
+                            else:
+                                logger.warning(
+                                    "MTP_EMBED_TABLE_CACHE hit failed bit-exact check "
+                                    "(%d/%d, max|diff| %.3e); recomputing live",
+                                    c_ok,
+                                    c_chk,
+                                    c_diff,
+                                )
+                                del cand_table
+        except Exception as _emb_exc:
+            logger.warning("MTP_EMBED_TABLE_CACHE lookup failed: %s", _emb_exc)
+            cache_key = None
+
+        if table is None:
+            try:
+                table = torch.empty((rows, hidden), dtype=dtype, device=device)
+                chunk = max(1, _EMBED_TABLE_CHUNK)
+                for lo in range(0, rows, chunk):
+                    hi = min(lo + chunk, rows)
+                    ids = torch.arange(lo, hi, device=device, dtype=torch.int64)
+                    # The norm is a per-row reduction, so it is bit-exact batched;
+                    # only the projection is sensitive to M.
+                    normed = self.pre_fc_norm_embedding(embed_tokens(ids))
+                    if batch_gemv and normed.dtype == torch.bfloat16:
+                        bf16_gemv_rows(normed, self.fc_embedding.weight, out=table[lo:hi])
+                        via = "bf16_gemv_rows"
+                    else:
+                        for i in range(hi - lo):
+                            self._fc_embedding_row(
+                                normed[i : i + 1], out=table[lo + i : lo + i + 1]
+                            )
+                if device.type == "cuda":
+                    torch.cuda.synchronize(device)
+            except torch.cuda.OutOfMemoryError:
+                logger.warning("MTP embed table: OOM while building; keeping the live path")
+                table = None
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
+                return
+            build_s = time.perf_counter() - start_time
+
+            checked, exact, max_abs = self._check_fc_embed_table(table, embed_tokens)
+            if checked and exact != checked:
+                logger.warning(
+                    "MTP embed table: %d/%d sampled rows are not bit-identical to the "
+                    "live path (max|diff| %.3e); keeping the live path",
+                    checked - exact,
+                    checked,
+                    max_abs,
+                )
+                del table
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
+                return
+            if cache_key is not None and cache_model_dir is not None:
+                try:
+                    from sglang.srt.model_loader import mtp_embed_cache as _mec_emb
+
+                    _mec_emb.save_atomic(cache_key, cache_model_dir, table)
+                except Exception as _emb_save_exc:
+                    logger.warning(
+                        "MTP_EMBED_TABLE_CACHE save failed: %s", _emb_save_exc
+                    )
+        else:
+            build_s = time.perf_counter() - start_time
         self.fc_embed_table = table
         logger.info(
             "MTP embed table: %d x %d %s (%.2f GB) built in %.1fs via %s; "
@@ -656,10 +732,135 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         if _PB_TRIM3 and forward_batch.forward_mode.is_draft_extend_v2():
             deferred_copies = {}
             forward_batch._pb_qsa_copies = deferred_copies
+        compact_active = False
+        orig_logits_buf = None
+        if (
+            _HB_DRAFT_EXTEND_COMPACT
+            and forward_batch.forward_mode.is_draft_extend_v2()
+            and not forward_batch.forward_mode.is_idle()
+            and forward_batch.spec_info is not None
+            and getattr(forward_batch.spec_info, "num_accept_tokens", None) is not None
+            and getattr(forward_batch.spec_info, "select_index", None) is None
+            and getattr(forward_batch.spec_info, "dsa_seed_topk_capture", None) is None
+            and self.tp_size == 1
+            and get_parallel().attn_tp_size == 1
+            and get_parallel().attn_dp_size == 1
+        ):
+            bs = int(forward_batch.batch_size)
+            orig_n = int(input_ids.shape[0])
+            num_acc = forward_batch.spec_info.num_accept_tokens
+            if bs > 0 and orig_n > bs and num_acc.numel() >= bs:
+                spec_info = forward_batch.spec_info
+                front_tokens = int(getattr(spec_info, "num_front_tokens", 0))
+                if bs == 1:
+                    # Single-request fast path: block_end - (req_ext - front - acc) == front + acc - 1
+                    # Avoids DeviceScan (cumsum) + 6 elementwise ops (~12 us saved per step!).
+                    anchor_rows = (num_acc[:1].to(torch.int64) + (front_tokens - 1)).clamp_(
+                        min=0, max=orig_n - 1
+                    )
+                else:
+                    ext_lens = getattr(spec_info, "extend_seq_lens_tensor", None)
+                    if ext_lens is None:
+                        ext_lens = getattr(forward_batch, "extend_seq_lens", None)
+                    if ext_lens is not None and ext_lens.numel() >= bs:
+                        req_ext = ext_lens[:bs].long()
+                        block_ends = req_ext.cumsum(0) - 1
+                        anchor_rows = block_ends - (
+                            req_ext - front_tokens - num_acc[:bs].long()
+                        )
+                    else:
+                        w = int(getattr(spec_info, "num_tokens_per_req", orig_n // bs))
+                        anchor_rows = (
+                            torch.arange(bs, device=input_ids.device, dtype=torch.int64) * w
+                            + (num_acc[:bs].long() - 1)
+                        )
+                    anchor_rows = anchor_rows.clamp(min=0, max=orig_n - 1)
+                forward_batch._hb_compact_anchor = anchor_rows
+                forward_batch._hb_compact_orig_n = orig_n
+                compact_active = True
+                global _LOGGED_DRAFT_EXTEND_COMPACT
+                if not _LOGGED_DRAFT_EXTEND_COMPACT:
+                    _LOGGED_DRAFT_EXTEND_COMPACT = True
+                    logger.info(
+                        "[hb-v4-draft-fast] SGLANG_DRAFT_EXTEND_COMPACT active: "
+                        "pruning draft_extend post-KV rows %d -> %d",
+                        orig_n,
+                        bs,
+                    )
         try:
             with self._npu_quant_context():
                 hidden_states = forward_batch.spec_info.hidden_states
+                _entry_done = False
                 if (
+                    self.fc_embed_table is not None
+                    and input_embeds is None
+                    and forward_batch.mm_input_embeds is None
+                    and not forward_batch.forward_mode.is_idle()
+                    and hidden_states.is_cuda
+                    and hidden_states.shape == (1, 10240)
+                    and hidden_states.dtype == torch.bfloat16
+                    and hidden_states.is_contiguous()
+                    and self.hc_count == 4
+                    and self.hidden_size == 2560
+                    and input_ids.numel() == 1
+                    and input_ids.dtype in (torch.int32, torch.int64)
+                ):
+                    from sglang.srt.speculative.sm120_draft_fast import (
+                        DRAFT_ENTRY_RPC,
+                        SM120_DRAFT_ENTRY,
+                        SM120_DRAFT_PDL,
+                        load_sm120_draft_fast,
+                    )
+
+                    if SM120_DRAFT_ENTRY:
+                        ext = load_sm120_draft_fast()
+                        if ext is not None:
+                            if (
+                                self._hb_fc_hidden_quant is not None
+                                and self._hb_fc_hidden_quant[0] == "fp8"
+                            ):
+                                _, w_fp8, s_fp8 = self._hb_fc_hidden_quant
+                                out_h = torch.empty((1, 10240), dtype=torch.bfloat16, device=hidden_states.device)
+                                ext.run_mtp_entry_norm_fc_m1(
+                                    hidden_states,
+                                    self.pre_fc_norm_hidden.weight,
+                                    w_fp8,
+                                    s_fp8,
+                                    input_ids.reshape(-1),
+                                    self.fc_embed_table,
+                                    out_h,
+                                    float(self.pre_fc_norm_hidden.variance_epsilon),
+                                    DRAFT_ENTRY_RPC,
+                                    SM120_DRAFT_PDL,
+                                )
+                                hidden_states = out_h
+                                _entry_done = True
+                            elif (
+                                self._hb_fc_hidden_quant is None
+                                and hasattr(self, "fc_hidden")
+                                and self.fc_hidden.bias is None
+                                and self.fc_hidden.weight.dtype == torch.bfloat16
+                                and self.fc_hidden.weight.shape == (2560, 2560)
+                                and self.fc_hidden.weight.is_contiguous()
+                            ):
+                                out_h = torch.empty((1, 10240), dtype=torch.bfloat16, device=hidden_states.device)
+                                ext.run_mtp_entry_norm_fc_m1(
+                                    hidden_states,
+                                    self.pre_fc_norm_hidden.weight,
+                                    self.fc_hidden.weight,
+                                    None,
+                                    input_ids.reshape(-1),
+                                    self.fc_embed_table,
+                                    out_h,
+                                    float(self.pre_fc_norm_hidden.variance_epsilon),
+                                    DRAFT_ENTRY_RPC,
+                                    SM120_DRAFT_PDL,
+                                )
+                                hidden_states = out_h
+                                _entry_done = True
+                if _entry_done:
+                    pass
+                elif (
                     self._hb_fc_hidden_quant is not None
                     and self.fc_embed_table is not None
                     and input_embeds is None
@@ -716,6 +917,15 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
                 else:
                     hidden_states = model_output
 
+            if (
+                compact_active
+                and forward_batch.next_token_logits_buffer is not None
+                and forward_batch.next_token_logits_buffer.shape[0] != hidden_states.shape[0]
+            ):
+                orig_logits_buf = forward_batch.next_token_logits_buffer
+                forward_batch.next_token_logits_buffer = orig_logits_buf[
+                    : hidden_states.shape[0]
+                ]
             logits_output = self.logits_processor(
                 input_ids, hidden_states, self.lm_head, forward_batch
             )
@@ -724,6 +934,11 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
             )
             return logits_output
         finally:
+            if orig_logits_buf is not None:
+                forward_batch.next_token_logits_buffer = orig_logits_buf
+            if compact_active:
+                del forward_batch._hb_compact_anchor
+                del forward_batch._hb_compact_orig_n
             if deferred_copies is not None:
                 # Join each participating stream once, including partial forwards.
                 del forward_batch._pb_qsa_copies

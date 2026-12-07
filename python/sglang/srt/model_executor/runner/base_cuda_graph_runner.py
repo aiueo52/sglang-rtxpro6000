@@ -20,6 +20,7 @@ from __future__ import annotations
 import bisect
 import gc
 import logging
+import os
 from abc import abstractmethod
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -50,6 +51,9 @@ logger = logging.getLogger(__name__)
 _startup_gc_started: ContextVar[bool | None] = ContextVar(
     "_startup_gc_started", default=None
 )
+_startup_gc_outer_frozen: ContextVar[bool] = ContextVar(
+    "_startup_gc_outer_frozen", default=False
+)
 
 
 @contextmanager
@@ -62,13 +66,28 @@ def graph_capture_gc_phase():
         yield
         return
 
+    fast_gc = (
+        os.environ.get("SGLANG_FAST_FRONT") == "1"
+        and os.environ.get("SGLANG_FAST_GRAPH_GC", "1") != "0"
+    )
     token = _startup_gc_started.set(False)
+    frozen_tok = None
+    if fast_gc:
+        # Freeze live model/runtime objects ONCE across all startup captures so
+        # inner freeze_gc blocks do not repeatedly unfreeze the ~1.3M objects
+        # already frozen at load begin and force a ~600 ms gen2 sweep at exit.
+        gc.freeze()
+        frozen_tok = _startup_gc_outer_frozen.set(True)
     try:
         yield
     finally:
         started = _startup_gc_started.get()
         _startup_gc_started.reset(token)
+        if frozen_tok is not None:
+            _startup_gc_outer_frozen.reset(frozen_tok)
         if started:
+            # While static objects remain frozen, gc.collect() sweeps only the
+            # transient cyclic garbage created during graph capture (~5 ms).
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
@@ -82,11 +101,13 @@ def freeze_gc(enable_cudagraph_gc: bool):
     future collections if GC is disabled during capture.
     """
     started = _startup_gc_started.get()
+    outer_frozen = _startup_gc_outer_frozen.get()
     if not started:
-        gc.collect()
+        if not outer_frozen:
+            gc.collect()
         if started is not None:
             _startup_gc_started.set(True)
-    should_freeze = not enable_cudagraph_gc
+    should_freeze = (not enable_cudagraph_gc) and (not outer_frozen)
     if should_freeze:
         gc.freeze()
     try:

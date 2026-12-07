@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 # Adapt from https://github.com/fla-org/flash-linear-attention/blob/main/fla/modules/layernorm_gated.py
 # Copyright (c) 2024, Tri Dao.
 # Based on the Triton LayerNorm tutorial: https://triton-lang.org/main/getting-started/tutorials/05-layer-norm.html
@@ -372,6 +374,118 @@ class LayerNormFn(torch.autograd.Function):
         )
 
 
+@triton.jit(do_not_specialize=["M", "stride_zt"])
+def _rms_norm_gated_strided_z_kernel(
+    x_ptr,
+    z_ptr,
+    w_ptr,
+    y_ptr,
+    z_scale_ptr,
+    M,
+    stride_xt,
+    stride_zt,
+    stride_yt,
+    eps,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    ROWS_PER_BLOCK: tl.constexpr,
+    NORM_BEFORE_GATE: tl.constexpr,
+    ACTIVATION: tl.constexpr,
+    HAS_Z_SCALE: tl.constexpr,
+    USE_GDC: tl.constexpr = False,
+):
+    if USE_GDC:
+        tl.extra.cuda.gdc_wait()
+
+    row_start = tl.program_id(0).to(tl.int64) * ROWS_PER_BLOCK
+    head = tl.program_id(1).to(tl.int64)
+    rows = row_start + tl.arange(0, ROWS_PER_BLOCK)
+    cols = tl.arange(0, BLOCK_D)
+    row_mask = rows[:, None] < M
+    col_mask = cols[None, :] < HEAD_DIM
+    mask = row_mask & col_mask
+
+    head_off = head * HEAD_DIM + cols[None, :]
+    x = tl.load(x_ptr + rows[:, None] * stride_xt + head_off, mask=mask, other=0.0).to(
+        tl.float32
+    )
+    z_raw = tl.load(z_ptr + rows[:, None] * stride_zt + head_off, mask=mask, other=0.0)
+    z = z_raw.to(tl.float32)
+    if HAS_Z_SCALE:
+        zs = tl.load(z_scale_ptr + rows, mask=rows < M, other=1.0).to(z_raw.dtype).to(tl.float32)
+        z = (z * zs[:, None]).to(z_raw.dtype).to(tl.float32)
+
+    if not NORM_BEFORE_GATE:
+        if ACTIVATION == "swish" or ACTIVATION == "silu":
+            x = x * (z * tl.sigmoid(z))
+        elif ACTIVATION == "sigmoid":
+            x = x * tl.sigmoid(z)
+
+    xbar = tl.where(mask, x, 0.0)
+    var = tl.sum(xbar * xbar, axis=1) / HEAD_DIM
+    rstd = tl.rsqrt(var + eps)
+    w = tl.load(w_ptr + cols, mask=cols < HEAD_DIM, other=0.0).to(tl.float32)
+    y = x * rstd[:, None] * w[None, :]
+
+    if NORM_BEFORE_GATE:
+        if ACTIVATION == "swish" or ACTIVATION == "silu":
+            y = y * (z * tl.sigmoid(z))
+        elif ACTIVATION == "sigmoid":
+            y = y * tl.sigmoid(z)
+
+    tl.store(y_ptr + rows[:, None] * stride_yt + head_off, y, mask=mask)
+    if USE_GDC:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+def rms_norm_gated_strided_z(
+    x: torch.Tensor,
+    z: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    num_heads: int,
+    head_dim: int,
+    *,
+    norm_before_gate: bool = True,
+    activation: str = "swish",
+    z_scale: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Zero-copy RMSNormGated for contiguous `x [M, H*D]` and strided `z [M, H*D]`."""
+    M = x.shape[0]
+    y = torch.empty((M, num_heads * head_dim), dtype=x.dtype, device=x.device)
+    if M == 0:
+        return y
+    block_d = triton.next_power_of_2(head_dim)
+    rows_per_block = 1 if M <= 64 else 4
+    num_warps = 2 if rows_per_block == 1 else 4
+    grid = (cdiv(M, rows_per_block), num_heads)
+    has_z_scale = z_scale is not None
+    zs_arg = z_scale.contiguous() if has_z_scale else weight
+    pdl_kwargs = {"USE_GDC": True, "launch_pdl": True} if is_arch_support_pdl() else {}
+    with device_context(x.device):
+        _rms_norm_gated_strided_z_kernel[grid](
+            x,
+            z,
+            weight,
+            y,
+            zs_arg,
+            M,
+            x.stride(0),
+            z.stride(0),
+            y.stride(0),
+            eps,
+            HEAD_DIM=head_dim,
+            BLOCK_D=block_d,
+            ROWS_PER_BLOCK=rows_per_block,
+            NORM_BEFORE_GATE=norm_before_gate,
+            ACTIVATION=activation,
+            HAS_Z_SCALE=has_z_scale,
+            num_warps=num_warps,
+            **pdl_kwargs,
+        )
+    return y
+
+
 def layernorm_fn(
     x,
     weight,
@@ -383,6 +497,18 @@ def layernorm_fn(
     is_rms_norm=False,
     activation: str = "swish",
 ):
+    if not torch.is_grad_enabled():
+        return rms_norm_gated(
+            x=x,
+            weight=weight,
+            bias=bias,
+            z=z,
+            eps=eps,
+            group_size=group_size,
+            norm_before_gate=norm_before_gate,
+            is_rms_norm=is_rms_norm,
+            activation=activation,
+        )
     return LayerNormFn.apply(
         x, weight, bias, z, eps, group_size, norm_before_gate, is_rms_norm, activation
     )

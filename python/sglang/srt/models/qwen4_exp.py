@@ -47,6 +47,7 @@ from sglang.srt.layers.dp_attention import (
     is_allocation_symmetric,
     is_dp_attention_enabled,
 )
+from sglang.srt.layers.hc_prefill_triton import HC_PREFILL_MIN_M
 from sglang.srt.layers.hyperconnection import (
     _HC_FUSED,
     GatedResidual,
@@ -146,7 +147,7 @@ def _copy_ple_rows_threaded(dst, src, pool, num_threads):
 # Decode/verify-sized batches only: at prefill sizes both chains are compute
 # bound and serializing them on one stream is faster than contending.
 _QSA_INDEXER_OVERLAP_TOKEN_THRESHOLD = 1024
-_HC_MIX2_MAX_ROWS = min(32, max(16, int(os.environ.get("SGLANG_HC_MIX2_MAX_ROWS", "16"))))
+_HC_MIX2_MAX_ROWS = min(128, max(16, int(os.environ.get("SGLANG_HC_MIX2_MAX_ROWS", "16"))))
 
 # PLE side-stream and full-row verify switches.  Inert unless the process starts with
 # SGLANG_RND_PLE_SIDE=1; with it unset every path below is the unmodified one
@@ -849,17 +850,11 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             and get_attention_dp_size() > 1
             and not self.use_attn_tp_ngram
         )
-        # expert-tier R&D (SGLANG_RND_PLE_META=1): when the table is offloaded to
-        # pinned host memory (Qwen4ExpPinnedHostEmbedding replaces it right after),
-        # build it on the meta device so construction does not briefly hold the
-        # ~51 GB table on GPU.
-        table_context = (
-            torch.device("meta")
-            if getattr(config, "ple_offload_embedding", False)
-            and os.environ.get("SGLANG_RND_PLE_META", "0") == "1"
-            else nullcontext()
+        _ple_meta_init = bool(getattr(config, "ple_offload_embedding", False)) and (
+            os.environ.get("SGLANG_PLE_META_INIT", "1") != "0"
+            or os.environ.get("SGLANG_RND_PLE_META", "0") == "1"
         )
-        with table_context:
+        with (torch.device("meta") if _ple_meta_init else nullcontext()):
             self.ngram_embedding = VocabParallelEmbedding(
                 padded_vocab_size,
                 self.head_dim_per_ngram,
@@ -1145,7 +1140,12 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         "num_added_embeddings_per_partition",
     )
 
-    def __init__(self, embedding: VocabParallelEmbedding, num_sync_shards=None) -> None:
+    def __init__(
+        self,
+        embedding: VocabParallelEmbedding,
+        num_sync_shards=None,
+        cuda_device: Optional[torch.device] = None,
+    ) -> None:
         nn.Module.__init__(self)
         if not isinstance(embedding.quant_method, UnquantizedEmbeddingMethod):
             raise NotImplementedError(
@@ -1167,6 +1167,9 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         self.quant_method = None
 
         source_weight = embedding.weight
+        target_cuda_device = (
+            cuda_device if cuda_device is not None else source_weight.device
+        )
         self._host_weight_pin = None
         self._ple_early = None
         host_alloc = os.environ.get("SGLANG_PLE_HOST_ALLOC", "")
@@ -1177,7 +1180,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
                 self._alloc_torch_pinned_weight,
                 shape,
                 dtype,
-                cuda_device=source_weight.device if async_pin else None,
+                cuda_device=target_cuda_device if async_pin else None,
             )
         elif host_alloc in ("mmap", "mmap_thp", "anon", "anon_thp"):
             from sglang.srt.mem_cache.pool_host.common import alloc_registered_mmap
@@ -1188,7 +1191,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
                 dtype,
                 thp=host_alloc.endswith("_thp"),
                 private=host_alloc.startswith("anon"),
-                cuda_device=source_weight.device,
+                cuda_device=target_cuda_device,
                 release_gil=async_pin,
             )
             if os.environ.get("SGLANG_PLE_EARLY_READ") == "1":
@@ -1202,7 +1205,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
                     num_sync_shards=num_sync_shards,
                     tp_start=self.shard_indices.org_vocab_start_index,
                     tp_end=self.shard_indices.org_vocab_end_index,
-                    cuda_device=source_weight.device,
+                    cuda_device=target_cuda_device,
                     release_gil=async_pin,
                 )
         else:
@@ -1352,7 +1355,9 @@ class Qwen4ExpPLELayer(nn.Module):
                     )
                 )
             self.ple_embedding.ngram_embedding = Qwen4ExpPinnedHostEmbedding(
-                self.ple_embedding.ngram_embedding, num_sync_shards=num_sync_shards
+                self.ple_embedding.ngram_embedding,
+                num_sync_shards=num_sync_shards,
+                cuda_device=self.ple_embedding.layer_multipliers.device,
             )
         self.short_conv_dilation = self.ple_embedding.ngram_size
         self.short_conv_state_len = (
@@ -2002,7 +2007,10 @@ class Qwen4ExpLayerExtensionMixin:
         hidden_states: torch.Tensor,
         residual: Optional[torch.Tensor],
         forward_batch: ForwardBatch,
+        bo_scale: Optional[torch.Tensor] = None,
     ):
+        if isinstance(hidden_states, tuple):
+            hidden_states, bo_scale = hidden_states
         gate_stream = self._mlp_gate_stream(hidden_states, forward_batch)
         if (
             _HC_FUSED
@@ -2016,7 +2024,11 @@ class Qwen4ExpLayerExtensionMixin:
                 residual,
                 self.mlp_hyper_connection,
                 gate_stream=gate_stream,
+                bo_scale=bo_scale,
             )
+        if bo_scale is not None:
+            hidden_states.mul_(bo_scale.to(hidden_states.dtype)[:, None])
+            bo_scale = None
         if not forward_batch.forward_mode.is_idle():
             hidden_states = attn_tp_all_reduce(hidden_states)
         hidden_states = self.attn_hyper_connection.combine(hidden_states, residual)
@@ -2111,8 +2123,17 @@ class Qwen4ExpLayerExtensionMixin:
             and len(residual) > 2
             and residual[2] is not None
             and (
-                (getattr(hc, "_layer_apply_fused", False) and 0 < hidden_states.shape[0] <= _HC_MIX2_MAX_ROWS)
-                or (residual[2].dim() == 2 and hidden_states.shape[0] >= 129)
+                (
+                    getattr(hc, "_layer_apply_fused", False)
+                    and residual[2].dim() != 2
+                    and 0 < hidden_states.shape[0] <= _HC_MIX2_MAX_ROWS
+                )
+                or (
+                    residual[2].dim() == 2
+                    and hidden_states.shape[0] >= HC_PREFILL_MIN_M
+                    and not get_is_capture_mode()
+                    and not torch.cuda.is_current_stream_capturing()
+                )
             )
         ):
             # H2: hand the combine to the next layer's mix instead of
@@ -2176,7 +2197,17 @@ class Qwen4ExpLinearDecoderLayer(
         )
 
         if not forward_batch.forward_mode.is_idle():
-            hidden_states = self.linear_attn(hidden_states, forward_batch)
+            defer_out = (
+                get_parallel().attn_tp_size == 1
+                and not get_is_capture_mode()
+                and not torch.cuda.is_current_stream_capturing()
+                and hidden_states.shape[0] >= max(HC_PREFILL_MIN_M, _HC_MIX2_MAX_ROWS + 1)
+            )
+            hidden_states = self.linear_attn(
+                hidden_states,
+                forward_batch,
+                return_deferred_scale=defer_out,
+            )
 
         hidden_states, residual = self._prepare_qwen4_exp_mlp(
             hidden_states, residual, forward_batch
@@ -2237,16 +2268,20 @@ class Qwen4ExpAttentionDecoderLayer(
         indexer_metadata = get_qsa_indexer_metadata(
             backend, self.layer_id, forward_batch
         )
+        should_capture = getattr(
+            sparse_backend, "should_capture_mtp_sparse_indices", None
+        )
+        capture_active = bool(
+            should_capture is not None and should_capture(forward_batch)
+        )
         topk_indices = self.indexer(
             hidden_states,
             positions,
             forward_batch,
             indexer_metadata,
+            allow_short_dense_bypass=not capture_active,
         )
-        should_capture = getattr(
-            sparse_backend, "should_capture_mtp_sparse_indices", None
-        )
-        if should_capture is not None and should_capture(forward_batch):
+        if capture_active:
             if deferred_copies is not None:
                 side = torch.cuda.current_stream()
                 # Record after the indexer but before the anchor/copy kernels.
@@ -2267,6 +2302,7 @@ class Qwen4ExpAttentionDecoderLayer(
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        return_deferred_scale: bool = False,
     ) -> torch.Tensor:
         overlap_indexer = (
             self.is_qsa
@@ -2280,20 +2316,39 @@ class Qwen4ExpAttentionDecoderLayer(
             if (_QSA_HIGH_PRIO_ALT and overlap_indexer and hidden_states.is_cuda)
             else self.alt_stream
         )
+        zero_kernel_lookup = False
         if overlap_indexer:
             # The indexer chain reads only hidden_states/positions and writes
             # QSA-private pool buffers, so it runs concurrently with the main
             # qkv projection + norm/rope chain.
             current_stream = torch.cuda.current_stream()
             pending = getattr(forward_batch, "_pb_qsa_copies", None)
-            qsa_stream.wait_stream(current_stream)
-            if pending is not None:
-                pending[qsa_stream] = None
-                _rnd_record_stream((hidden_states, positions), qsa_stream)
-            with torch.cuda.stream(qsa_stream):
-                topk_indices = self._compute_qsa_topk_indices(
-                    hidden_states, positions, forward_batch, pending
+            from sglang.srt.layers.attention.qsa.glue import resolve_qsa_sparse_backend
+
+            sparse_backend = resolve_qsa_sparse_backend(get_attn_backend())
+            should_reuse = getattr(sparse_backend, "should_reuse_mtp_sparse_indices", None)
+            mtp_state = getattr(sparse_backend, "_mtp_shared_sparse_indices", None)
+            if (
+                should_reuse is not None
+                and should_reuse(forward_batch)
+                and mtp_state is not None
+                and getattr(mtp_state, "packed_indices", None) is not None
+            ):
+                # 0-kernel MTP pre-packed lookup: do NOT stall qsa_stream (which may
+                # already be running attn_hyper_connection's combine gate) behind main!
+                zero_kernel_lookup = True
+                topk_indices = sparse_backend.lookup_mtp_sparse_indices(
+                    forward_batch, self.layer_id
                 )
+            else:
+                qsa_stream.wait_stream(current_stream)
+                if pending is not None:
+                    pending[qsa_stream] = None
+                    _rnd_record_stream((hidden_states, positions), qsa_stream)
+                with torch.cuda.stream(qsa_stream):
+                    topk_indices = self._compute_qsa_topk_indices(
+                        hidden_states, positions, forward_batch, pending
+                    )
 
         q, k, v, gate = self._prepare_qkv_gate(
             positions=positions,
@@ -2335,16 +2390,50 @@ class Qwen4ExpAttentionDecoderLayer(
             ready = pending[qsa_stream] if pending is not None else None
             if ready is not None:
                 current_stream.wait_event(ready)
+            elif not zero_kernel_lookup:
+                current_stream.wait_stream(qsa_stream)
+            elif torch.cuda.is_current_stream_capturing():
+                # zero_kernel_lookup did not fork qsa_stream itself; only join
+                # qsa_stream if an earlier op (e.g. attn_hyper_connection._side_gate)
+                # actually enlisted qsa_stream into this capture. Joining an
+                # uncaptured stream inside a CUDA 13 WHILE child graph creates an
+                # orphan external event wait node that crashes cuGraphInstantiate.
+                with torch.cuda.stream(qsa_stream):
+                    qsa_capturing = torch.cuda.is_current_stream_capturing()
+                if qsa_capturing:
+                    current_stream.wait_stream(qsa_stream)
             else:
                 current_stream.wait_stream(qsa_stream)
-            # Allocated on qsa_stream, consumed by attention on the current
-            # stream; tell the caching allocator before qsa_stream is reused.
-            topk_indices.record_stream(current_stream)
+            # Allocated on qsa_stream (unless 0-kernel lookup), consumed by attention on main.
+            if not zero_kernel_lookup:
+                topk_indices.record_stream(current_stream)
             attention_kwargs["topk_indices"] = topk_indices
         elif self.is_qsa:
             attention_kwargs["topk_indices"] = self._compute_qsa_topk_indices(
                 hidden_states, positions, forward_batch
             )
+
+        compact_anchor = getattr(forward_batch, "_hb_compact_anchor", None)
+        if compact_anchor is not None and q.shape[0] == getattr(
+            forward_batch, "_hb_compact_orig_n", -1
+        ):
+            # Ensure all N=bs*W rows are committed to the draft KV cache BEFORE
+            # pruning compute to the bs accepted anchor rows (100% exact KV state).
+            if save_kv_cache and not forward_batch.forward_mode.is_idle():
+                pool_now = get_token_to_kv_pool()
+                if pool_now is not None and forward_batch.out_cache_loc is not None:
+                    pool_now.set_kv_buffer(
+                        self.attn,
+                        forward_batch.out_cache_loc,
+                        k.view(-1, self.attn.tp_k_head_num, self.attn.qk_head_dim),
+                        v.view(-1, self.attn.tp_v_head_num, self.attn.v_head_dim),
+                    )
+                    save_kv_cache = False
+            q = q.index_select(0, compact_anchor)
+            k = k.index_select(0, compact_anchor)
+            v = v.index_select(0, compact_anchor)
+            if gate is not None:
+                gate = gate.index_select(0, compact_anchor)
 
         attn_output = self.attn(
             q, k, v, forward_batch, save_kv_cache=save_kv_cache, **attention_kwargs
@@ -2369,6 +2458,12 @@ class Qwen4ExpAttentionDecoderLayer(
             attn_output = fused_sigmoid_mul_rht256(
                 attn_output, gate, o_rht_signs, inplace=True
             )
+            if return_deferred_scale and hasattr(
+                self.o_proj.quant_method, "apply_pre_rotated_deferred_scale"
+            ):
+                return self.o_proj.quant_method.apply_pre_rotated_deferred_scale(
+                    self.o_proj, attn_output, self.o_proj.bias
+                )
             return self.o_proj.quant_method.apply_pre_rotated(
                 self.o_proj, attn_output, self.o_proj.bias
             )
@@ -2439,11 +2534,31 @@ class Qwen4ExpAttentionDecoderLayer(
         )
 
         if not forward_batch.forward_mode.is_idle():
+            defer_out = (
+                get_parallel().attn_tp_size == 1
+                and not get_is_capture_mode()
+                and not torch.cuda.is_current_stream_capturing()
+                and getattr(forward_batch, "_hb_compact_anchor", None) is None
+                and hidden_states.shape[0] >= max(HC_PREFILL_MIN_M, _HC_MIX2_MAX_ROWS + 1)
+            )
             hidden_states = self.self_attention(
                 positions=positions,
                 hidden_states=hidden_states,
                 forward_batch=forward_batch,
+                return_deferred_scale=defer_out,
             )
+            compact_anchor = getattr(forward_batch, "_hb_compact_anchor", None)
+            if compact_anchor is not None:
+                orig_n = getattr(forward_batch, "_hb_compact_orig_n", -1)
+                if isinstance(residual, tuple):
+                    residual = tuple(
+                        r.index_select(0, compact_anchor)
+                        if isinstance(r, torch.Tensor) and r.shape[0] == orig_n
+                        else r
+                        for r in residual
+                    )
+                elif isinstance(residual, torch.Tensor) and residual.shape[0] == orig_n:
+                    residual = residual.index_select(0, compact_anchor)
 
         hidden_states, residual = self._prepare_qwen4_exp_mlp(
             hidden_states, residual, forward_batch
@@ -2533,7 +2648,10 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         # prefetch stream (a 1-tuple so nn.Module does not register it twice).
         self._rnd_ple_side = (self._rnd_find_ple_side_layer(),)
         self._loop_runtime = None
-        if not is_nextn:
+        if is_nextn:
+            for _m in self.modules():
+                _m._hb_is_draft = True
+        else:
             self._rnd_ple_side_log()
 
     def init_looped_adapters(self):
@@ -2968,6 +3086,14 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             and isinstance(mod.ngram_embedding, Qwen4ExpPinnedHostEmbedding)
         ]
         return requests if requests and all(req is not None for req in requests) else None
+
+    def wait_for_ple_host_weights(self) -> None:
+        """Join any in-flight pinned host PLE memfd registration before CUDA graph capture."""
+        for mod in self.modules():
+            if isinstance(mod, Qwen4ExpNGramEmbedding) and isinstance(
+                mod.ngram_embedding, Qwen4ExpPinnedHostEmbedding
+            ):
+                mod.ngram_embedding._wait_for_host_weight()
 
     def make_deferred_ple_copier(self):
         # Snapshot PLE modules on the model's load thread.

@@ -19,6 +19,7 @@ _lock = threading.Lock()
 _claim_started = False
 _taken = False
 _pin_gate = threading.Event()
+_register_gate = threading.Event()
 _PAGE = 4096
 _DTYPES = {"torch.float8_e4m3fn": "F8_E4M3", "torch.bfloat16": "BF16"}
 
@@ -62,6 +63,30 @@ def reset_pin_gate():
 
 def release_pin_gate():
     _pin_gate.set()
+
+
+def register_after_target_enabled():
+    """Defer PLE memfd cudaHostRegister until target weight load (MoE bulk + direct read) ends."""
+    if os.environ.get("SGLANG_FAST_FRONT") != "1" or not pin_late_enabled():
+        return False
+    return os.environ.get("SGLANG_PLE_EARLY_REGISTER_AFTER_TARGET", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def reset_register_gate():
+    _register_gate.clear()
+
+
+def release_register_gate():
+    _register_gate.set()
+
+
+def wait_register_gate(timeout=60.0):
+    return _register_gate.wait(timeout=timeout)
 
 
 def wait_seconds():

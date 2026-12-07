@@ -1,17 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 aiueo52 and contributors
 
-"""SM120 Low-M NVFP4 W4A16 Fused MoE runner (hb-exp-fp4moe).
+"""SM120 Low-M NVFP4 W4A16 Fused MoE v2 runner (hb-v4-moe-v2).
 
 Zero-copy in-place reader for ModelOpt NVFP4 weights ([512, 1280, 1280] / [512, 2560, 320])
 and CUTLASS 128x4 swizzled E4M3 blockscales, with exact bit-identical VT + P2 + OEA + Q14
-batch-consensus routing prologue.
+batch-consensus routing prologue, SMEM-coalesced linear GDDR7 streaming TC (FC1 + FC2),
+and zero-atomic 100% bit-deterministic FP32 finalize.
 
 Controlled by environment variables (default OFF for safe opt-in):
   SGLANG_SM120_LOWM_MOE=1              enable fast path for M <= MAX_M
-  SGLANG_SM120_LOWM_MOE_MAX_M=32       max token rows handled (default 32, <= 64)
-  SGLANG_SM120_LOWM_MOE_VARIANT=0      0=auto (M<=4 V4_c4cs; M>=5 Hyb_TCw8_V4c8cs)
-  SGLANG_SM120_LOWM_MOE_FP32_OUT=0     1=FP32 atomic accumulation + cast (default 0: hw red.bf16x2)
+  SGLANG_SM120_LOWM_MOE_MAX_M=64       max token rows handled (default 64, <= 64)
+  SGLANG_SM120_LOWM_MOE_VARIANT=0      0=auto (M<=4 0-SMEM GEMV; M=5..64 unified c<=2 GEMV / c>=3 TC)
+  SGLANG_SM120_LOWM_MOE_DET=1          1=deterministic FP32 finalize (default 1); 0=atomic bf16x2
+  SGLANG_SM120_LOWM_MOE_FP32_OUT=0     1=FP32 atomic accumulation + cast (only if DET=0)
   SGLANG_SM120_LOWM_MOE_SO=<path>      optional prebuilt sm120_lowm_moe.so path
 """
 from __future__ import annotations
@@ -35,12 +37,14 @@ _E = 512
 _H = 2560
 _I = 640
 _TOPK = 10
-_MAX_M_HARD = 64
+_MAX_M_HARD = 128
 
 _ENABLED = os.environ.get("SGLANG_SM120_LOWM_MOE", "0").lower() in ("1", "true", "yes", "on")
-_MAX_M = min(_MAX_M_HARD, max(0, int(os.environ.get("SGLANG_SM120_LOWM_MOE_MAX_M", "32") or "32")))
+_MAX_M = min(_MAX_M_HARD, max(0, int(os.environ.get("SGLANG_SM120_LOWM_MOE_MAX_M", "64") or "64")))
 _VARIANT = int(os.environ.get("SGLANG_SM120_LOWM_MOE_VARIANT", "0") or "0")
+_DET_OUT = os.environ.get("SGLANG_SM120_LOWM_MOE_DET", "1").lower() not in ("0", "false", "no", "off")
 _FP32_OUT = os.environ.get("SGLANG_SM120_LOWM_MOE_FP32_OUT", "0").lower() in ("1", "true", "yes", "on")
+_OUT_MODE = 2 if _DET_OUT else (1 if _FP32_OUT else 0)
 _ENABLE_PDL = os.environ.get("SGLANG_SM120_LOWM_MOE_PDL", "1").lower() not in ("0", "false", "no", "off")
 
 _LOCK = threading.RLock()
@@ -167,8 +171,8 @@ def _load_ext():
             if not _LOGGED_INIT:
                 _LOGGED_INIT = True
                 print(
-                    f"[hb-sm120-lowm-moe] loaded {so_path} | max_m={_MAX_M} variant={_VARIANT} "
-                    f"fp32_out={int(_FP32_OUT)} pdl={int(_ENABLE_PDL)}",
+                    f"[hb-sm120-lowm-moe] loaded v2 {so_path} | max_m={_MAX_M} variant={_VARIANT} "
+                    f"out_mode={_OUT_MODE} det={int(_DET_OUT)} pdl={int(_ENABLE_PDL)}",
                     flush=True,
                 )
             return _EXT
@@ -187,23 +191,30 @@ def _get_workspace(device: torch.device) -> Optional[dict[str, torch.Tensor]]:
         return None
     with _LOCK:
         if dev not in _WORKSPACES:
-            # Total workspace < 1 MB per GPU (pre-allocated before CUDA graph capture!)
+            # Pre-allocated before CUDA graph capture: ~7.1 MB total (6.25 MB deterministic FP32 slot buf)
+            f32_buf = (
+                torch.empty((_MAX_M_HARD * _TOPK, _H), dtype=torch.float32, device=dev)
+                if _OUT_MODE == 2
+                else (
+                    torch.zeros((_MAX_M_HARD, _H), dtype=torch.float32, device=dev)
+                    if _OUT_MODE == 1
+                    else torch.empty((1,), dtype=torch.float32, device=dev)
+                )
+            )
             _WORKSPACES[dev] = dict(
-                ws_int=torch.zeros((16 + 3 * _E + _MAX_M_HARD * _TOPK,), dtype=torch.int32, device=dev),
+                ws_int=torch.zeros((8192,), dtype=torch.int32, device=dev),
                 ws_w=torch.zeros((_MAX_M_HARD * _TOPK,), dtype=torch.float32, device=dev),
                 ws_act=torch.empty((_MAX_M_HARD * _TOPK, _I), dtype=torch.bfloat16, device=dev),
-                ws_f32_out=torch.zeros((_MAX_M_HARD, _H), dtype=torch.float32, device=dev)
-                if _FP32_OUT
-                else torch.empty((1,), dtype=torch.float32, device=dev),
+                ws_f32_out=f32_buf,
             )
     return _WORKSPACES[dev]
 
 
-def _prune_params() -> tuple[float, int, int, int]:
+def _prune_params(require_in_prologue: bool = True) -> tuple[float, int, int, int]:
     from sglang.srt.layers.moe import prune_singleton
 
-    if not prune_singleton.IN_PROLOGUE:
-        return 0.0, 1, 2, 64
+    if require_in_prologue and not prune_singleton.IN_PROLOGUE:
+        return 0.0, 1, 2, 128
     tau = float(
         os.environ.get(
             "FLASHINFER_MOE_PRUNE_SINGLETON_TAU",
@@ -231,11 +242,138 @@ def _prune_params() -> tuple[float, int, int, int]:
     max_rows = int(
         os.environ.get(
             "FLASHINFER_MOE_PRUNE_MAX_ROWS",
-            os.environ.get("SGLANG_MOE_PRUNE_MAX_ROWS", "64"),
+            os.environ.get("SGLANG_MOE_PRUNE_MAX_ROWS", "128"),
         )
-        or "64"
+        or "128"
     )
     return tau, min_rank, min_rows, max_rows
+
+
+def run_route_only_prune(
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    *,
+    vt_lens: Optional[torch.Tensor] = None,
+    oea_k0: Optional[torch.Tensor] = None,
+    prune_tau: float = 0.0,
+    prune_min_rank: int = 1,
+    prune_min_rows: int = 2,
+    prune_max_rows: int = 128,
+) -> bool:
+    """In-place VT tail mask + P2/Q14-LOEA route prune via route_compact_kernel<true, true>."""
+    if not topk_ids.is_cuda or topk_ids.ndim != 2 or int(topk_ids.shape[1]) != _TOPK:
+        return False
+    m = int(topk_ids.shape[0])
+    if m < 1 or m > _MAX_M_HARD:
+        return False
+    if topk_ids.dtype != torch.int32 or not topk_ids.is_contiguous():
+        return False
+    if topk_weights.dtype != torch.float32 or not topk_weights.is_contiguous():
+        return False
+    ext = _load_ext()
+    if ext is None:
+        return False
+    ws = _get_workspace(topk_ids.device)
+    if ws is None:
+        return False
+    vt_arg = vt_lens if (vt_lens is not None and vt_lens.is_cuda and vt_lens.dtype == torch.int32) else None
+    ext.route_only(
+        topk_ids,
+        topk_weights,
+        ws["ws_int"],
+        ws["ws_w"],
+        vt_arg,
+        oea_k0,
+        float(prune_tau),
+        int(prune_min_rank),
+        int(prune_min_rows),
+        int(prune_max_rows),
+        _ENABLE_PDL,
+        True,
+    )
+    return True
+
+
+def run_sm120_lowm_moe_direct(
+    *,
+    x: torch.Tensor,
+    output: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    w13_weight: torch.Tensor,
+    w2_weight: torch.Tensor,
+    quant_scales: list[torch.Tensor],
+    variant: Optional[int] = None,
+) -> Optional[torch.Tensor]:
+    """Direct SM120 Low-M MoE v2 forward on already-pruned/remapped topk_ids (supports E <= 512, e.g. expert_tier slots)."""
+    m = int(x.shape[0])
+    if m < 1 or m > _MAX_M_HARD or int(x.shape[1]) != _H:
+        return None
+    if int(topk_ids.shape[1]) != _TOPK or int(topk_weights.shape[1]) != _TOPK:
+        return None
+    ne = int(w13_weight.shape[0])
+    if ne < 1 or ne > _E:
+        return None
+    if tuple(w13_weight.shape) != (ne, 2 * _I, _H // 2) or tuple(w2_weight.shape) != (ne, _H, _I // 2):
+        return None
+    if quant_scales is None or len(quant_scales) != 6:
+        return None
+    a1_q, w13_sf_swz, g1_alphas, a2_q, w2_sf_swz, g2_alphas = quant_scales
+    if (
+        a1_q.numel() != 1
+        or a2_q.numel() != 1
+        or g1_alphas.numel() != ne
+        or g2_alphas.numel() != ne
+        or a1_q.dtype != torch.float32
+        or a2_q.dtype != torch.float32
+        or g1_alphas.dtype != torch.float32
+        or g2_alphas.dtype != torch.float32
+    ):
+        return None
+    ext = _load_ext()
+    if ext is None:
+        return None
+    ws = _get_workspace(x.device)
+    if ws is None:
+        return None
+    if not x.is_contiguous():
+        x = x.contiguous()
+    ids_i32 = topk_ids if topk_ids.dtype == torch.int32 else topk_ids.to(torch.int32)
+    if not ids_i32.is_contiguous():
+        ids_i32 = ids_i32.contiguous()
+    w_f32 = topk_weights if topk_weights.dtype == torch.float32 else topk_weights.to(torch.float32)
+    if not w_f32.is_contiguous():
+        w_f32 = w_f32.contiguous()
+    var = _VARIANT if variant is None else int(variant)
+    ext.forward(
+        x,
+        ids_i32,
+        w_f32,
+        w13_weight,
+        w13_sf_swz,
+        g1_alphas,
+        a1_q,
+        w2_weight,
+        w2_sf_swz,
+        g2_alphas,
+        a2_q,
+        output,
+        ws["ws_int"],
+        ws["ws_w"],
+        ws["ws_act"],
+        ws["ws_f32_out"],
+        None,
+        None,
+        0.0,
+        1,
+        2,
+        128,
+        var,
+        _OUT_MODE,
+        _ENABLE_PDL,
+        False,
+    )
+    return output
 
 
 def maybe_run_sm120_lowm_moe(
@@ -325,13 +463,18 @@ def maybe_run_sm120_lowm_moe(
     oea_k0 = oea_kwargs.get("oea_k0", None)
     vt_arg = vt_lens if (vt_lens is not None and vt_lens.is_cuda and vt_lens.dtype == torch.int32) else None
     prune_tau, prune_min_rank, prune_min_rows, prune_max_rows = _prune_params()
+    # Match FlashInfer cutlass_fused_moe_kernels.cuh:4873 exactly: when M > 32, singleton
+    # pruning only runs if vt_lens is present (fused prologue stops at 32; VT fallback runs up to 64).
+    if vt_arg is None and m > 32:
+        prune_tau = 0.0
 
     key = (m, vt_arg is not None, oea_k0 is not None, capturing)
     if key not in _LOGGED_SHAPES:
         _LOGGED_SHAPES.add(key)
         print(
-            f"[hb-sm120-lowm-moe] active: M={m} vt={int(vt_arg is not None)} "
-            f"oea={int(oea_k0 is not None)} tau={prune_tau} variant={_VARIANT} capturing={int(capturing)}",
+            f"[hb-sm120-lowm-moe] active v2: M={m} vt={int(vt_arg is not None)} "
+            f"oea={int(oea_k0 is not None)} tau={prune_tau} variant={_VARIANT} "
+            f"out_mode={_OUT_MODE} capturing={int(capturing)}",
             flush=True,
         )
 
@@ -359,7 +502,7 @@ def maybe_run_sm120_lowm_moe(
         prune_min_rows,
         prune_max_rows,
         _VARIANT,
-        _FP32_OUT,
+        _OUT_MODE,
         _ENABLE_PDL,
         False,
     )

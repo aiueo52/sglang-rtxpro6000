@@ -431,6 +431,20 @@ def prealloc(device) -> None:
         _workspace_slot(device, slot)
     if device not in _ONES:
         _ONES[device] = torch.ones(1, dtype=torch.float32, device=device)
+    if any(
+        os.environ.get(k, "0") not in ("", "0", "false", "False")
+        for k in (
+            "SGLANG_SM120_HC_MIX2_CUDA",
+            "SGLANG_SM120_ROUTER_SOFTMAX_CUDA",
+            "SGLANG_SM120_SHARED_EXPERT_CUDA",
+            "SGLANG_SM120_GDN_BA_CUDA",
+            "SGLANG_SM120_NVFP4_OUTPROJ_V3",
+        )
+    ):
+        from sglang.srt.layers.quantization import sm120_decode_kernels as _dk
+
+        _dk.prealloc_all(device)
+        _dk._load_lib()
 
 
 _NUM_SMS = None

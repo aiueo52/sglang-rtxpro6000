@@ -625,6 +625,7 @@ def _fused_gated_rmsnorm_rht_kernel(
     nw_ptr,
     signs_ptr,
     out_ptr,
+    z_scale_ptr,
     stride_xm,
     stride_zm,
     stride_om,
@@ -635,6 +636,7 @@ def _fused_gated_rmsnorm_rht_kernel(
     INV_SQRT_RHT: tl.constexpr,
     SIGMOID_GATE: tl.constexpr,
     USE_PDL: tl.constexpr = False,
+    HAS_Z_SCALE: tl.constexpr = False,
 ):
     """Fused GDN gated RMSNorm (per HEAD_DIM=128) + RHT (D=128 or D=256)."""
     m = tl.program_id(0).to(tl.int64)
@@ -645,6 +647,9 @@ def _fused_gated_rmsnorm_rht_kernel(
     base_z = z_ptr + m * stride_zm + blk * RHT_DIM
     xf = tl.load(base_x + offs).to(tl.float32)
     zf = tl.load(base_z + offs).to(tl.float32)
+    if HAS_Z_SCALE:
+        zs = tl.load(z_scale_ptr + m).to(tl.bfloat16).to(tl.float32)
+        zf = (zf * zs).to(tl.bfloat16).to(tl.float32)
     nw = tl.load(nw_ptr + (offs % HEAD_DIM)).to(tl.float32)
 
     if RHT_DIM == HEAD_DIM:
@@ -678,6 +683,7 @@ def fused_gated_rmsnorm_rht(
     head_dim: int = 128,
     sigmoid_gate: bool = False,
     out: Optional[torch.Tensor] = None,
+    z_scale: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Compute RHT(RMSNormGated(x, z)) in one kernel launch. x/z: [M, K] bf16."""
     m, k = x.shape
@@ -689,18 +695,29 @@ def fused_gated_rmsnorm_rht(
         )
 
         res = fused_gated_rmsnorm_rht256_cuda(
-            x, z, norm_weight, eps, signs, sigmoid_gate=sigmoid_gate, out=out, use_pdl=PDL
+            x,
+            z,
+            norm_weight,
+            eps,
+            signs,
+            sigmoid_gate=sigmoid_gate,
+            out=out,
+            use_pdl=PDL,
+            z_scale=z_scale,
         )
         if res is not None:
             return res
     if out is None:
         out = torch.empty_like(x)
+    has_z_scale = z_scale is not None
+    zs_arg = z_scale.contiguous() if has_z_scale else signs
     _fused_gated_rmsnorm_rht_kernel[(m, k // rht_dim)](
         x,
         z,
         norm_weight,
         signs,
         out,
+        zs_arg,
         x.stride(0),
         z.stride(0),
         out.stride(0),
@@ -711,6 +728,7 @@ def fused_gated_rmsnorm_rht(
         INV_SQRT_RHT=1.0 / math.sqrt(rht_dim),
         SIGMOID_GATE=sigmoid_gate,
         USE_PDL=PDL,
+        HAS_Z_SCALE=has_z_scale,
         launch_pdl=PDL,
         num_warps=2 if rht_dim == 128 else 4,
     )
@@ -1280,8 +1298,11 @@ def w4a16_nvfp4_gemv_indexed(
     if cfg is None:
         if m <= 16:
             cfg = (128, 256, m > 1, 4, 2)
-        else:
+        elif m <= 32:
             cfg = (128, 256, True, 8, 3 if NVFP4_EXTEND_OPT else 2)
+        else:
+            # M=33..64: single-pass SMEM-safe tile (SM120 sweep winner: 485.4us vs 503.8us)
+            cfg = (128, 256, True, 8, 2)
     block_n, block_k, use_dot, num_warps, num_stages = cfg
     use_dot = use_dot or m > 1
     m_pad = _m_pad(m, use_dot)
@@ -1374,7 +1395,10 @@ def w8a16_gemv_indexed(
     if s.dtype != torch.float32 or not s.is_contiguous():
         s = s.contiguous().float()
     if cfg is None:
-        if m > 1:
+        if m > 32:
+            # M=33..64: keep SMEM well under 99 KiB (BLOCK_K=128, stages=2 -> ~64 KiB)
+            cfg = (128, 128, True, 8, 2) if not _HB_1K_H22_OPT else (64, 128, True, 4, 2)
+        elif m > 1:
             cfg = (64, 256, True, 4, 3) if _HB_1K_H22_OPT else (128, 256, True, 8, 3)
         else:
             cfg = (32, 256, False, 4, 3)

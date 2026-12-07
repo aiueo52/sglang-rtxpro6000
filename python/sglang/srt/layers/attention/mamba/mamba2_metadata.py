@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Copyright 2025 SGLang Team
@@ -65,6 +67,11 @@ class ForwardMetadata:
     has_mamba_track_mask: bool = False
     mamba_track_mask_indices: Optional[torch.Tensor] = None
     conv_states_mask_indices: Optional[torch.Tensor] = None
+    has_initial_states: Optional[torch.Tensor] = None
+    ssm_cache_indices_i64: Optional[torch.Tensor] = None
+    cu_seqlens_i64: Optional[torch.Tensor] = None
+    gdn_track_dst_per_seq: Optional[torch.Tensor] = None
+    gdn_track_step_per_seq: Optional[torch.Tensor] = None
 
 
 @dataclass(kw_only=True)

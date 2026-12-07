@@ -93,6 +93,8 @@ class QSAIndexerMetadata(msgspec.Struct, frozen=True):
     compress_group_ring_locs: Optional[torch.Tensor] = None
     extend_rope_matrix: Optional[torch.Tensor] = None
     graph_ring_group_locs: Optional[torch.Tensor] = None
+    seq_lens_cpu: Optional[Tuple[int, ...]] = None
+    extend_cache: Optional[dict] = None
 
     def get_seqlens_int32(self) -> torch.Tensor:
         return self.sequence_lengths.to(torch.int32)
@@ -139,44 +141,62 @@ class QSAIndexerMetadata(msgspec.Struct, frozen=True):
         pool = self.token_to_kv_pool
         ratio = self.compress_ratio
         compressed_buffer = pool.get_qsa_compressed_k_buffer(layer_id)
-        parts = []
-        sequence_lengths = self.sequence_lengths.to(torch.int32)
-        sequence_lengths_list = sequence_lengths.tolist()
-        for sequence_id in range(len(sequence_lengths_list)):
-            complete_blocks = int(sequence_lengths_list[sequence_id]) // ratio
-            if complete_blocks == 0:
-                continue
-            # DSV4-style addressing: a group's compressed slot is its first
-            # raw slot // ratio (the page-aligned allocator keeps the group
-            # contiguous in one page), read straight off the request's
-            # token-slot row.
-            compressed_locs = (
-                self.token_slot_table[
-                    sequence_id, : complete_blocks * ratio : ratio
-                ].long()
-                // ratio
+        cache = self.extend_cache
+        cache_key = ("mqa_plan", positions.data_ptr(), positions.numel())
+        plan = cache.get(cache_key) if cache is not None else None
+        if plan is None:
+            sequence_lengths = self.sequence_lengths.to(torch.int32)
+            sequence_lengths_list = (
+                self.seq_lens_cpu
+                if self.seq_lens_cpu is not None
+                and len(self.seq_lens_cpu) == int(sequence_lengths.numel())
+                else sequence_lengths.tolist()
             )
-            parts.append(compressed_buffer.index_select(0, compressed_locs))
-        compressed_keys = (
-            torch.cat(parts, dim=0)
-            if parts
-            else compressed_buffer.new_empty(
+            compressed_locs_list = []
+            for sequence_id in range(len(sequence_lengths_list)):
+                complete_blocks = int(sequence_lengths_list[sequence_id]) // ratio
+                if complete_blocks == 0:
+                    continue
+                # DSV4-style addressing: a group's compressed slot is its first
+                # raw slot // ratio (the page-aligned allocator keeps the group
+                # contiguous in one page), read straight off the request's
+                # token-slot row.
+                compressed_locs = (
+                    self.token_slot_table[
+                        sequence_id, : complete_blocks * ratio : ratio
+                    ].long()
+                    // ratio
+                )
+                compressed_locs_list.append(compressed_locs)
+            num_valid_tokens = self.token_to_batch_idx.numel()
+            if positions.numel() < num_valid_tokens:
+                raise ValueError(
+                    "QSA prefill positions are shorter than the request mapping: "
+                    f"positions={positions.numel()}, mapping={num_valid_tokens}"
+                )
+            pos_valid = positions[:num_valid_tokens]
+            row_starts, row_ends, _ = build_qsa_row_ranges(
+                sequence_lengths,
+                pos_valid.to(sequence_lengths.device),
+                self.token_to_batch_idx.to(sequence_lengths.device),
+                self.compress_ratio,
+            )
+            plan = (compressed_locs_list, row_starts, row_ends, sequence_lengths)
+            if cache is not None:
+                cache[cache_key] = plan
+        else:
+            compressed_locs_list, row_starts, row_ends, sequence_lengths = plan
+        if len(compressed_locs_list) == 1:
+            compressed_keys = compressed_buffer.index_select(0, compressed_locs_list[0])
+        elif compressed_locs_list:
+            compressed_keys = torch.cat(
+                [compressed_buffer.index_select(0, locs) for locs in compressed_locs_list],
+                dim=0,
+            )
+        else:
+            compressed_keys = compressed_buffer.new_empty(
                 (0, pool.qsa_index_kv_heads, pool.qsa_index_head_dim)
             )
-        )
-        num_valid_tokens = self.token_to_batch_idx.numel()
-        if positions.numel() < num_valid_tokens:
-            raise ValueError(
-                "QSA prefill positions are shorter than the request mapping: "
-                f"positions={positions.numel()}, mapping={num_valid_tokens}"
-            )
-        positions = positions[:num_valid_tokens]
-        row_starts, row_ends, _ = build_qsa_row_ranges(
-            sequence_lengths,
-            positions.to(sequence_lengths.device),
-            self.token_to_batch_idx.to(sequence_lengths.device),
-            self.compress_ratio,
-        )
         return compressed_keys, row_starts, row_ends, sequence_lengths
 
     def get_decode_mqa_inputs(

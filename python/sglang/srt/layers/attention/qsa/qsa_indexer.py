@@ -16,7 +16,9 @@ logger = logging.getLogger(__name__)
 _MQA_FAST_TOPK_LOGGED = False
 _HB_1K_QSA_OPT = os.environ.get("HB_1K_QSA_OPT", "0") == "1"
 _QSA_INDEX_QK_GEMV = os.environ.get("SGLANG_QSA_INDEX_QK_GEMV", "1") == "1"
+_QSA_SHORT_DENSE_BYPASS = os.environ.get("SGLANG_QSA_SHORT_DENSE_BYPASS", "1") == "1"
 _LOGGED_INDEX_QK_GEMV = False
+_LOGGED_SHORT_DENSE_BYPASS = False
 
 from sglang.srt.layers.attention.qsa.kernel import (
     average_pool_qsa_keys,
@@ -207,6 +209,30 @@ class QSAIndexer(MultiPlatformOp):
             self._row_starts_zeros_cache = torch.zeros(4096, dtype=torch.int32, device=device)
         return self._rope_axis_map_cache
 
+    def _maybe_ensure_cos_sin_cache(
+        self, positions: torch.Tensor, forward_batch=None
+    ) -> None:
+        if get_is_capture_mode() or not hasattr(
+            self.rotary_emb, "_ensure_cos_sin_cache_length"
+        ):
+            return
+        cache = getattr(self.rotary_emb, "cos_sin_cache", None)
+        cache_len = cache.shape[0] if cache is not None else 0
+        if forward_batch is not None and cache_len > 0:
+            mm_inputs = getattr(forward_batch, "mm_inputs", None)
+            has_mm = bool(mm_inputs) and any(m is not None for m in mm_inputs)
+            if not has_mm:
+                seq_lens_cpu = getattr(forward_batch, "seq_lens_cpu", None)
+                if seq_lens_cpu is not None and len(seq_lens_cpu) > 0:
+                    max_len = (
+                        int(seq_lens_cpu.max())
+                        if isinstance(seq_lens_cpu, torch.Tensor)
+                        else max(int(x) for x in seq_lens_cpu)
+                    )
+                    if max_len <= cache_len:
+                        return
+        self.rotary_emb._ensure_cos_sin_cache_length(int(positions.max().item()))
+
     def project_qk(
         self,
         hidden_states: torch.Tensor,
@@ -214,6 +240,8 @@ class QSAIndexer(MultiPlatformOp):
         pool=None,
         cache_loc: torch.Tensor | None = None,
         q_heads_padded: int | None = None,
+        forward_batch=None,
+        extend_cache: dict | None = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, bool]:
         weight = getattr(self.index_qk_proj, "weight", None)
         bias = getattr(self.index_qk_proj, "bias", None)
@@ -263,20 +291,29 @@ class QSAIndexer(MultiPlatformOp):
                 qsa_index_q_norm_rope_store,
             )
 
-            if not get_is_capture_mode() and hasattr(
-                self.rotary_emb, "_ensure_cos_sin_cache_length"
-            ):
-                self.rotary_emb._ensure_cos_sin_cache_length(
-                    int(positions.max().item())
-                )
+            self._maybe_ensure_cos_sin_cache(positions, forward_batch=forward_batch)
             key_state_buffer = pool.get_qsa_key_state_buffer(self.layer_id)
+            if extend_cache is not None:
+                pos_key = ("pos_i64", positions.data_ptr(), positions.shape)
+                pos_i64 = extend_cache.get(pos_key)
+                if pos_i64 is None:
+                    pos_i64 = positions.long()
+                    extend_cache[pos_key] = pos_i64
+                loc_key = ("cloc_i64", cache_loc.data_ptr(), qk.shape[0])
+                cloc_i64 = extend_cache.get(loc_key)
+                if cloc_i64 is None:
+                    cloc_i64 = cache_loc[: qk.shape[0]].long()
+                    extend_cache[loc_key] = cloc_i64
+            else:
+                pos_i64 = positions.long()
+                cloc_i64 = cache_loc[: qk.shape[0]].long()
             q = qsa_index_q_norm_rope_store(
                 qk,
-                positions.long(),
+                pos_i64,
                 self.rotary_emb.cos_sin_cache,
                 self._rope_axis_map(qk.device),
                 self.q_layernorm.weight.data,
-                cache_loc[: qk.shape[0]].long(),
+                cloc_i64,
                 key_state_buffer.view(key_state_buffer.shape[0], -1),
                 pool.qsa_rope_position_buffer,
                 self.index_n_heads,
@@ -407,16 +444,35 @@ class QSAIndexer(MultiPlatformOp):
             )
         if metadata.write_locs.numel() == 0:
             return
-        group_end_positions = metadata.compress_group_positions.long()
         compressed_locs = metadata.write_locs
+        use_fused = self._use_fused_compress(pool)
         if is_extend:
             # Extend chunks are group-aligned, so every member of every
             # planned group is a token of THIS forward: source the members
             # from the packed chunk tensors directly (no cache round trip).
-            member_rows = metadata.compress_member_rows.long()
-            group_locs = member_rows[:, None] + torch.arange(
-                self.compress_ratio, device=member_rows.device, dtype=torch.long
-            )
+            cache = getattr(metadata, "extend_cache", None)
+            if use_fused and cache is not None:
+                gl_key = "extend_group_locs_i32"
+                group_locs = cache.get(gl_key)
+                if group_locs is None:
+                    member_rows_i32 = metadata.compress_member_rows.to(torch.int32)
+                    group_locs = member_rows_i32[:, None] + torch.arange(
+                        self.compress_ratio,
+                        device=member_rows_i32.device,
+                        dtype=torch.int32,
+                    )
+                    cache[gl_key] = group_locs
+                wl_key = "write_locs_i32"
+                wl_i32 = cache.get(wl_key)
+                if wl_i32 is None:
+                    wl_i32 = compressed_locs.to(torch.int32)
+                    cache[wl_key] = wl_i32
+                compressed_locs = wl_i32
+            else:
+                member_rows = metadata.compress_member_rows.long()
+                group_locs = member_rows[:, None] + torch.arange(
+                    self.compress_ratio, device=member_rows.device, dtype=torch.long
+                )
             source_keys = token_k
             source_rope = metadata.extend_rope_matrix
             if source_rope is None:
@@ -426,6 +482,7 @@ class QSAIndexer(MultiPlatformOp):
         else:
             # Paged eager rows (speculative fallback) complete at most one
             # group each; its members are exactly the pending ring window.
+            group_end_positions = metadata.compress_group_positions.long()
             group_locs = metadata.compress_group_ring_locs
             if group_locs is None:
                 group_locs = self._group_ring_slots(
@@ -435,7 +492,7 @@ class QSAIndexer(MultiPlatformOp):
                 )
             source_keys = pool.get_qsa_key_state_buffer(self.layer_id)
             source_rope = pool.qsa_rope_position_buffer
-        if self._use_fused_compress(pool):
+        if use_fused:
             self._fused_compress_store(
                 pool,
                 group_locs,
@@ -674,6 +731,7 @@ class QSAIndexer(MultiPlatformOp):
         positions: torch.Tensor,
         forward_batch,
         indexer_metadata,
+        allow_short_dense_bypass: bool = False,
     ) -> torch.Tensor:
         forward_mode = forward_batch.forward_mode
         is_target_verify = getattr(forward_mode, "is_target_verify", lambda: False)()
@@ -740,6 +798,8 @@ class QSAIndexer(MultiPlatformOp):
                 if (forward_mode.is_decode() or is_target_verify or is_draft_extend)
                 else None
             ),
+            forward_batch=forward_batch,
+            extend_cache=getattr(indexer_metadata, "extend_cache", None),
         )
         self.update_key_state_and_compress(
             token_k,
@@ -753,6 +813,29 @@ class QSAIndexer(MultiPlatformOp):
             compressed_cache, page_table, compressed_lengths, max_model_len = (
                 indexer_metadata.get_decode_mqa_inputs(self.layer_id)
             )
+            compact_anchor = getattr(forward_batch, "_hb_compact_anchor", None)
+            if (
+                compact_anchor is not None
+                and is_draft_extend
+                and q.shape[0] == getattr(forward_batch, "_hb_compact_orig_n", -1)
+            ):
+                q = q.index_select(0, compact_anchor)
+                page_table = page_table.index_select(0, compact_anchor)
+                compressed_lengths = compressed_lengths.index_select(0, compact_anchor)
+                logical_positions = logical_positions.index_select(0, compact_anchor)
+                seq_lens_i32 = indexer_metadata.get_seqlens_int32().index_select(
+                    0, compact_anchor
+                )
+                return self.select_decode_tokens(
+                    q,
+                    compressed_cache,
+                    page_table,
+                    compressed_lengths,
+                    max_model_len,
+                    logical_positions,
+                    seq_lens_i32,
+                    vt_lens=None,
+                )
             from sglang.srt.speculative.vt_kernels import dense_verify_lengths
 
             vt_lens = dense_verify_lengths(forward_batch, q.shape[0], q.device)
@@ -766,6 +849,35 @@ class QSAIndexer(MultiPlatformOp):
                 indexer_metadata.get_seqlens_int32(),
                 vt_lens=vt_lens,
             )
+
+        # Short-sequence exact dense causal bypass: when max(seq_len) <= token_topk (2048),
+        # every causal token [0..pos] is selected unconditionally. Key states and compressed
+        # blocks were already updated above so subsequent decode/verify steps stay bit-identical.
+        if (
+            _QSA_SHORT_DENSE_BYPASS
+            and allow_short_dense_bypass
+            and q.is_cuda
+            and not getattr(forward_batch, "enable_return_indexer_topk", False)
+        ):
+            seq_lens_cpu = getattr(forward_batch, "seq_lens_cpu", None)
+            if seq_lens_cpu is not None and len(seq_lens_cpu) > 0:
+                max_seq_len = (
+                    int(seq_lens_cpu.max())
+                    if isinstance(seq_lens_cpu, torch.Tensor)
+                    else max(int(x) for x in seq_lens_cpu)
+                )
+                if max_seq_len <= self.token_topk:
+                    global _LOGGED_SHORT_DENSE_BYPASS
+                    if not _LOGGED_SHORT_DENSE_BYPASS:
+                        _LOGGED_SHORT_DENSE_BYPASS = True
+                        logger.info(
+                            "[hb-v4-prefill] QSA_SHORT_DENSE_BYPASS active: max_seq=%d <= token_topk=%d",
+                            max_seq_len,
+                            self.token_topk,
+                        )
+                    return torch.empty(
+                        (num_valid_tokens, 0), dtype=torch.int32, device=q.device
+                    )
 
         compressed_keys, row_starts, row_ends, sequence_lengths = (
             indexer_metadata.get_prefill_mqa_inputs(self.layer_id, logical_positions)

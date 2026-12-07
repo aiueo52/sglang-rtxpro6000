@@ -141,7 +141,10 @@ def resolve_candidate_steps_from_config(
     for entry in bs_entries.values():
         all_steps.update(entry["candidate_steps"])
     if include_hostw:
+        from sglang.srt.speculative.hybrid_pld import hybrid_pld_extra_steps
+
         all_steps.update(dl_hostw_steps())
+        all_steps.update(hybrid_pld_extra_steps())
     return sorted(all_steps)
 
 
@@ -365,12 +368,16 @@ class AdaptiveStepSlot:
 def adaptive_capture_bs_for_step(
     *, capture_bs: list[int], step: int, cfg_path: str | None
 ) -> list[int]:
+    from sglang.srt.speculative.hybrid_pld import hybrid_pld_extra_steps
+
     _, entries = _load_adaptive_config(cfg_path)
     slot_bs = sorted(entries)
+    extra = hybrid_pld_extra_steps()
     return [
         bs
         for bs in capture_bs
-        if step
+        if (bs == 1 and step in extra)
+        or step
         in entries[slot_bs[max(0, bisect.bisect_right(slot_bs, bs) - 1)]][
             "candidate_steps"
         ]
@@ -388,7 +395,9 @@ class AdaptiveSpeculativeParams:
         initial_steps: int,
         cfg_path: str | None = None,
     ):
-        if dl_hostw_enabled():
+        from sglang.srt.speculative.hybrid_pld import hybrid_pld_extra_steps
+
+        if dl_hostw_enabled() or hybrid_pld_extra_steps():
             from sglang.srt.runtime_context import get_spec
 
             policy_initial_steps = get_spec()._speculative_adaptive_initial_steps
@@ -491,14 +500,22 @@ class AdaptiveSpeculativeParams:
         """
         if self._cuda_graph_bs is None:
             return None
+        from sglang.srt.speculative.hybrid_pld import hybrid_pld_extra_steps
+
+        extra = hybrid_pld_extra_steps()
         return [
             v
             for v in self._cuda_graph_bs
-            if step in self._slots[self._find_closest_bs(v)].candidate_steps
+            if (v == 1 and step in extra)
+            or step in self._slots[self._find_closest_bs(v)].candidate_steps
         ]
 
     def can_reach_step(self, step: int, max_batch_size: int) -> bool:
         """Whether any runnable batch size can select *step*."""
+        from sglang.srt.speculative.hybrid_pld import hybrid_pld_extra_steps
+
+        if max_batch_size >= 1 and step in hybrid_pld_extra_steps():
+            return True
         return any(
             step in self._route(batch_size).candidate_steps
             for batch_size in range(1, max_batch_size + 1)

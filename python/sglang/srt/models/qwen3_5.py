@@ -25,6 +25,9 @@ import torch
 import os as _os
 
 _GDN_BA_TRITON_GEMV = _os.environ.get("SGLANG_GDN_BA_TRITON_GEMV", "0") == "1"
+_SM120_GDN_BA_CUDA = _os.environ.get("SGLANG_SM120_GDN_BA_CUDA", "0") == "1"
+_SM120_GDN_BA_MAX_M = int(_os.environ.get("SGLANG_SM120_GDN_BA_MAX_M", "8"))
+_LOGGED_SM120_GDN_BA = False
 # R5: the GDN projections write mixed_qkv/z and b/a in the consumer layout, so
 # the per-layer fused split/reshape/cat kernel disappears (36 launches / verify
 # step). R2: a/b are written straight into the RecoverSSM stash, so the two
@@ -41,7 +44,17 @@ import torch.nn as nn
 import triton
 
 # Layers - Attention
-from sglang.kernels.ops.attention.fla.layernorm_gated import RMSNorm as RMSNormGated
+from sglang.kernels.ops.attention.fla.layernorm_gated import (
+    RMSNorm as RMSNormGated,
+    rms_norm_gated_strided_z,
+)
+from sglang.srt.layers.attention.linear.gdn_prefill_triton import (
+    StridedGDNPrefillInput,
+    gdn_prefill_zerocopy_enabled,
+)
+from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+    get_tc_piecewise_forward_context,
+)
 from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
     fused_qkvzba_split_reshape_cat_contiguous,
 )
@@ -911,6 +924,35 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         ba_has_lora = getattr(self.in_proj_ba, "_has_loop_lora", False)
 
         def _run_ba():
+            if (
+                _SM120_GDN_BA_CUDA
+                and 1 <= num_tokens <= _SM120_GDN_BA_MAX_M
+                and hidden_states.shape[1] == 2560
+                and hidden_states.stride(1) == 1
+                and b.stride(1) == 1
+                and a.stride(1) == 1
+                and self.in_proj_ba.weight.dtype == torch.bfloat16
+                and self.in_proj_ba.weight.is_contiguous()
+            ):
+                from sglang.srt.layers.quantization import sm120_decode_kernels as _dk
+
+                if (
+                    _dk.sm120_bf16_gemv_ba(
+                        hidden_states,
+                        self.in_proj_ba.weight,
+                        out=b,
+                        out2=a,
+                        split_n=self.num_v_heads,
+                    )
+                    is not None
+                ):
+                    global _LOGGED_SM120_GDN_BA
+                    if not _LOGGED_SM120_GDN_BA and not torch.cuda.is_current_stream_capturing():
+                        _LOGGED_SM120_GDN_BA = True
+                        logger.info(
+                            "[hb-v4-sub5ms] SM120 CUDA BF16 in_proj_ba GEMV (12 CTAs, PDL) active"
+                        )
+                    return
             bf16_gemv(
                 hidden_states,
                 ba_base.weight,
@@ -1007,10 +1049,95 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         output, _ = self.out_proj(core_attn_out)
         return output
 
+    def _can_use_zerocopy_prefill(
+        self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
+    ) -> bool:
+        return (
+            _is_cuda
+            and not _is_npu
+            and not _is_cpu
+            and not _use_aiter
+            and gdn_prefill_zerocopy_enabled()
+            and isinstance(hidden_states, torch.Tensor)
+            and hidden_states.is_cuda
+            and hidden_states.dim() == 2
+            and hidden_states.shape[0] > 0
+            and self.attn_tp_size == 1
+            and self.head_k_dim == 128
+            and self.head_v_dim == 128
+            and self.conv_kernel_size == 4
+            and self.activation in ("silu", "swish", None)
+            and forward_batch.forward_mode.is_extend_without_speculative()
+            and not get_is_capture_mode()
+            and not torch.cuda.is_current_stream_capturing()
+            and get_tc_piecewise_forward_context() is None
+        )
+
+    def _norm_out_proj_fused_2d(
+        self,
+        core_attn_2d: torch.Tensor,
+        z_2d: torch.Tensor,
+        z_scale: Optional[torch.Tensor] = None,
+        defer_scale: bool = False,
+    ):
+        """Fused gated RMSNorm (+ RHT) + out_proj directly on 2D `[M, V]` tensors (accepts strided Z)."""
+        if not (_NORM_INTO_GEMV and _is_cuda):
+            return None
+        apply_norm = getattr(self.out_proj.quant_method, "apply_norm_gated", None)
+        if apply_norm is None:
+            return None
+        g = self.head_v_dim
+        if (
+            self.out_proj.tp_size != 1
+            or getattr(self.out_proj, "use_decode_attn_tp", False)
+            or self.out_proj.bias is not None
+            or self.norm.group_size is not None
+            or not self.norm.norm_before_gate
+            or self.norm.bias is not None
+            or self.norm.weight.shape != (g,)
+            or core_attn_2d.dim() != 2
+            or core_attn_2d.shape != z_2d.shape
+            or not core_attn_2d.is_contiguous()
+            or z_2d.stride(1) != 1
+            or (z_2d.stride(0) % 8 != 0)
+        ):
+            return None
+        act = getattr(self.norm, "activation", "swish")
+        if act not in ("swish", "silu", "sigmoid"):
+            return None
+        if z_scale is not None or defer_scale:
+            from sglang.srt.layers.quantization.nvfp4_dense import (
+                NVFP4DenseLinearMethod,
+            )
+
+            if not isinstance(self.out_proj.quant_method, NVFP4DenseLinearMethod):
+                return None
+            return apply_norm(
+                self.out_proj,
+                core_attn_2d,
+                z_2d,
+                self.norm.weight,
+                g,
+                self.norm.eps,
+                act == "sigmoid",
+                z_scale=z_scale,
+                defer_scale=defer_scale,
+            )
+        return apply_norm(
+            self.out_proj,
+            core_attn_2d,
+            z_2d,
+            self.norm.weight,
+            g,
+            self.norm.eps,
+            act == "sigmoid",
+        )
+
     def forward(
         self,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        return_deferred_scale: bool = False,
     ):
         """
         Forward pass with three parts:
@@ -1018,6 +1145,98 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         2. Core attention (custom op)
         3. Output projection
         """
+        if self._can_use_zerocopy_prefill(hidden_states, forward_batch):
+            apply_def = getattr(
+                self.in_proj_qkvz.quant_method, "apply_deferred_scale", None
+            )
+            if (
+                apply_def is not None
+                and getattr(self.in_proj_qkvz, "bias", None) is None
+                and self._fused_in_proj_weight is None
+            ):
+                projected_states_qkvz, qkvz_scale = apply_def(
+                    self.in_proj_qkvz, hidden_states, None
+                )
+                projected_states_ba = self._in_proj_ba_skinny(hidden_states)
+            else:
+                projected_states_qkvz, projected_states_ba = self._forward_input_proj(
+                    hidden_states
+                )
+                qkvz_scale = None
+
+            packed = StridedGDNPrefillInput(
+                projected_states_qkvz, projected_states_ba, qkvz_scale
+            )
+            core_attn_out = self.attn(
+                forward_batch,
+                mixed_qkv=packed,
+                a=None,
+                b=None,
+            )
+            num_tokens = projected_states_qkvz.shape[0]
+            z_2d = projected_states_qkvz[:, self.conv_dim :]
+            core_attn_2d = core_attn_out.reshape(-1, self.value_dim)
+            if core_attn_2d.shape[0] != num_tokens:
+                pad = torch.zeros(
+                    (num_tokens, self.value_dim),
+                    dtype=core_attn_2d.dtype,
+                    device=core_attn_2d.device,
+                )
+                pad[: core_attn_2d.shape[0]] = core_attn_2d
+                core_attn_2d = pad
+            elif not core_attn_2d.is_contiguous():
+                core_attn_2d = core_attn_2d.contiguous()
+
+            fused = self._norm_out_proj_fused_2d(
+                core_attn_2d,
+                z_2d,
+                z_scale=qkvz_scale,
+                defer_scale=return_deferred_scale,
+            )
+            if fused is not None:
+                return fused
+
+            if (
+                self.norm.group_size is None
+                and self.norm.bias is None
+                and self.norm.weight.shape == (self.head_v_dim,)
+                and z_2d.stride(1) == 1
+            ):
+                normed = rms_norm_gated_strided_z(
+                    core_attn_2d,
+                    z_2d,
+                    self.norm.weight,
+                    self.norm.eps,
+                    self.num_v_heads,
+                    self.head_v_dim,
+                    norm_before_gate=self.norm.norm_before_gate,
+                    activation=getattr(self.norm, "activation", "swish"),
+                    z_scale=qkvz_scale,
+                )
+            else:
+                z_mat = (
+                    z_2d * qkvz_scale.to(z_2d.dtype)[:, None]
+                    if qkvz_scale is not None
+                    else z_2d
+                )
+                normed = self.norm(
+                    core_attn_2d.reshape(-1, self.head_v_dim),
+                    z_mat.reshape(-1, self.head_v_dim),
+                ).reshape(num_tokens, self.value_dim)
+
+            if return_deferred_scale:
+                out_def = getattr(
+                    self.out_proj.quant_method, "apply_deferred_scale", None
+                )
+                if (
+                    out_def is not None
+                    and self.out_proj.tp_size == 1
+                    and self.out_proj.bias is None
+                ):
+                    return out_def(self.out_proj, normed, None)
+            output, _ = self.out_proj(normed)
+            return output
+
         ab_out = None
         if (
             (_GDN_AB_STASH_DIRECT or _GDN_PROJ_DIRECT_LAYOUT)
@@ -1538,28 +1757,58 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
 
     def forward_prepare_cuda_fused(self, positions, hidden_states, mrope_kwargs=None):
         """Fused QK GemmaRMSNorm + NeoX RoPE + gate deinterleave."""
-        qkv, _ = self.qkv_proj(hidden_states)
+        apply_def = getattr(self.qkv_proj.quant_method, "apply_deferred_scale", None)
+        if (
+            apply_def is not None
+            and self.attn_tp_size == 1
+            and not get_is_capture_mode()
+            and not torch.cuda.is_current_stream_capturing()
+            and getattr(self.qkv_proj, "bias", None) is None
+        ):
+            qkv, qkv_scale = apply_def(self.qkv_proj, hidden_states, None)
+        else:
+            qkv, _ = self.qkv_proj(hidden_states)
+            qkv_scale = None
         if self.attn_output_gate:
             q_gate, k, v = qkv.split(
                 [self.q_size * 2, self.kv_size, self.kv_size], dim=-1
             )
         else:
             q_gate, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-        q_out, k_out, gate_out = fused_qk_gemma_rmsnorm_rope_gate(
-            q_gate,
-            k,
-            self.q_norm.weight.data,
-            self.k_norm.weight.data,
-            self.rotary_emb.cos_sin_cache,
-            positions,
-            self.q_norm.variance_epsilon,
-            self.num_heads,
-            self.num_kv_heads,
-            self.head_dim,
-            self.rotary_emb.rotary_dim,
-            has_gate=self.attn_output_gate,
-            **(mrope_kwargs or {}),
-        )
+        if qkv_scale is not None:
+            q_out, k_out, gate_out, v = fused_qk_gemma_rmsnorm_rope_gate(
+                q_gate,
+                k,
+                self.q_norm.weight.data,
+                self.k_norm.weight.data,
+                self.rotary_emb.cos_sin_cache,
+                positions,
+                self.q_norm.variance_epsilon,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                self.rotary_emb.rotary_dim,
+                has_gate=self.attn_output_gate,
+                qkv_scale=qkv_scale,
+                v=v,
+                **(mrope_kwargs or {}),
+            )
+        else:
+            q_out, k_out, gate_out = fused_qk_gemma_rmsnorm_rope_gate(
+                q_gate,
+                k,
+                self.q_norm.weight.data,
+                self.k_norm.weight.data,
+                self.rotary_emb.cos_sin_cache,
+                positions,
+                self.q_norm.variance_epsilon,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                self.rotary_emb.rotary_dim,
+                has_gate=self.attn_output_gate,
+                **(mrope_kwargs or {}),
+            )
         seq_len = hidden_states.shape[0]
         q = q_out.view(seq_len, -1)
         k = k_out.view(seq_len, -1)

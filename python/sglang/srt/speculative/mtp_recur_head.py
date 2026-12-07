@@ -184,7 +184,16 @@ class RecurrentHeadLogitsProcessor(nn.Module):
             method = getattr(recurrent_head, "quant_method", None)
             prefix_method = getattr(method, "prefix_method", None)
             owner = getattr(ctxv, "owner", ctxv) if ctxv is not None else None
-            block_n = int(os.environ.get("HB_1K_DRAFT_HEAD_BN", "32"))
+            default_bn = "32"
+            from sglang.srt.speculative.sm120_draft_fast import (
+                DRAFT_HEAD_RPC,
+                SM120_DRAFT_HEAD,
+                is_sm120_draft_fast_available,
+            )
+
+            if SM120_DRAFT_HEAD and is_sm120_draft_fast_available():
+                default_bn = str(DRAFT_HEAD_RPC)
+            block_n = int(os.environ.get("HB_1K_DRAFT_HEAD_BN", default_bn))
             if (
                 ctxv is not None
                 and owner is not None
@@ -208,6 +217,10 @@ class RecurrentHeadLogitsProcessor(nn.Module):
                 self._hb_pkeys_buf = torch.empty((1, total_ctas), dtype=torch.int64, device=dev)
                 self._hb_pmax_buf = torch.empty((1, total_ctas), dtype=torch.float32, device=dev)
                 self._hb_psum_buf = torch.empty((1, total_ctas), dtype=torch.float32, device=dev)
+                self._hb_ext_logits_buf = torch.empty((1, total_v), dtype=torch.float32, device=dev)
+                self._hb_ext_pkeys_buf = torch.empty((1, total_ctas), dtype=torch.int64, device=dev)
+                self._hb_ext_pmax_buf = torch.empty((1, total_ctas), dtype=torch.float32, device=dev)
+                self._hb_ext_psum_buf = torch.empty((1, total_ctas), dtype=torch.float32, device=dev)
                 self._hb_fused_ready = True
                 logger.info(
                     "[hb-1k-kernel] draft recurrent head 4-in-1 fused active (prefix=%d, cap=%d, bn=%d, ctas=%d)",
@@ -219,7 +232,12 @@ class RecurrentHeadLogitsProcessor(nn.Module):
 
     def forward(self, input_ids, hidden_states, lm_head, logits_metadata, *args, **kwargs):
         processor = self.base
-        if is_recur_head_mode(logits_metadata.forward_mode):
+        is_recur = is_recur_head_mode(logits_metadata.forward_mode)
+        is_ext_same_head = (
+            logits_metadata.forward_mode.is_draft_extend_v2()
+            and lm_head is self.recurrent_head
+        )
+        if is_recur or is_ext_same_head:
             if (
                 self._hb_fused_ready
                 and not args
@@ -248,6 +266,20 @@ class RecurrentHeadLogitsProcessor(nn.Module):
                     return _lp.LogitsProcessorOutput(next_token_logits=None)
                 rh = self.recurrent_head
                 owner = self._hb_owner
+                if is_recur:
+                    l_buf, pk_buf, pm_buf, ps_buf = (
+                        self._hb_logits_buf,
+                        self._hb_pkeys_buf,
+                        self._hb_pmax_buf,
+                        self._hb_psum_buf,
+                    )
+                else:
+                    l_buf, pk_buf, pm_buf, ps_buf = (
+                        self._hb_ext_logits_buf,
+                        self._hb_ext_pkeys_buf,
+                        self._hb_ext_pmax_buf,
+                        self._hb_ext_psum_buf,
+                    )
                 draft_recur_fused_head_m1(
                     hidden_states,
                     rh.nvfp4_wq,
@@ -258,10 +290,10 @@ class RecurrentHeadLogitsProcessor(nn.Module):
                     owner.resident_tokens,
                     self._hb_prefix_mask,
                     owner.vocab_size,
-                    self._hb_logits_buf,
-                    self._hb_pkeys_buf,
-                    self._hb_pmax_buf,
-                    self._hb_psum_buf,
+                    l_buf,
+                    pk_buf,
+                    pm_buf,
+                    ps_buf,
                     block_n=self._hb_block_n,
                 )
                 hidden_to_store = (
@@ -270,16 +302,13 @@ class RecurrentHeadLogitsProcessor(nn.Module):
                     else None
                 )
                 out = _lp.LogitsProcessorOutput(
-                    next_token_logits=self._hb_logits_buf,
+                    next_token_logits=l_buf,
                     hidden_states=hidden_to_store,
                     mm_input_embeds=logits_metadata.mm_input_embeds,
                 )
-                out._hb_recur_partials = (
-                    self._hb_pkeys_buf,
-                    self._hb_pmax_buf,
-                    self._hb_psum_buf,
-                )
+                out._hb_recur_partials = (pk_buf, pm_buf, ps_buf)
                 return out
-            lm_head = self.recurrent_head
-            processor = self.recurrent_processor
+            if is_recur:
+                lm_head = self.recurrent_head
+                processor = self.recurrent_processor
         return processor(input_ids, hidden_states, lm_head, logits_metadata, *args, **kwargs)
