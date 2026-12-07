@@ -63,7 +63,14 @@ _HC_MIX2_LOGGED_WIDE: set[int] = set()
 _LOGGED_HC_GATE_K1 = False
 _SM120_HC_CUDA = int(os.environ.get("SGLANG_SM120_HC_MIX2_CUDA", "0"))
 _SM120_HC_K2_MAX_M = int(os.environ.get("SGLANG_SM120_HC_K2_MAX_M", "16"))
+_SM120_HC_FUSED_K1K2 = os.environ.get("SGLANG_SM120_HC_FUSED_K1K2", "0").lower() in (
+    "1", "true", "yes", "on"
+)
+_SM120_HC_FUSED_K1K2_MAX_M = min(
+    16, max(1, int(os.environ.get("SGLANG_SM120_HC_FUSED_K1K2_MAX_M", "8") or "8"))
+)
 _LOGGED_SM120_HC_CUDA = False
+_LOGGED_SM120_HC_FUSED = False
 _LOGGED_HC_UP_PERM = False
 
 
@@ -705,6 +712,7 @@ def hc_norm_mix2(
     gate_in_k1: bool = False,
     w_up_permuted: bool = False,
     is_draft: bool = False,
+    fused_gate_partials: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Per-branch Gemma RMSNorm followed by the gated low-rank mix.
 
@@ -836,8 +844,35 @@ def hc_norm_mix2(
         # the mix on the un-applied row would be silently wrong.
         raise RuntimeError("hc_norm_mix2: this config cannot absorb the apply")
     x_for_mix = applied if fuse_apply else hyper_input
+    _fused_k1k2_mode = (
+        hb_pack[0]
+        if (
+            hb_pack is not None
+            and hb_pack[0] in ("k1_nvfp4_k2_fp8", "nvfp4_perm", "k1_nvfp4_k2_mxfp6")
+        )
+        else ""
+    )
+    _use_sm120_fused_k1k2 = (
+        bool(_fused_k1k2_mode)
+        and _SM120_HC_FUSED_K1K2
+        and not is_draft
+        and hc == 4
+        and hs == 2560
+        and lowrank == 320
+        and 1 <= rows <= _SM120_HC_FUSED_K1K2_MAX_M
+        and not redundant_stats
+        and read_normed
+        and single_tile
+        and hyper_input.dtype == torch.bfloat16
+    )
+    _piggyback_gate_fused = (
+        _use_sm120_fused_k1k2
+        and inject_weight is not None
+        and fused_gate_partials is not None
+    )
     fuse_gate_k1 = (
         gate_in_k1
+        and not _use_sm120_fused_k1k2
         and not (is_draft and rows == 1)
         and (
             hb_pack is None
@@ -852,15 +887,20 @@ def hc_norm_mix2(
     )
     fuse_gate = (
         not fuse_gate_k1
+        and not _piggyback_gate_fused
         and inject_weight is not None
         and not redundant_stats
         and read_normed
         and single_tile
     )
     gate_partials = (
-        torch.empty((rows, hc, hc), dtype=torch.float32, device=device)
-        if (fuse_gate or fuse_gate_k1)
-        else None
+        fused_gate_partials
+        if _piggyback_gate_fused
+        else (
+            torch.empty((rows, hc, hc), dtype=torch.float32, device=device)
+            if (fuse_gate or fuse_gate_k1)
+            else None
+        )
     )
     if fuse_gate_k1:
         global _LOGGED_HC_GATE_K1
@@ -966,12 +1006,13 @@ def hc_norm_mix2(
                 if inject_weight is not None:
                     return mixed, normed, gate_partials
                 return mixed, normed
+    _is_mxfp6_pack = hb_pack is not None and hb_pack[0] == "k1_nvfp4_k2_mxfp6"
     _use_sm120_hc = (
-        _SM120_HC_CUDA > 0
+        (_SM120_HC_CUDA > 0 or _is_mxfp6_pack or _use_sm120_fused_k1k2)
         and hc == 4
         and hs == 2560
         and lowrank == 320
-        and 1 <= rows <= _SM120_HC_K2_MAX_M
+        and 1 <= rows <= (32 if _is_mxfp6_pack else max(_SM120_HC_K2_MAX_M, _SM120_HC_FUSED_K1K2_MAX_M if _use_sm120_fused_k1k2 else 0))
         and not redundant_stats
         and read_normed
         and single_tile
@@ -980,11 +1021,12 @@ def hc_norm_mix2(
     _use_sm120_k0 = _use_sm120_hc and _SM120_HC_CUDA in (1, 2)
     _use_sm120_k1 = (
         _use_sm120_hc
+        and not _use_sm120_fused_k1k2
         and _SM120_HC_CUDA == 2
         and not fuse_gate_k1
         and rows <= 8
         and hb_pack is not None
-        and hb_pack[0] == "k1_nvfp4_k2_fp8"
+        and hb_pack[0] in ("k1_nvfp4_k2_fp8", "k1_nvfp4_k2_mxfp6")
     )
     _dk = None
     if _use_sm120_hc:
@@ -1079,6 +1121,41 @@ def hc_norm_mix2(
         hb_mode = hb_pack[0]
         down_stages = min(config.down_stages, 2) if rows_pad >= 64 else config.down_stages
         up_stages = 3 if rows_pad >= 64 else 4
+        if _use_sm120_fused_k1k2 and _dk is not None:
+            global _LOGGED_SM120_HC_FUSED
+            if not _LOGGED_SM120_HC_FUSED and not torch.cuda.is_current_stream_capturing():
+                _LOGGED_SM120_HC_FUSED = True
+                logger.info(
+                    "[hb-v5-4ms] 1-Launch Fused HC K1+K2+Gate active (mode=%s, piggyback_gate=%s, max_m=%d)",
+                    hb_mode,
+                    _piggyback_gate_fused,
+                    _SM120_HC_FUSED_K1K2_MAX_M,
+                )
+            _inj = inject_weight if _piggyback_gate_fused else None
+            _gp = fused_gate_partials if _piggyback_gate_fused else None
+            if hb_mode == "k1_nvfp4_k2_fp8":
+                _, wd_q, wd_bs, wd_gs, wu_p, su_p = hb_pack
+                _dk.sm120_hc_k1_k2_fused_fp8(
+                    normed, wd_q, wd_bs, wd_gs, wu_p, su_p, mixed,
+                    inject_w=_inj, gate_partials=_gp, hs=hs, inv_hc=1.0 / hc,
+                )
+            elif hb_mode == "nvfp4_perm":
+                _, wd_q, wd_bs, wd_gs, wu_q, wu_bs, wu_gs = hb_pack
+                _dk.sm120_hc_k1_k2_fused_nvfp4(
+                    normed, wd_q, wd_bs, wd_gs, wu_q, wu_bs, wu_gs, mixed,
+                    inject_w=_inj, gate_partials=_gp, hs=hs, inv_hc=1.0 / hc,
+                )
+            elif hb_mode == "k1_nvfp4_k2_mxfp6":
+                _, wd_q, wd_bs, wd_gs, wu_q4, wu_q2, wu_sf = hb_pack
+                _dk.sm120_hc_k1_k2_fused_mxfp6(
+                    normed, wd_q, wd_bs, wd_gs, wu_q4, wu_q2, wu_sf, mixed,
+                    inject_w=_inj, gate_partials=_gp, hs=hs, inv_hc=1.0 / hc,
+                )
+            if apply_inputs is not None:
+                return mixed, normed, gate_partials, applied
+            if inject_weight is not None:
+                return mixed, normed, gate_partials
+            return mixed, normed
         _t_act_cuda = None
         if hb_mode == "fp8_perm":
             wd_p, sd_p, wu_p, su_p = hb_pack[1], hb_pack[2], hb_pack[3], hb_pack[4]
@@ -1250,33 +1327,65 @@ def hc_norm_mix2(
                     launch_pdl=PDL,
                     num_warps=4,
                 )
+        elif hb_mode == "k1_nvfp4_k2_mxfp6":
+            wu_q4, wu_q2, wu_sf = hb_pack[4], hb_pack[5], hb_pack[6]
+            _t_k2_in = _t_act_cuda if (_use_sm120_k1 and _t_act_cuda is not None) else t_raw
+            if _dk is None:
+                from sglang.srt.layers.quantization import sm120_decode_kernels as _dk
+            _dk.sm120_hc_k2_mxfp6_perm(
+                normed,
+                wu_q4,
+                wu_q2,
+                wu_sf,
+                _t_k2_in,
+                mixed,
+                hs=hs,
+                inv_hc=1.0 / hc,
+                warps_per_cta=4,
+                t_raw_f32=(_t_k2_in.dtype == torch.float32),
+            )
         else:
             wu_q, wu_bs, wu_gs = hb_pack[4], hb_pack[5], hb_pack[6]
-            _hc_up_nvfp4_perm_kernel[(triton.cdiv(hs, 16),)](
-                normed,
-                wu_q,
-                wu_bs.view(torch.float8_e4m3fn),
-                wu_gs,
-                t_raw,
-                mixed,
-                rows,
-                k,
-                hs,
-                lowrank,
-                wu_q.stride(0),
-                wu_bs.stride(0),
-                1.0 / hc,
-                ROWS=1 if rows == 1 else rows_pad,
-                HC=hc,
-                BLOCK_J=16,
-                BLOCK_R=64,
-                NUM_STAGES=3,
-                USE_DOT=rows > 1,
-                USE_PTX=NVFP4_GEMV_PTX,
-                USE_PDL=PDL,
-                launch_pdl=PDL,
-                num_warps=4,
-            )
+            if _use_sm120_hc and _dk is not None:
+                _t_k2_in = _t_act_cuda if (_use_sm120_k1 and _t_act_cuda is not None) else t_raw
+                _dk.sm120_hc_k2_nvfp4_perm(
+                    normed,
+                    wu_q,
+                    wu_bs,
+                    wu_gs,
+                    _t_k2_in,
+                    mixed,
+                    hs=hs,
+                    inv_hc=1.0 / hc,
+                    warps_per_cta=4,
+                    t_raw_f32=(_t_k2_in.dtype == torch.float32),
+                )
+            else:
+                _hc_up_nvfp4_perm_kernel[(triton.cdiv(hs, 16),)](
+                    normed,
+                    wu_q,
+                    wu_bs.view(torch.float8_e4m3fn),
+                    wu_gs,
+                    t_raw,
+                    mixed,
+                    rows,
+                    k,
+                    hs,
+                    lowrank,
+                    wu_q.stride(0),
+                    wu_bs.stride(0),
+                    1.0 / hc,
+                    ROWS=1 if rows == 1 else rows_pad,
+                    HC=hc,
+                    BLOCK_J=16,
+                    BLOCK_R=64,
+                    NUM_STAGES=3,
+                    USE_DOT=rows > 1,
+                    USE_PTX=NVFP4_GEMV_PTX,
+                    USE_PDL=PDL,
+                    launch_pdl=PDL,
+                    num_warps=4,
+                )
         if apply_inputs is not None:
             return mixed, normed, gate_partials, applied
         if inject_weight is not None:

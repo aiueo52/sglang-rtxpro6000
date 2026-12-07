@@ -41,6 +41,12 @@ _HC_MIX_FP8 = os.environ.get("SGLANG_HC_MIX_FP8", "0") == "1"
 _HC_GATE_IN_K1 = os.environ.get("SGLANG_HC_GATE_IN_K1", "1") == "1"
 _HC_UP_PERM = os.environ.get("SGLANG_HC_UP_PERM", "1") == "1"
 _HB_1K_HC_MODE = os.environ.get("HB_1K_HC_MODE", "").strip().lower()
+_SM120_HC_FUSED_K1K2 = os.environ.get("SGLANG_SM120_HC_FUSED_K1K2", "0").lower() in (
+    "1", "true", "yes", "on"
+)
+_SM120_HC_FUSED_K1K2_MAX_M = min(
+    16, max(1, int(os.environ.get("SGLANG_SM120_HC_FUSED_K1K2_MAX_M", "8") or "8"))
+)
 _HB_HC_LOGGED: set = set()
 
 
@@ -434,6 +440,13 @@ class GatedResidual(HyperConnectionBase):
         is_mtp = "mtp" in self._prefix.split(".")
         if _HB_1K_HC_MODE == "draft_nvfp4_target_fp8":
             return "nvfp4_perm" if is_mtp else "fp8_perm"
+        if _HB_1K_HC_MODE == "k1_nvfp4_k2_mxfp6":
+            # Keep MTP draft on k1_nvfp4_k2_fp8 so sm120_draft_fast M=1 fused kernel stays active.
+            return "k1_nvfp4_k2_fp8" if is_mtp else "k1_nvfp4_k2_mxfp6"
+        if _HB_1K_HC_MODE == "k1_nvfp4_k2_mxfp6_all":
+            return "k1_nvfp4_k2_mxfp6"
+        if _HB_1K_HC_MODE == "target_nvfp4_perm":
+            return "k1_nvfp4_k2_fp8" if is_mtp else "nvfp4_perm"
         if _HB_1K_HC_MODE in ("fp8_perm", "nvfp4_perm", "k1_nvfp4_k2_fp8"):
             return _HB_1K_HC_MODE
         return ""
@@ -531,6 +544,25 @@ class GatedResidual(HyperConnectionBase):
                     wu_p,
                     su_p,
                 )
+            elif hb_mode == "k1_nvfp4_k2_mxfp6":
+                from sglang.srt.layers.quantization.hb_1k_kernels import (
+                    quantize_nvfp4_mse_per_channel,
+                )
+                from sglang.srt.layers.quantization.sm120_mxfp6 import (
+                    pack_mxfp6_e2m3,
+                )
+
+                wd_q, wd_bs, wd_gs = quantize_nvfp4_mse_per_channel(w_down.data)
+                wu_q4, wu_q2, wu_sf = pack_mxfp6_e2m3(w_up_perm)
+                self._hb_hc_pack = (
+                    "k1_nvfp4_k2_mxfp6",
+                    wd_q,
+                    wd_bs,
+                    wd_gs,
+                    wu_q4,
+                    wu_q2,
+                    wu_sf,
+                )
             scope = "mtp" if "mtp" in self._prefix.split(".") else "target"
             if (scope, hb_mode) not in _HB_HC_LOGGED:
                 _HB_HC_LOGGED.add((scope, hb_mode))
@@ -605,6 +637,17 @@ class GatedResidual(HyperConnectionBase):
                 _, wd_q, wd_bs, wd_gs, wu_q, wu_bs, wu_gs = self._hb_hc_pack
                 wd_bf16 = dequantize_nvfp4_bf16_anyk(wd_q, wd_bs, wd_gs)
                 wu_p_bf16 = dequantize_nvfp4_bf16_anyk(wu_q, wu_bs, wu_gs)
+            elif hb_mode == "k1_nvfp4_k2_mxfp6":
+                from sglang.srt.layers.quantization.hb_1k_kernels import (
+                    dequantize_nvfp4_bf16_anyk,
+                )
+                from sglang.srt.layers.quantization.sm120_mxfp6 import (
+                    dequant_mxfp6_e2m3,
+                )
+
+                _, wd_q, wd_bs, wd_gs, wu_q4, wu_q2, wu_sf = self._hb_hc_pack
+                wd_bf16 = dequantize_nvfp4_bf16_anyk(wd_q, wd_bs, wd_gs)
+                wu_p_bf16 = dequant_mxfp6_e2m3(wu_q4, wu_q2, wu_sf, dtype=torch.bfloat16)
             else:
                 from sglang.srt.layers.quantization.hb_1k_kernels import (
                     dequantize_nvfp4_bf16_anyk,
@@ -749,6 +792,20 @@ class GatedResidual(HyperConnectionBase):
                 return self._hb_hc_pack[4], self._hb_hc_pack[5], True
         return None
 
+    def _fused_k1k2_gate_ok(self, hyper_input: torch.Tensor) -> bool:
+        return bool(
+            _SM120_HC_FUSED_K1K2
+            and self._hb_hc_pack is not None
+            and self._hb_hc_pack[0] in ("k1_nvfp4_k2_fp8", "nvfp4_perm", "k1_nvfp4_k2_mxfp6")
+            and not getattr(self, "_hb_is_draft", False)
+            and self.hc_count == 4
+            and self.hidden_size == 2560
+            and self.config.hc_lowrank == 320
+            and 1 <= hyper_input.shape[0] <= _SM120_HC_FUSED_K1K2_MAX_M
+            and self._early_partials_buf is not None
+            and self._gate_early_ok(hyper_input)
+        )
+
     def mix(
         self,
         hyper_input: torch.Tensor,
@@ -771,14 +828,19 @@ class GatedResidual(HyperConnectionBase):
             from sglang.srt.layers.hc_mix2_triton import hc_norm_mix2
 
             w_down, w_up, s_down, s_up = self._mix2_weights()
-            use_k1_gate = _HC_GATE_IN_K1 and (
-                self._hb_hc_pack is None
-                or self._hb_hc_pack[0] == "k1_nvfp4_k2_fp8"
-                or (self._hb_hc_pack[0] == "fp8_perm" and hyper_input.shape[0] > 1)
+            use_fused_k1k2_gate = self._fused_k1k2_gate_ok(hyper_input)
+            use_k1_gate = (
+                _HC_GATE_IN_K1
+                and not use_fused_k1k2_gate
+                and (
+                    self._hb_hc_pack is None
+                    or self._hb_hc_pack[0] == "k1_nvfp4_k2_fp8"
+                    or (self._hb_hc_pack[0] == "fp8_perm" and hyper_input.shape[0] > 1)
+                )
             )
             up_perm = bool(self._mix2_fp8 is not None and getattr(self, "_mix2_up_permuted", False))
             if self._gate_early_ok(hyper_input) and (
-                getattr(self, "_gate_early", 0) == 1 or use_k1_gate
+                getattr(self, "_gate_early", 0) == 1 or use_k1_gate or use_fused_k1k2_gate
             ):
                 mixed_input, hyper_input_normed, gate_partials = hc_norm_mix2(
                     hyper_input,
@@ -796,6 +858,11 @@ class GatedResidual(HyperConnectionBase):
                     gate_in_k1=use_k1_gate,
                     w_up_permuted=up_perm,
                     is_draft=getattr(self, "_hb_is_draft", False),
+                    fused_gate_partials=(
+                        self._early_partials_buf[: hyper_input.shape[0]]
+                        if use_fused_k1k2_gate
+                        else None
+                    ),
                 )
                 if gate_partials is not None:
                     return mixed_input, (
@@ -1236,8 +1303,10 @@ class GatedResidual(HyperConnectionBase):
                 # branch CTA that norms the row is the one that would have
                 # written it, so the apply launch and the residual round trip
                 # both go away.
+                use_fused_k1k2_gate = next_hc._fused_k1k2_gate_ok(hyper_input)
                 use_k1_gate = (
                     _HC_GATE_IN_K1
+                    and not use_fused_k1k2_gate
                     and (
                         next_hc._hb_hc_pack is None
                         or next_hc._hb_hc_pack[0] == "k1_nvfp4_k2_fp8"
@@ -1249,7 +1318,7 @@ class GatedResidual(HyperConnectionBase):
                     next_hc._mix2_fp8 is not None
                     and getattr(next_hc, "_mix2_up_permuted", False)
                 )
-                if use_k1_gate:
+                if use_k1_gate or use_fused_k1k2_gate:
                     side_gate, side_partials = None, None
                 else:
                     side_gate, side_partials = next_hc._side_gate(hyper_input, gate_stream)
@@ -1266,7 +1335,7 @@ class GatedResidual(HyperConnectionBase):
                     s_up,
                     inject_weight=(
                         next_hc.block_inject_weight.weight.data
-                        if (next_hc._gate_early == 1 or use_k1_gate)
+                        if (next_hc._gate_early == 1 or use_k1_gate or use_fused_k1k2_gate)
                         else None
                     ),
                     apply_inputs=(
@@ -1284,6 +1353,11 @@ class GatedResidual(HyperConnectionBase):
                     gate_in_k1=use_k1_gate,
                     w_up_permuted=up_perm,
                     is_draft=getattr(next_hc, "_hb_is_draft", False),
+                    fused_gate_partials=(
+                        next_hc._early_partials_buf[: hyper_input.shape[0]]
+                        if use_fused_k1k2_gate
+                        else None
+                    ),
                 )
                 assert applied is not None
                 if side_partials is not None:

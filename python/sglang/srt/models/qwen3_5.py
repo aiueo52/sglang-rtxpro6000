@@ -27,7 +27,13 @@ import os as _os
 _GDN_BA_TRITON_GEMV = _os.environ.get("SGLANG_GDN_BA_TRITON_GEMV", "0") == "1"
 _SM120_GDN_BA_CUDA = _os.environ.get("SGLANG_SM120_GDN_BA_CUDA", "0") == "1"
 _SM120_GDN_BA_MAX_M = int(_os.environ.get("SGLANG_SM120_GDN_BA_MAX_M", "8"))
+_SM120_GDN_QKVZ_BA_FUSED = _os.environ.get("SGLANG_SM120_GDN_QKVZ_BA_FUSED", "0") == "1"
+_SM120_GDN_QKVZ_BA_VARIANT = int(_os.environ.get("SGLANG_SM120_GDN_QKVZ_BA_VARIANT", "0") or "0")
+_SM120_GDN_QKVZ_BA_MAX_M = min(16, max(1, int(_os.environ.get("SGLANG_SM120_GDN_QKVZ_BA_MAX_M", "16") or "16")))
+_SM120_HC_FUSED_K1K2 = _os.environ.get("SGLANG_SM120_HC_FUSED_K1K2", "0").lower() in ("1", "true", "yes", "on")
+_SM120_HC_FUSED_K1K2_MAX_M = min(16, max(1, int(_os.environ.get("SGLANG_SM120_HC_FUSED_K1K2_MAX_M", "8") or "8")))
 _LOGGED_SM120_GDN_BA = False
+_LOGGED_SM120_GDN_QKVZ_BA_FUSED = False
 # R5: the GDN projections write mixed_qkv/z and b/a in the consumer layout, so
 # the per-layer fused split/reshape/cat kernel disappears (36 launches / verify
 # step). R2: a/b are written straight into the RecoverSSM stash, so the two
@@ -874,12 +880,29 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             and _gdn_use_alt_stream
         )
 
+    def _fused_qkvz_ba_ok(self, num_tokens: int) -> bool:
+        return bool(
+            _SM120_GDN_QKVZ_BA_FUSED
+            and 1 <= num_tokens <= _SM120_GDN_QKVZ_BA_MAX_M
+            and getattr(self.in_proj_qkvz, "nvfp4_wq", None) is not None
+            and getattr(self.in_proj_qkvz, "bias", None) is None
+            and getattr(self.in_proj_ba, "bias", None) is None
+            and self.in_proj_ba.weight.dtype == torch.bfloat16
+            and self.in_proj_ba.weight.is_contiguous()
+        )
+
     def front_gate_stream(self, num_tokens: int) -> Optional[torch.cuda.Stream]:
         """Stream for this layer's attention combine gate, or None to keep it inline.
 
         Only a direct projection that runs on two streams joins the alt stream
         before the MLP seam reads the gate partials, so only that case says yes.
         """
+        if _SM120_HC_FUSED_K1K2 and 0 < num_tokens <= _SM120_HC_FUSED_K1K2_MAX_M:
+            # combine_gate is piggybacked directly inside 1-launch hc_k1_k2_fused -> no side stream!
+            return None
+        if self._fused_qkvz_ba_ok(num_tokens):
+            # 1-launch fused qkvz+ba executes on the main stream -> no side stream fork/join!
+            return None
         if not (
             _GDN_FRONT_OVERLAP
             and _GDN_PROJ_DIRECT_LAYOUT
@@ -888,6 +911,12 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             and self._direct_use_alt(num_tokens)
         ):
             return None
+        from sglang.srt.layers.quantization import sm120_green_ctx as _gctx
+
+        if _gctx.is_enabled():
+            gs = _gctx.get_green_ctx_streams()
+            if gs is not None:
+                return gs[0]  # 16-SM small partition for hc_combine_gate + in_proj_ba
         return self.alt_stream
 
     def _forward_input_proj_direct(self, hidden_states: torch.Tensor, ab_out, forward_batch=None):
@@ -988,7 +1017,70 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 )
             return ok_w
 
-        if self._direct_use_alt(num_tokens) and _GDN_FRONT_OVERLAP:
+        # Fast 1-wave fused NVFP4 in_proj_qkvz + BF16 in_proj_ba (1 launch, 0 cross-stream sync)
+        if (
+            self._fused_qkvz_ba_ok(num_tokens)
+            and hidden_states.shape[1] == 2560
+        ):
+            from sglang.srt.layers.quantization import sm120_decode_kernels as _dk
+
+            z_flat = z.view(num_tokens, -1)
+            if _dk.sm120_nvfp4_qkvz_ba_fused(
+                hidden_states,
+                self.in_proj_qkvz.nvfp4_wq,
+                self.in_proj_qkvz.nvfp4_bs,
+                self.in_proj_qkvz.nvfp4_gscale,
+                self.in_proj_ba.weight,
+                mixed_qkv,
+                z_flat,
+                b,
+                a,
+                split_qkv=qkv_dim,
+                split_ba=self.num_v_heads,
+                variant=_SM120_GDN_QKVZ_BA_VARIANT,
+            ):
+                global _LOGGED_SM120_GDN_QKVZ_BA_FUSED
+                if not _LOGGED_SM120_GDN_QKVZ_BA_FUSED and not torch.cuda.is_current_stream_capturing():
+                    _LOGGED_SM120_GDN_QKVZ_BA_FUSED = True
+                    logger.info(
+                        "[hb-v5-4ms] SM120 1-Wave Fused GDN NVFP4 qkvz + BF16 ba active (variant=%d, max_m=%d)",
+                        _SM120_GDN_QKVZ_BA_VARIANT,
+                        _SM120_GDN_QKVZ_BA_MAX_M,
+                    )
+                if self._direct_use_alt(num_tokens) and _GDN_FRONT_OVERLAP:
+                    # Still join the combine gate forked by `front_gate_stream`, if any.
+                    # Only join inside CUDA graph capture if `fg_stream` was actually
+                    # enlisted into this capture (e.g., HC K1-fused gate skips `_side_gate`).
+                    fg_stream = self.front_gate_stream(num_tokens)
+                    if fg_stream is not None:
+                        if torch.cuda.is_current_stream_capturing():
+                            with torch.cuda.stream(fg_stream):
+                                fg_capturing = torch.cuda.is_current_stream_capturing()
+                            if fg_capturing:
+                                torch.cuda.current_stream().wait_stream(fg_stream)
+                        else:
+                            torch.cuda.current_stream().wait_stream(fg_stream)
+                return mixed_qkv, z, b, a
+
+        from sglang.srt.layers.quantization import sm120_green_ctx as _gctx
+
+        gctx_streams = (
+            _gctx.get_green_ctx_streams(dev)
+            if (_gctx.is_enabled() and self._direct_use_alt(num_tokens))
+            else None
+        )
+        if gctx_streams is not None:
+            s_small, s_main = gctx_streams
+            current_stream = torch.cuda.current_stream()
+            s_main.wait_stream(current_stream)
+            s_small.wait_stream(current_stream)
+            with torch.cuda.stream(s_main):
+                written = _run_qkvz()
+            with torch.cuda.stream(s_small):
+                _run_ba()
+            current_stream.wait_stream(s_main)
+            current_stream.wait_stream(s_small)
+        elif self._direct_use_alt(num_tokens) and _GDN_FRONT_OVERLAP:
             # Measured: b/a's 3 CTAs on the alt stream start ~26 us late, behind the
             # qkvz wave; on the main stream their PDL launch goes first.
             current_stream = torch.cuda.current_stream()

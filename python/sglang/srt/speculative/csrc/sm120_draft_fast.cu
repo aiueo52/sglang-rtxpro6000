@@ -956,7 +956,7 @@ static inline int get_sm_count_cached() {
 }
 
 template <int H, int HC, int ROWS_PER_CTA, bool W_IS_FP8, bool TOK_IS_I64>
-__global__ void __launch_bounds__(128, 3) mtp_entry_norm_fc_m1_kernel(
+__global__ void __launch_bounds__(128, (ROWS_PER_CTA >= 4 && W_IS_FP8 ? 2 : 3)) mtp_entry_norm_fc_m1_kernel(
     __nv_bfloat16 const* __restrict__ x_raw,
     __nv_bfloat16 const* __restrict__ norm_w,
     void const* __restrict__ w_fc,

@@ -435,16 +435,25 @@ def prealloc(device) -> None:
         os.environ.get(k, "0") not in ("", "0", "false", "False")
         for k in (
             "SGLANG_SM120_HC_MIX2_CUDA",
+            "SGLANG_SM120_HC_FUSED_K1K2",
             "SGLANG_SM120_ROUTER_SOFTMAX_CUDA",
+            "SGLANG_SM120_FUSED_ROUTER",
             "SGLANG_SM120_SHARED_EXPERT_CUDA",
+            "SGLANG_SM120_SE_LOWBIT",
             "SGLANG_SM120_GDN_BA_CUDA",
+            "SGLANG_SM120_GDN_QKVZ_BA_FUSED",
             "SGLANG_SM120_NVFP4_OUTPROJ_V3",
+            "SGLANG_SM120_NVFP4_OUTPROJ_V4",
         )
-    ):
+    ) or os.environ.get("HB_1K_HC_MODE", "") == "k1_nvfp4_k2_mxfp6":
         from sglang.srt.layers.quantization import sm120_decode_kernels as _dk
 
         _dk.prealloc_all(device)
         _dk._load_lib()
+    if os.environ.get("SGLANG_SM120_GREEN_CTX", "0") not in ("", "0", "false", "False"):
+        from sglang.srt.layers.quantization import sm120_green_ctx as _gctx
+
+        _gctx.preinit(device)
 
 
 _NUM_SMS = None

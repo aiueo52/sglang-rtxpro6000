@@ -337,11 +337,13 @@ def install() -> None:
         x_sf = dispatch_output.hidden_states_scale
         capturing = x.is_cuda and torch.cuda.is_current_stream_capturing()
 
-        # Always pre-load extension & <1MB workspace on first non-capturing FP4 MoE call
+        # Always pre-load extension & workspace on first non-capturing FP4 MoE call
         # (even if that call is a large prefill M > MAX_M) so CUDA graph capture is always warm.
         if x.is_cuda and not capturing:
-            sm120_lowm_moe._load_ext()
+            ext_warm = sm120_lowm_moe._load_ext()
             sm120_lowm_moe._get_workspace(x.device)
+            if sm120_lowm_moe._PERSISTENT_ENABLED and ext_warm is not None:
+                sm120_lowm_moe._get_persistent_ctas(x.device, ext_warm)
 
         m = int(x.shape[0])
         if (
@@ -478,6 +480,8 @@ def install() -> None:
         f"[hb-sm120-lowm-moe] installed runtime hook v2 (lowm={int(lowm_enabled)} "
         f"max_m={sm120_lowm_moe._MAX_M} variant={sm120_lowm_moe._VARIANT} "
         f"out_mode={sm120_lowm_moe._OUT_MODE} det={int(sm120_lowm_moe._DET_OUT)} "
+        f"persistent={int(sm120_lowm_moe._PERSISTENT_ENABLED)}(max_m={sm120_lowm_moe._PERSISTENT_MAX_M}) "
+        f"v3={int(sm120_lowm_moe._V3_ENABLED)}(min_m={sm120_lowm_moe._V3_MIN_M},var={sm120_lowm_moe._V3_VARIANT}) "
         f"tier_opt={int(tier_opt_enabled)} tier_backend={tier_backend} "
         f"tier_lowm_max_m={tier_lowm_max_m} tier_loea={int(tier_loea_enabled)})",
         flush=True,

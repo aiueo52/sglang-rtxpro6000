@@ -36,6 +36,9 @@ _WS_COUNTERS = 2048
 _WS_CACHE: dict = {}
 _ROUTER_WS_CACHE: dict = {}
 _HC_TACT_CACHE: dict = {}
+_HC_BARRIER_CACHE: dict = {}
+_HC_FUSED_WS_CACHE: dict = {}
+_SE_WS_CACHE: dict = {}
 
 
 def _find_nvcc() -> Optional[str]:
@@ -227,6 +230,99 @@ def _load_lib():
         ]
         lib.hb_sm120_nvfp4_outproj_v3.restype = i32
 
+        lib.hb_sm120_hc_k2_up_mxfp6_perm.argtypes = [
+            u64, u64, u64, u64, u64, u64,
+            i32, i32, i32, i32, f32,
+            i32, i32, i32, u64,
+        ]
+        lib.hb_sm120_hc_k2_up_mxfp6_perm.restype = i32
+
+        lib.hb_sm120_hc_k1_k2_fused_mxfp6.argtypes = [
+            u64, u64, u64, u64, u64, u64, u64,
+            u64, u64,
+            u64, u64, u64, u64, u64,
+            i32, i32, i32, i32, f32,
+            i32, u64,
+        ]
+        lib.hb_sm120_hc_k1_k2_fused_mxfp6.restype = i32
+
+        lib.hb_sm120_hc_k1_k2_fused_fp8.argtypes = [
+            u64, u64, u64, u64, u64, u64,
+            u64, u64,
+            u64, u64, u64, u64, u64,
+            i32, i32, i32, i32, f32,
+            i32, u64,
+        ]
+        lib.hb_sm120_hc_k1_k2_fused_fp8.restype = i32
+
+        lib.hb_sm120_hc_k1_k2_fused_nvfp4.argtypes = [
+            u64, u64, u64, u64, u64, u64, u64,
+            u64, u64,
+            u64, u64, u64, u64, u64,
+            i32, i32, i32, i32, f32,
+            i32, u64,
+        ]
+        lib.hb_sm120_hc_k1_k2_fused_nvfp4.restype = i32
+
+        lib.hb_sm120_se_fused_nvfp4.argtypes = [
+            u64, u64, u64, u64, u64, u64, u64, u64,
+            u64, u64, u64, u64, u64, u64,
+            i32, i32, i32, i32, i32, u64,
+        ]
+        lib.hb_sm120_se_fused_nvfp4.restype = i32
+
+        lib.hb_sm120_nvfp4_outproj_v4.argtypes = [
+            u64, u64, u64, u64, u64, u64, u64,
+            i32, i32, i32,
+            i64, i64, i64, i64,
+            i32, i32, i32, u64,
+        ]
+        lib.hb_sm120_nvfp4_outproj_v4.restype = i32
+
+        lib.hb_sm120_hc_k2_up_nvfp4_perm.argtypes = [
+            u64, u64, u64, u64, u64, u64,
+            i32, i32, i32, i32, f32,
+            i32, i32, i32, u64,
+        ]
+        lib.hb_sm120_hc_k2_up_nvfp4_perm.restype = i32
+
+        lib.hb_sm120_shared_gate_up_mxfp6_silu_sgate.argtypes = [
+            u64, u64, u64, u64, u64, u64, u64,
+            i32, i32, i32, i32, u64,
+        ]
+        lib.hb_sm120_shared_gate_up_mxfp6_silu_sgate.restype = i32
+
+        lib.hb_sm120_mxfp6_gemv_bf16.argtypes = [
+            u64, u64, u64, u64, u64, u64,
+            i32, i32, i32,
+            i64, i64, i64, i32,
+            i32, i32, u64,
+        ]
+        lib.hb_sm120_mxfp6_gemv_bf16.restype = i32
+
+        lib.hb_sm120_shared_gate_up_nvfp4_silu_sgate.argtypes = [
+            u64, u64, u64, u64, u64, u64, u64,
+            i32, i32, i32, i32, i32, u64,
+        ]
+        lib.hb_sm120_shared_gate_up_nvfp4_silu_sgate.restype = i32
+
+        lib.hb_sm120_nvfp4_gemv_k64_bf16.argtypes = [
+            u64, u64, u64, u64, u64,
+            i32, i32, i32,
+            i64, i64, i64, i64,
+            i32, i32, i32, u64,
+        ]
+        lib.hb_sm120_nvfp4_gemv_k64_bf16.restype = i32
+
+        lib.hb_sm120_nvfp4_qkvz_ba_fused.argtypes = [
+            u64, u64, u64, u64, u64,
+            u64, u64, u64, u64,
+            i32, i32, i32, i32, i32, i32,
+            i64, i64, i64, i64, i64, i64, i64,
+            i32, i32, i32, u64,
+        ]
+        lib.hb_sm120_nvfp4_qkvz_ba_fused.restype = i32
+
         _LIB = lib
         if not _LOGGED_ACTIVE:
             _LOGGED_ACTIVE = True
@@ -284,10 +380,55 @@ def _get_hc_tact(device: torch.device, max_m: int = 64, lowrank: int = 320) -> t
     return buf
 
 
+def _get_hc_barrier(device: torch.device, slot: Optional[int] = None) -> torch.Tensor:
+    if slot is None:
+        slot = _current_slot()
+    key = (device, slot)
+    buf = _HC_BARRIER_CACHE.get(key)
+    if buf is None:
+        buf = torch.zeros((16,), dtype=torch.int32, device=device)
+        _HC_BARRIER_CACHE[key] = buf
+    return buf
+
+
+def _get_hc_fused_ws(device: torch.device, slot: Optional[int] = None) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if slot is None:
+        slot = _current_slot()
+    key = (device, slot)
+    ws = _HC_FUSED_WS_CACHE.get(key)
+    if ws is None:
+        ws = (
+            torch.empty((40 * 4 * 16 * 8,), dtype=torch.float32, device=device),  # K1 split-K=4 partials
+            torch.zeros((128,), dtype=torch.int32, device=device),                # K1 counters
+            torch.zeros((16,), dtype=torch.int32, device=device),                 # 160-CTA barrier
+        )
+        _HC_FUSED_WS_CACHE[key] = ws
+    return ws
+
+
+def _get_se_ws(device: torch.device, slot: Optional[int] = None) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    if slot is None:
+        slot = _current_slot()
+    key = (device, slot)
+    ws = _SE_WS_CACHE.get(key)
+    if ws is None:
+        ws = (
+            torch.empty((16, 640), dtype=torch.bfloat16, device=device),       # mid_ptr
+            torch.empty((80 * 4 * 16 * 8,), dtype=torch.float32, device=device),  # ws_ptr
+            torch.zeros((128,), dtype=torch.int32, device=device),             # cnt_ptr
+            torch.zeros((16,), dtype=torch.int32, device=device),              # bar_ptr
+        )
+        _SE_WS_CACHE[key] = ws
+    return ws
+
+
 def prealloc_all(device: torch.device) -> None:
     for s in (0, 1):
         _get_ws(device, s)
         _get_router_ws(device, s)
+        _get_hc_barrier(device, s)
+        _get_hc_fused_ws(device, s)
+        _get_se_ws(device, s)
     _get_hc_tact(device, 64, 320)
 
 
@@ -826,3 +967,498 @@ def sm120_nvfp4_outproj_v3(
     if err != 0:
         raise RuntimeError(f"hb_sm120_nvfp4_outproj_v3 failed: err={err}")
     return y
+
+
+def sm120_hc_k2_mxfp6_perm(
+    normed: torch.Tensor,
+    wq4: torch.Tensor,
+    wq2: torch.Tensor,
+    sf: torch.Tensor,
+    t_in: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    hs: int = 2560,
+    inv_hc: float = 0.25,
+    warps_per_cta: int = 4,
+    t_raw_f32: Optional[bool] = None,
+    use_pdl: Optional[bool] = None,
+) -> Optional[torch.Tensor]:
+    lib = _load_lib()
+    if lib is None:
+        return None
+    M, K = normed.shape
+    lowrank = t_in.shape[1]
+    raw_flag = (t_in.dtype == torch.float32) if t_raw_f32 is None else bool(t_raw_f32)
+    pdl = int(PDL if use_pdl is None else use_pdl)
+    stream = int(torch.cuda.current_stream(normed.device).cuda_stream)
+    err = lib.hb_sm120_hc_k2_up_mxfp6_perm(
+        normed.data_ptr(), wq4.data_ptr(), wq2.data_ptr(), sf.data_ptr(),
+        t_in.data_ptr(), out.data_ptr(),
+        M, K, hs, lowrank, float(inv_hc), int(warps_per_cta), int(raw_flag), pdl, stream,
+    )
+    if err != 0:
+        raise RuntimeError(f"hb_sm120_hc_k2_up_mxfp6_perm failed: err={err}")
+    return out
+
+
+def sm120_hc_k1_k2_fused_mxfp6(
+    normed: torch.Tensor,
+    wd_q: torch.Tensor,
+    wd_bs: torch.Tensor,
+    wd_gs: torch.Tensor,
+    wu_q4: torch.Tensor,
+    wu_q2: torch.Tensor,
+    wu_sf: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    inject_w: Optional[torch.Tensor] = None,
+    gate_partials: Optional[torch.Tensor] = None,
+    hs: int = 2560,
+    inv_hc: float = 0.25,
+    use_pdl: Optional[bool] = None,
+) -> Optional[torch.Tensor]:
+    lib = _load_lib()
+    if lib is None:
+        return None
+    M, K = normed.shape
+    lowrank = wd_q.shape[0]
+    if M < 1 or M > 16 or K != 10240 or hs != 2560 or lowrank != 320:
+        return None
+    t_act = _get_hc_tact(normed.device, M, lowrank)[:M]
+    ws, cnt, bar = _get_hc_fused_ws(normed.device)
+    pdl = int(PDL if use_pdl is None else use_pdl)
+    stream = int(torch.cuda.current_stream(normed.device).cuda_stream)
+    inj_ptr = inject_w.data_ptr() if (inject_w is not None and gate_partials is not None) else 0
+    gp_ptr = gate_partials.data_ptr() if (inject_w is not None and gate_partials is not None) else 0
+    err = lib.hb_sm120_hc_k1_k2_fused_mxfp6(
+        normed.data_ptr(),
+        wd_q.data_ptr(), wd_bs.data_ptr(), wd_gs.data_ptr(),
+        wu_q4.data_ptr(), wu_q2.data_ptr(), wu_sf.data_ptr(),
+        inj_ptr, gp_ptr,
+        t_act.data_ptr(), ws.data_ptr(), cnt.data_ptr(), bar.data_ptr(),
+        out.data_ptr(),
+        M, K, hs, lowrank, float(inv_hc), pdl, stream,
+    )
+    if err != 0:
+        raise RuntimeError(f"hb_sm120_hc_k1_k2_fused_mxfp6 failed: err={err}")
+    return out
+
+
+def sm120_hc_k1_k2_fused_fp8(
+    normed: torch.Tensor,
+    wd_q: torch.Tensor,
+    wd_bs: torch.Tensor,
+    wd_gs: torch.Tensor,
+    wu_fp8: torch.Tensor,
+    su_fp8: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    inject_w: Optional[torch.Tensor] = None,
+    gate_partials: Optional[torch.Tensor] = None,
+    hs: int = 2560,
+    inv_hc: float = 0.25,
+    use_pdl: Optional[bool] = None,
+) -> Optional[torch.Tensor]:
+    lib = _load_lib()
+    if lib is None:
+        return None
+    M, K = normed.shape
+    lowrank = wd_q.shape[0]
+    if M < 1 or M > 16 or K != 10240 or hs != 2560 or lowrank != 320:
+        return None
+    t_act = _get_hc_tact(normed.device, M, lowrank)[:M]
+    ws, cnt, bar = _get_hc_fused_ws(normed.device)
+    pdl = int(PDL if use_pdl is None else use_pdl)
+    stream = int(torch.cuda.current_stream(normed.device).cuda_stream)
+    inj_ptr = inject_w.data_ptr() if (inject_w is not None and gate_partials is not None) else 0
+    gp_ptr = gate_partials.data_ptr() if (inject_w is not None and gate_partials is not None) else 0
+    err = lib.hb_sm120_hc_k1_k2_fused_fp8(
+        normed.data_ptr(),
+        wd_q.data_ptr(), wd_bs.data_ptr(), wd_gs.data_ptr(),
+        wu_fp8.data_ptr(), su_fp8.data_ptr(),
+        inj_ptr, gp_ptr,
+        t_act.data_ptr(), ws.data_ptr(), cnt.data_ptr(), bar.data_ptr(),
+        out.data_ptr(),
+        M, K, hs, lowrank, float(inv_hc), pdl, stream,
+    )
+    if err != 0:
+        raise RuntimeError(f"hb_sm120_hc_k1_k2_fused_fp8 failed: err={err}")
+    return out
+
+
+def sm120_hc_k1_k2_fused_nvfp4(
+    normed: torch.Tensor,
+    wd_q: torch.Tensor,
+    wd_bs: torch.Tensor,
+    wd_gs: torch.Tensor,
+    wu_q: torch.Tensor,
+    wu_bs: torch.Tensor,
+    wu_gs: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    inject_w: Optional[torch.Tensor] = None,
+    gate_partials: Optional[torch.Tensor] = None,
+    hs: int = 2560,
+    inv_hc: float = 0.25,
+    use_pdl: Optional[bool] = None,
+) -> Optional[torch.Tensor]:
+    lib = _load_lib()
+    if lib is None:
+        return None
+    M, K = normed.shape
+    lowrank = wd_q.shape[0]
+    if M < 1 or M > 16 or K != 10240 or hs != 2560 or lowrank != 320:
+        return None
+    t_act = _get_hc_tact(normed.device, M, lowrank)[:M]
+    ws, cnt, bar = _get_hc_fused_ws(normed.device)
+    pdl = int(PDL if use_pdl is None else use_pdl)
+    stream = int(torch.cuda.current_stream(normed.device).cuda_stream)
+    inj_ptr = inject_w.data_ptr() if (inject_w is not None and gate_partials is not None) else 0
+    gp_ptr = gate_partials.data_ptr() if (inject_w is not None and gate_partials is not None) else 0
+    err = lib.hb_sm120_hc_k1_k2_fused_nvfp4(
+        normed.data_ptr(),
+        wd_q.data_ptr(), wd_bs.data_ptr(), wd_gs.data_ptr(),
+        wu_q.data_ptr(), wu_bs.data_ptr(), wu_gs.data_ptr(),
+        inj_ptr, gp_ptr,
+        t_act.data_ptr(), ws.data_ptr(), cnt.data_ptr(), bar.data_ptr(),
+        out.data_ptr(),
+        M, K, hs, lowrank, float(inv_hc), pdl, stream,
+    )
+    if err != 0:
+        raise RuntimeError(f"hb_sm120_hc_k1_k2_fused_nvfp4 failed: err={err}")
+    return out
+
+
+def sm120_se_fused_nvfp4(
+    x: torch.Tensor,
+    gu_wq: torch.Tensor,
+    gu_bs: torch.Tensor,
+    gu_gs: torch.Tensor,
+    dn_wq: torch.Tensor,
+    dn_bs: torch.Tensor,
+    dn_gs: torch.Tensor,
+    *,
+    sgate_w: Optional[torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
+    sgate_out: Optional[torch.Tensor] = None,
+    use_pdl: Optional[bool] = None,
+) -> Optional[Tuple[torch.Tensor, Optional[torch.Tensor]]]:
+    lib = _load_lib()
+    if lib is None:
+        return None
+    M, K = x.shape
+    I = gu_wq.shape[0] // 2
+    if M < 1 or M > 16 or I != 640 or K != 2560:
+        return None
+    if out is None:
+        out = torch.empty((M, K), dtype=torch.bfloat16, device=x.device)
+    if sgate_w is not None and sgate_out is None:
+        sgate_out = torch.empty((M,), dtype=torch.float32, device=x.device)
+    g_gu = gu_gs.reshape(-1)
+    if g_gu.dtype != torch.float32 or not g_gu.is_contiguous():
+        g_gu = g_gu.contiguous().float()
+    g_dn = dn_gs.reshape(-1)
+    if g_dn.dtype != torch.float32 or not g_dn.is_contiguous():
+        g_dn = g_dn.contiguous().float()
+    mid, ws, cnt, bar = _get_se_ws(x.device)
+    pdl = int(PDL if use_pdl is None else use_pdl)
+    stream = int(torch.cuda.current_stream(x.device).cuda_stream)
+    err = lib.hb_sm120_se_fused_nvfp4(
+        x.data_ptr(),
+        gu_wq.data_ptr(), gu_bs.data_ptr(), g_gu.data_ptr(),
+        dn_wq.data_ptr(), dn_bs.data_ptr(), g_dn.data_ptr(),
+        sgate_w.data_ptr() if sgate_w is not None else 0,
+        mid.data_ptr(), ws.data_ptr(), cnt.data_ptr(), bar.data_ptr(),
+        out.data_ptr(),
+        sgate_out.data_ptr() if sgate_out is not None else 0,
+        M, I, K, int(g_gu.numel() > 1), pdl, stream,
+    )
+    if err != 0:
+        raise RuntimeError(f"hb_sm120_se_fused_nvfp4 failed: err={err}")
+    return out, sgate_out
+
+
+def sm120_nvfp4_outproj_v4(
+    x: torch.Tensor,
+    wq: torch.Tensor,
+    bs: torch.Tensor,
+    gscale: torch.Tensor,
+    *,
+    out: Optional[torch.Tensor] = None,
+    split_k: int = 2,
+    use_pdl: Optional[bool] = None,
+) -> Optional[torch.Tensor]:
+    lib = _load_lib()
+    if lib is None:
+        return None
+    M, K = x.shape
+    N = wq.shape[0]
+    if (
+        M < 1 or M > 16
+        or K != 6144
+        or (N & 7) != 0
+        or x.dtype != torch.bfloat16
+        or x.stride(1) != 1
+        or wq.stride(1) != 1
+        or bs.stride(1) != 1
+    ):
+        return None
+    y = out if out is not None else torch.empty((M, N), dtype=torch.bfloat16, device=x.device)
+    if y.stride(1) != 1:
+        return None
+    g = gscale.reshape(-1)
+    if g.dtype != torch.float32 or not g.is_contiguous():
+        g = g.contiguous().float()
+    ws, cnt = _get_ws(x.device)
+    pdl = int(PDL if use_pdl is None else use_pdl)
+    stream = int(torch.cuda.current_stream(x.device).cuda_stream)
+    err = lib.hb_sm120_nvfp4_outproj_v4(
+        x.data_ptr(), wq.data_ptr(), bs.data_ptr(), g.data_ptr(),
+        ws.data_ptr(), cnt.data_ptr(), y.data_ptr(),
+        M, N, K,
+        x.stride(0), wq.stride(0), bs.stride(0), y.stride(0),
+        int(g.numel() > 1), int(split_k), pdl, stream,
+    )
+    if err != 0:
+        raise RuntimeError(f"hb_sm120_nvfp4_outproj_v4 failed: err={err}")
+    return y
+
+
+def sm120_hc_k2_nvfp4_perm(
+    normed: torch.Tensor,
+    wq: torch.Tensor,
+    bs: torch.Tensor,
+    gs: torch.Tensor,
+    t_in: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    hs: int = 2560,
+    inv_hc: float = 0.25,
+    warps_per_cta: int = 4,
+    t_raw_f32: Optional[bool] = None,
+    use_pdl: Optional[bool] = None,
+) -> Optional[torch.Tensor]:
+    lib = _load_lib()
+    if lib is None:
+        return None
+    M, K = normed.shape
+    lowrank = t_in.shape[1]
+    raw_flag = (t_in.dtype == torch.float32) if t_raw_f32 is None else bool(t_raw_f32)
+    pdl = int(PDL if use_pdl is None else use_pdl)
+    stream = int(torch.cuda.current_stream(normed.device).cuda_stream)
+    err = lib.hb_sm120_hc_k2_up_nvfp4_perm(
+        normed.data_ptr(), wq.data_ptr(), bs.data_ptr(), gs.data_ptr(),
+        t_in.data_ptr(), out.data_ptr(),
+        M, K, hs, lowrank, float(inv_hc), int(warps_per_cta), int(raw_flag), pdl, stream,
+    )
+    if err != 0:
+        raise RuntimeError(f"hb_sm120_hc_k2_up_nvfp4_perm failed: err={err}")
+    return out
+
+
+def sm120_shared_gate_up_mxfp6_silu_sgate(
+    x: torch.Tensor,
+    wq4: torch.Tensor,
+    wq2: torch.Tensor,
+    sf: torch.Tensor,
+    *,
+    sgate_w: Optional[torch.Tensor] = None,
+    mid_out: Optional[torch.Tensor] = None,
+    sgate_out: Optional[torch.Tensor] = None,
+    use_pdl: Optional[bool] = None,
+) -> Optional[Tuple[torch.Tensor, Optional[torch.Tensor]]]:
+    lib = _load_lib()
+    if lib is None:
+        return None
+    M, K = x.shape
+    I = wq4.shape[0] // 2
+    if M < 1 or M > 32 or (I & 7) != 0 or (K & 63) != 0:
+        return None
+    if mid_out is None:
+        mid_out = torch.empty((M, I), dtype=torch.bfloat16, device=x.device)
+    if sgate_w is not None and sgate_out is None:
+        sgate_out = torch.empty((M,), dtype=torch.float32, device=x.device)
+    pdl = int(PDL if use_pdl is None else use_pdl)
+    stream = int(torch.cuda.current_stream(x.device).cuda_stream)
+    err = lib.hb_sm120_shared_gate_up_mxfp6_silu_sgate(
+        x.data_ptr(), wq4.data_ptr(), wq2.data_ptr(), sf.data_ptr(),
+        sgate_w.data_ptr() if sgate_w is not None else 0,
+        mid_out.data_ptr(),
+        sgate_out.data_ptr() if sgate_out is not None else 0,
+        M, I, K, pdl, stream,
+    )
+    if err != 0:
+        raise RuntimeError(f"hb_sm120_shared_gate_up_mxfp6_silu_sgate failed: err={err}")
+    return mid_out, sgate_out
+
+
+def sm120_mxfp6_gemv(
+    x: torch.Tensor,
+    wq4: torch.Tensor,
+    wq2: torch.Tensor,
+    sf: torch.Tensor,
+    *,
+    out: Optional[torch.Tensor] = None,
+    out2: Optional[torch.Tensor] = None,
+    split_n: int = 0,
+    warps_k: int = 5,
+    use_pdl: Optional[bool] = None,
+) -> Optional[torch.Tensor | Tuple[torch.Tensor, torch.Tensor]]:
+    lib = _load_lib()
+    if lib is None:
+        return None
+    M, K = x.shape
+    N = wq4.shape[0]
+    if M < 1 or M > 32 or (N & 15) != 0 or (K & 63) != 0:
+        return None
+    if out2 is None:
+        y = out if out is not None else torch.empty((M, N), dtype=torch.bfloat16, device=x.device)
+        y2 = y
+        split_n = 0
+    else:
+        y = out if out is not None else torch.empty((M, split_n), dtype=torch.bfloat16, device=x.device)
+        y2 = out2
+    pdl = int(PDL if use_pdl is None else use_pdl)
+    stream = int(torch.cuda.current_stream(x.device).cuda_stream)
+    err = lib.hb_sm120_mxfp6_gemv_bf16(
+        x.data_ptr(), wq4.data_ptr(), wq2.data_ptr(), sf.data_ptr(),
+        y.data_ptr(), y2.data_ptr(),
+        M, N, K,
+        x.stride(0), y.stride(0), y2.stride(0), int(split_n),
+        int(warps_k), pdl, stream,
+    )
+    if err != 0:
+        raise RuntimeError(f"hb_sm120_mxfp6_gemv_bf16 failed: err={err}")
+    return y if out2 is None else (y, y2)
+
+
+def sm120_shared_gate_up_nvfp4_silu_sgate(
+    x: torch.Tensor,
+    wq: torch.Tensor,
+    bs: torch.Tensor,
+    gs: torch.Tensor,
+    *,
+    sgate_w: Optional[torch.Tensor] = None,
+    mid_out: Optional[torch.Tensor] = None,
+    sgate_out: Optional[torch.Tensor] = None,
+    use_pdl: Optional[bool] = None,
+) -> Optional[Tuple[torch.Tensor, Optional[torch.Tensor]]]:
+    lib = _load_lib()
+    if lib is None:
+        return None
+    M, K = x.shape
+    I = wq.shape[0] // 2
+    if M < 1 or M > 32 or (I & 7) != 0 or K != 2560:
+        return None
+    if mid_out is None:
+        mid_out = torch.empty((M, I), dtype=torch.bfloat16, device=x.device)
+    if sgate_w is not None and sgate_out is None:
+        sgate_out = torch.empty((M,), dtype=torch.float32, device=x.device)
+    g = gs.reshape(-1)
+    if g.dtype != torch.float32 or not g.is_contiguous():
+        g = g.contiguous().float()
+    pdl = int(PDL if use_pdl is None else use_pdl)
+    stream = int(torch.cuda.current_stream(x.device).cuda_stream)
+    err = lib.hb_sm120_shared_gate_up_nvfp4_silu_sgate(
+        x.data_ptr(), wq.data_ptr(), bs.data_ptr(), g.data_ptr(),
+        sgate_w.data_ptr() if sgate_w is not None else 0,
+        mid_out.data_ptr(),
+        sgate_out.data_ptr() if sgate_out is not None else 0,
+        M, I, K, int(g.numel() > 1), pdl, stream,
+    )
+    if err != 0:
+        raise RuntimeError(f"hb_sm120_shared_gate_up_nvfp4_silu_sgate failed: err={err}")
+    return mid_out, sgate_out
+
+
+def sm120_nvfp4_gemv_k64(
+    x: torch.Tensor,
+    wq: torch.Tensor,
+    bs: torch.Tensor,
+    gs: torch.Tensor,
+    *,
+    out: Optional[torch.Tensor] = None,
+    warps_k: int = 5,
+    use_pdl: Optional[bool] = None,
+) -> Optional[torch.Tensor]:
+    lib = _load_lib()
+    if lib is None:
+        return None
+    M, K = x.shape
+    N = wq.shape[0]
+    if M < 1 or M > 32 or (N & 15) != 0 or (K & 63) != 0:
+        return None
+    y = out if out is not None else torch.empty((M, N), dtype=torch.bfloat16, device=x.device)
+    g = gs.reshape(-1)
+    if g.dtype != torch.float32 or not g.is_contiguous():
+        g = g.contiguous().float()
+    pdl = int(PDL if use_pdl is None else use_pdl)
+    stream = int(torch.cuda.current_stream(x.device).cuda_stream)
+    err = lib.hb_sm120_nvfp4_gemv_k64_bf16(
+        x.data_ptr(), wq.data_ptr(), bs.data_ptr(), g.data_ptr(), y.data_ptr(),
+        M, N, K,
+        x.stride(0), wq.stride(0), bs.stride(0), y.stride(0),
+        int(g.numel() > 1), int(warps_k), pdl, stream,
+    )
+    if err != 0:
+        raise RuntimeError(f"hb_sm120_nvfp4_gemv_k64_bf16 failed: err={err}")
+    return y
+
+
+def sm120_nvfp4_qkvz_ba_fused(
+    x: torch.Tensor,
+    qkvz_wq: torch.Tensor,
+    qkvz_bs: torch.Tensor,
+    qkvz_gs: torch.Tensor,
+    ba_w: torch.Tensor,
+    out_qkv: torch.Tensor,
+    out_z: torch.Tensor,
+    out_b: torch.Tensor,
+    out_a: torch.Tensor,
+    *,
+    split_qkv: int,
+    split_ba: int,
+    variant: int = 0,
+    use_pdl: Optional[bool] = None,
+) -> bool:
+    lib = _load_lib()
+    if lib is None:
+        return False
+    M, K = x.shape
+    N_qkvz = qkvz_wq.shape[0]
+    N_ba = ba_w.shape[0]
+    if (
+        M < 1 or M > 16
+        or K != 2560
+        or (N_qkvz & 63) != 0
+        or (N_ba & 7) != 0
+        or x.dtype != torch.bfloat16
+        or x.stride(1) != 1
+        or qkvz_wq.stride(1) != 1
+        or qkvz_bs.stride(1) != 1
+        or ba_w.dtype != torch.bfloat16
+        or not ba_w.is_contiguous()
+        or out_qkv.stride(1) != 1
+        or out_z.stride(1) != 1
+        or out_b.stride(1) != 1
+        or out_a.stride(1) != 1
+    ):
+        return False
+    g = qkvz_gs.reshape(-1)
+    if g.dtype != torch.float32 or not g.is_contiguous():
+        g = g.contiguous().float()
+    pdl = int(PDL if use_pdl is None else use_pdl)
+    stream = int(torch.cuda.current_stream(x.device).cuda_stream)
+    err = lib.hb_sm120_nvfp4_qkvz_ba_fused(
+        x.data_ptr(),
+        qkvz_wq.data_ptr(), qkvz_bs.data_ptr(), g.data_ptr(),
+        ba_w.data_ptr(),
+        out_qkv.data_ptr(), out_z.data_ptr(), out_b.data_ptr(), out_a.data_ptr(),
+        M, N_qkvz, int(split_qkv), N_ba, int(split_ba), K,
+        x.stride(0), qkvz_wq.stride(0), qkvz_bs.stride(0),
+        out_qkv.stride(0), out_z.stride(0), out_b.stride(0), out_a.stride(0),
+        int(g.numel() > 1), int(variant), pdl, stream,
+    )
+    if err != 0:
+        raise RuntimeError(f"hb_sm120_nvfp4_qkvz_ba_fused failed: err={err}")
+    return True

@@ -472,8 +472,11 @@ NVFP4_EXTEND_OPT = _env_flag("SGLANG_NVFP4_EXTEND_OPT", "0")
 NVFP4_V4_TILES = _env_flag("SGLANG_NVFP4_GEMV_V4_TILES", "0")
 NVFP4_OUTPROJ_V3_CUDA = _env_flag("SGLANG_SM120_NVFP4_OUTPROJ_V3", "0")
 NVFP4_OUTPROJ_V3_MAX_M = int(os.environ.get("SGLANG_SM120_NVFP4_OUTPROJ_V3_MAX_M", "8"))
+NVFP4_OUTPROJ_V4_SPLIT_K = int(os.environ.get("SGLANG_SM120_NVFP4_OUTPROJ_V4", "0") or "0")
+NVFP4_OUTPROJ_V4_MAX_M = int(os.environ.get("SGLANG_SM120_NVFP4_OUTPROJ_V4_MAX_M", "16") or "16")
 _LOGGED_NVFP4_V4 = False
 _LOGGED_NVFP4_OUTPROJ_V3 = False
+_LOGGED_NVFP4_OUTPROJ_V4 = False
 
 _TUNED_PTX_V4: dict = {
     # 1-wave 128x1x1 / 104x1x1 avoids choking dual-stream alt_stream (in_proj_ba / hc_combine_gate)
@@ -686,6 +689,36 @@ def w4a16_nvfp4_gemv(
             raise ValueError(f"nvfp4 gemv split_n must be in (0, {N}); got {split_n}")
         y = _out_or_new(out, M, split_n, x.device)
         y2 = _out_or_new(out2, M, N - split_n, x.device)
+
+    if (
+        NVFP4_OUTPROJ_V4_SPLIT_K in (1, 2)
+        and out2 is None
+        and split_n == 0
+        and 1 <= M <= NVFP4_OUTPROJ_V4_MAX_M
+        and N == 2560
+        and K == 6144
+        and x.dtype == torch.bfloat16
+        and x.stride(1) == 1
+        and wq.stride(1) == 1
+        and bs.stride(1) == 1
+    ):
+        from sglang.srt.layers.quantization import sm120_decode_kernels as _dk
+
+        y_v4 = _dk.sm120_nvfp4_outproj_v4(
+            x, wq, bs, gscale, out=out, split_k=NVFP4_OUTPROJ_V4_SPLIT_K
+        )
+        if y_v4 is not None:
+            global _LOGGED_NVFP4_OUTPROJ_V4
+            if not _LOGGED_NVFP4_OUTPROJ_V4 and not torch.cuda.is_current_stream_capturing():
+                _LOGGED_NVFP4_OUTPROJ_V4 = True
+                import logging
+
+                logging.getLogger(__name__).info(
+                    "[hb-v5-4ms] SM120 CUDA NVFP4 out_proj V4 active (2560x6144, split_k=%d, M<=%d)",
+                    NVFP4_OUTPROJ_V4_SPLIT_K,
+                    NVFP4_OUTPROJ_V4_MAX_M,
+                )
+            return y_v4
 
     if (
         NVFP4_OUTPROJ_V3_CUDA

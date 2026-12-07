@@ -144,9 +144,15 @@ _SHARED_GATEUP_FUSED = os.environ.get("SGLANG_SHARED_GATEUP_FUSED", "0") == "1"
 _SKIP_MOE_SHARED_CLONE = os.environ.get("SGLANG_SKIP_MOE_SHARED_CLONE", "1") == "1"
 _LOGGED_SKIP_SHARED_CLONE = False
 _SM120_ROUTER_SOFTMAX_CUDA = os.environ.get("SGLANG_SM120_ROUTER_SOFTMAX_CUDA", "0") == "1"
+_SM120_FUSED_ROUTER = os.environ.get("SGLANG_SM120_FUSED_ROUTER", "0") == "1"
 _LOGGED_SM120_ROUTER = False
+_LOGGED_SM120_FUSED_ROUTER = False
 _SM120_SHARED_EXPERT_CUDA = os.environ.get("SGLANG_SM120_SHARED_EXPERT_CUDA", "0") == "1"
+_SM120_SE_LOWBIT = os.environ.get("SGLANG_SM120_SE_LOWBIT", "").strip().lower()
+if _SM120_SE_LOWBIT not in ("mxfp6", "nvfp4", "nvfp4_1k"):
+    _SM120_SE_LOWBIT = ""
 _LOGGED_SM120_SHARED = False
+_LOGGED_SM120_SE_LOWBIT = False
 _SHARED_GATEUP_FUSED_MAX_M = int(os.environ.get("SGLANG_FP8_W8A16_GEMV_MAX_M", "16"))
 if _SHARED_GATEUP_FUSED_MAX_M > 64:
     raise ValueError("SGLANG_FP8_W8A16_GEMV_MAX_M must be <= 64")
@@ -830,6 +836,81 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         self._sm120_se_ok_cached = ok
         return ok
 
+    def _maybe_build_sm120_se_lowbit(self) -> None:
+        if (
+            not _SM120_SE_LOWBIT
+            or getattr(self, "_sm120_se_lowbit_built", False)
+            or self.is_nextn
+            or self.shared_expert is None
+            or self.tp_size != 1
+            or self.shared_expert._enable_silu_fp4_quant_fusion
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return
+        from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+
+        gu = self.shared_expert.gate_up_proj
+        dn = self.shared_expert.down_proj
+        if not (
+            _gateup_fused_layer_ok(gu)
+            and getattr(dn, "bias", None) is None
+            and isinstance(getattr(dn, "quant_method", None), Fp8LinearMethod)
+            and not dn.quant_method.block_quant
+            and not dn.quant_method.use_marlin
+            and not dn.quant_method.use_mxfp8
+        ):
+            self._sm120_se_lowbit_built = True
+            self._sm120_se_lowbit_pack = None
+            return
+        gu_w = gu.weight.t()
+        dn_w = dn.weight.t()
+        inter_size = gu_w.shape[0] // 2
+        if not (
+            gu_w.is_cuda
+            and gu_w.is_contiguous()
+            and dn_w.is_contiguous()
+            and gu_w.shape[1] == 2560
+            and gu_w.shape[0] == 2 * inter_size
+            and inter_size > 0
+            and (inter_size % 64) == 0
+            and dn_w.shape == (2560, inter_size)
+        ):
+            self._sm120_se_lowbit_built = True
+            self._sm120_se_lowbit_pack = None
+            return
+        if _SM120_SE_LOWBIT == "mxfp6":
+            from sglang.srt.layers.quantization.sm120_mxfp6 import pack_mxfp6_e2m3
+
+            gu_q4, gu_q2, gu_sf = pack_mxfp6_e2m3(gu_w, scale_fp8=gu.weight_scale)
+            dn_q4, dn_q2, dn_sf = pack_mxfp6_e2m3(dn_w, scale_fp8=dn.weight_scale)
+            self._sm120_se_lowbit_pack = (
+                "mxfp6", gu_q4, gu_q2, gu_sf, dn_q4, dn_q2, dn_sf
+            )
+        else:
+            from sglang.srt.layers.quantization.hb_1k_kernels import (
+                quantize_nvfp4_mse_per_channel,
+            )
+
+            def _fp8_to_bf16(w, s):
+                s1 = s.reshape(-1).float()
+                wf = w.float()
+                return (wf * s1[0] if s1.numel() == 1 else wf * s1[:, None]).to(torch.bfloat16)
+
+            gu_q, gu_bs, gu_gs = quantize_nvfp4_mse_per_channel(_fp8_to_bf16(gu_w, gu.weight_scale))
+            dn_q, dn_bs, dn_gs = quantize_nvfp4_mse_per_channel(_fp8_to_bf16(dn_w, dn.weight_scale))
+            self._sm120_se_lowbit_pack = (
+                _SM120_SE_LOWBIT, gu_q, gu_bs, gu_gs, dn_q, dn_bs, dn_gs
+            )
+        self._sm120_se_lowbit_built = True
+        global _LOGGED_SM120_SE_LOWBIT
+        if not _LOGGED_SM120_SE_LOWBIT:
+            _LOGGED_SM120_SE_LOWBIT = True
+            logger.info(
+                "[hb-v5-4ms] SM120 Shared Expert %s pack active (I=%d, K=2560)",
+                _SM120_SE_LOWBIT,
+                inter_size,
+            )
+
     def _forward_router_experts(self, hidden_states: torch.Tensor):
         if (
             self.is_nextn
@@ -876,6 +957,50 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                         router_logits=router_logits,
                     )
                     return self.experts(hidden_states, topk_output)
+        if (
+            _SM120_FUSED_ROUTER
+            and not self.is_nextn
+            and not self.enable_shared_expert_fusion
+            and hidden_states.dim() == 2
+            and 1 <= hidden_states.shape[0] <= 32
+            and hidden_states.shape[1] == 2560
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.is_contiguous()
+            and getattr(self.gate, "bias", None) is None
+            and getattr(self.gate, "weight", None) is not None
+            and self.gate.weight.shape == (512, 2560)
+            and self.gate.weight.dtype == torch.bfloat16
+            and self.gate.weight.is_contiguous()
+            and getattr(self.topk.topk_config, "top_k", 0) == 10
+            and getattr(self.topk.topk_config, "renormalize", False)
+            and getattr(self.topk.topk_config, "correction_bias", None) is None
+            and not getattr(self.topk.topk_config, "use_grouped_topk", False)
+        ):
+            from sglang.srt.layers.quantization import sm120_decode_kernels as _dk
+            from sglang.srt.speculative.vt_kernels import (
+                active_batch_size,
+                active_lengths,
+            )
+
+            vt_lens = active_lengths()
+            vt_bs = active_batch_size() if vt_lens is not None else 1
+            res = _dk.sm120_fused_router_top10(
+                hidden_states, self.gate.weight, vt_lens=vt_lens, vt_batch_size=vt_bs
+            )
+            if res is not None:
+                global _LOGGED_SM120_FUSED_ROUTER
+                if not _LOGGED_SM120_FUSED_ROUTER and not torch.cuda.is_current_stream_capturing():
+                    _LOGGED_SM120_FUSED_ROUTER = True
+                    logger.info(
+                        "[hb-v5-4ms] SM120 1-Launch Fused Router BF16 GEMV + Top-10 + VT MaskTail active"
+                    )
+                topk_weights, topk_ids = res
+                if vt_lens is not None:
+                    topk_ids._hb_vt_masked = True
+                router_logits_ws = _dk._get_router_ws(hidden_states.device)[1][: hidden_states.shape[0]]
+                topk_output = StandardTopKOutput(topk_weights, topk_ids, router_logits_ws)
+                return self.experts(hidden_states, topk_output)
+
         # router_logits: (num_tokens, n_experts)
         router_logits = self._forward_router_logits(hidden_states)
         if (
@@ -967,26 +1092,57 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         if use_sm120_se:
             from sglang.srt.layers.quantization import sm120_decode_kernels as _dk
 
-            global _LOGGED_SM120_SHARED
-            if not _LOGGED_SM120_SHARED and not torch.cuda.is_current_stream_capturing():
-                _LOGGED_SM120_SHARED = True
-                logger.info(
-                    "[hb-v4-sub5ms] SM120 CUDA 2-launch Shared Expert (gate_up+exact_BF16_SiLU+sgate + down) active"
+            if _SM120_SE_LOWBIT and not getattr(self, "_sm120_se_lowbit_built", False):
+                self._maybe_build_sm120_se_lowbit()
+            se_pack = getattr(self, "_sm120_se_lowbit_pack", None)
+            if se_pack is not None and se_pack[0] == "mxfp6":
+                _, gu_q4, gu_q2, gu_sf, dn_q4, dn_q2, dn_sf = se_pack
+                mid, sgo = _dk.sm120_shared_gate_up_mxfp6_silu_sgate(
+                    shared_in, gu_q4, gu_q2, gu_sf, sgate_w=sgate_w_fused
                 )
-            mid, sgo = _dk.sm120_shared_gate_up_silu_sgate(
-                shared_in,
-                self.shared_expert.gate_up_proj.weight.t(),
-                self.shared_expert.gate_up_proj.weight_scale,
-                sgate_w=sgate_w_fused,
-            )
-            if sgate_w_fused is not None:
-                self._early_gate_value = sgo
-            shared_output = _dk.sm120_fp8_gemv(
-                mid,
-                self.shared_expert.down_proj.weight.t(),
-                self.shared_expert.down_proj.weight_scale,
-                warps_k=5,
-            )
+                if sgate_w_fused is not None:
+                    self._early_gate_value = sgo
+                shared_output = _dk.sm120_mxfp6_gemv(
+                    mid, dn_q4, dn_q2, dn_sf, warps_k=5
+                )
+            elif se_pack is not None and se_pack[0] == "nvfp4_1k" and shared_in.shape[0] <= 16:
+                _, gu_q, gu_bs, gu_gs, dn_q, dn_bs, dn_gs = se_pack
+                shared_output, sgo = _dk.sm120_se_fused_nvfp4(
+                    shared_in, gu_q, gu_bs, gu_gs, dn_q, dn_bs, dn_gs, sgate_w=sgate_w_fused
+                )
+                if sgate_w_fused is not None:
+                    self._early_gate_value = sgo
+            elif se_pack is not None and se_pack[0] in ("nvfp4", "nvfp4_1k"):
+                _, gu_q, gu_bs, gu_gs, dn_q, dn_bs, dn_gs = se_pack
+                mid, sgo = _dk.sm120_shared_gate_up_nvfp4_silu_sgate(
+                    shared_in, gu_q, gu_bs, gu_gs, sgate_w=sgate_w_fused
+                )
+                if sgate_w_fused is not None:
+                    self._early_gate_value = sgo
+                shared_output = _dk.sm120_nvfp4_gemv_k64(
+                    mid, dn_q, dn_bs, dn_gs, warps_k=5
+                )
+            else:
+                global _LOGGED_SM120_SHARED
+                if not _LOGGED_SM120_SHARED and not torch.cuda.is_current_stream_capturing():
+                    _LOGGED_SM120_SHARED = True
+                    logger.info(
+                        "[hb-v4-sub5ms] SM120 CUDA 2-launch Shared Expert (gate_up+exact_BF16_SiLU+sgate + down) active"
+                    )
+                mid, sgo = _dk.sm120_shared_gate_up_silu_sgate(
+                    shared_in,
+                    self.shared_expert.gate_up_proj.weight.t(),
+                    self.shared_expert.gate_up_proj.weight_scale,
+                    sgate_w=sgate_w_fused,
+                )
+                if sgate_w_fused is not None:
+                    self._early_gate_value = sgo
+                shared_output = _dk.sm120_fp8_gemv(
+                    mid,
+                    self.shared_expert.down_proj.weight.t(),
+                    self.shared_expert.down_proj.weight_scale,
+                    warps_k=5,
+                )
             if self.shared_expert_gate is not None and not use_fused_gate:
                 if self.shared_expert_gate_fp8:
                     gate, _ = self.shared_expert_gate(shared_in)
@@ -1038,6 +1194,13 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         hidden_states = hidden_states.view(-1, hidden_dim)
         # Never let a previous call's deferred join be picked up by mistake.
         self._pending_shared_join = None
+        if (
+            _SM120_SE_LOWBIT
+            and not getattr(self, "_sm120_se_lowbit_built", False)
+            and hidden_states.is_cuda
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            self._maybe_build_sm120_se_lowbit()
 
         if get_moe_a2a_backend().is_deepep() or get_moe_a2a_backend().is_mori():
             return self._forward_deepep(hidden_states, forward_batch)

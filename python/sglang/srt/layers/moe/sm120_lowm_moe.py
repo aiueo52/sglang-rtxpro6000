@@ -1,12 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 aiueo52 and contributors
 
-"""SM120 Low-M NVFP4 W4A16 Fused MoE v2 runner (hb-v4-moe-v2).
+"""SM120 Low-M NVFP4 Fused MoE v2/v3/persistent runner (hb-v4-moe-v2 + hb-v5-4ms-b12x).
 
 Zero-copy in-place reader for ModelOpt NVFP4 weights ([512, 1280, 1280] / [512, 2560, 320])
 and CUTLASS 128x4 swizzled E4M3 blockscales, with exact bit-identical VT + P2 + OEA + Q14
 batch-consensus routing prologue, SMEM-coalesced linear GDDR7 streaming TC (FC1 + FC2),
 and zero-atomic 100% bit-deterministic FP32 finalize.
+
+v5 additions (opt-in via env kill switches; default OFF for strict normal tier isolation):
+  - b12x-style Resident 1-Launch Persistent MoE (M=1..8, -144 launches/step, L2 prefetch,
+    bit-exact FP32 W4A16 finalize, CUDA-graph-safe auto-resetting epoch barriers).
+  - Validated SM120 Native FP4xFP4 OMMA.SF.16864 MoE v3 (M=16..64, dynamic per-token
+    scale for 4.4x lower heavy-tail error, bit-deterministic FP32 finalize).
 
 Controlled by environment variables (default OFF for safe opt-in):
   SGLANG_SM120_LOWM_MOE=1              enable fast path for M <= MAX_M
@@ -15,6 +21,12 @@ Controlled by environment variables (default OFF for safe opt-in):
   SGLANG_SM120_LOWM_MOE_DET=1          1=deterministic FP32 finalize (default 1); 0=atomic bf16x2
   SGLANG_SM120_LOWM_MOE_FP32_OUT=0     1=FP32 atomic accumulation + cast (only if DET=0)
   SGLANG_SM120_LOWM_MOE_SO=<path>      optional prebuilt sm120_lowm_moe.so path
+  SGLANG_SM120_MOE_PERSISTENT=0        1=enable b12x resident 1-launch persistent MoE (M<=PERSISTENT_MAX_M)
+  SGLANG_SM120_MOE_PERSISTENT_MAX_M=8  max M for persistent 1-launch MoE (1..8)
+  SGLANG_SM120_MOE_PERSISTENT_CTAS=0   resident CTAs (0=auto 2*num_sms clamped to max occupancy)
+  SGLANG_SM120_MOE_V3=0                1=enable SM120 native FP4xFP4 OMMA.SF.16864 MoE v3 (M>=V3_MIN_M)
+  SGLANG_SM120_MOE_V3_MIN_M=16         min M for FP4xFP4 v3 path (default 16; M<=8 stays W4A16)
+  SGLANG_SM120_MOE_V3_VARIANT=0        0=dyn-gs c<=2 GEMV/c>=3 TC (default); 2=all-TC; 3=static-gs
 """
 from __future__ import annotations
 
@@ -47,12 +59,23 @@ _FP32_OUT = os.environ.get("SGLANG_SM120_LOWM_MOE_FP32_OUT", "0").lower() in ("1
 _OUT_MODE = 2 if _DET_OUT else (1 if _FP32_OUT else 0)
 _ENABLE_PDL = os.environ.get("SGLANG_SM120_LOWM_MOE_PDL", "1").lower() not in ("0", "false", "no", "off")
 
+_PERSISTENT_ENABLED = os.environ.get("SGLANG_SM120_MOE_PERSISTENT", "0").lower() in (
+    "1", "true", "yes", "on"
+)
+_PERSISTENT_MAX_M = min(8, max(1, int(os.environ.get("SGLANG_SM120_MOE_PERSISTENT_MAX_M", "8") or "8")))
+_PERSISTENT_CTAS_OVERRIDE = max(0, int(os.environ.get("SGLANG_SM120_MOE_PERSISTENT_CTAS", "0") or "0"))
+
+_V3_ENABLED = os.environ.get("SGLANG_SM120_MOE_V3", "0").lower() in ("1", "true", "yes", "on")
+_V3_MIN_M = min(_MAX_M_HARD, max(1, int(os.environ.get("SGLANG_SM120_MOE_V3_MIN_M", "16") or "16")))
+_V3_VARIANT = int(os.environ.get("SGLANG_SM120_MOE_V3_VARIANT", "0") or "0")
+
 _LOCK = threading.RLock()
 _EXT = None
 _EXT_FAILED = False
 _WORKSPACES: dict[torch.device, dict[str, torch.Tensor]] = {}
+_PERSISTENT_CTAS_BY_DEV: dict[torch.device, int] = {}
 _LOGGED_INIT = False
-_LOGGED_SHAPES: set[tuple[int, bool, bool]] = set()
+_LOGGED_SHAPES: set[tuple] = set()
 
 
 def is_enabled() -> bool:
@@ -171,8 +194,10 @@ def _load_ext():
             if not _LOGGED_INIT:
                 _LOGGED_INIT = True
                 print(
-                    f"[hb-sm120-lowm-moe] loaded v2 {so_path} | max_m={_MAX_M} variant={_VARIANT} "
-                    f"out_mode={_OUT_MODE} det={int(_DET_OUT)} pdl={int(_ENABLE_PDL)}",
+                    f"[hb-sm120-lowm-moe] loaded {so_path} | max_m={_MAX_M} variant={_VARIANT} "
+                    f"out_mode={_OUT_MODE} det={int(_DET_OUT)} pdl={int(_ENABLE_PDL)} "
+                    f"persistent={int(_PERSISTENT_ENABLED)}(max_m={_PERSISTENT_MAX_M}) "
+                    f"v3={int(_V3_ENABLED)}(min_m={_V3_MIN_M},var={_V3_VARIANT})",
                     flush=True,
                 )
             return _EXT
@@ -180,6 +205,31 @@ def _load_ext():
             _EXT_FAILED = True
             logger.warning("[hb-sm120-lowm-moe] disabled (load failed): %s", exc)
             return None
+
+
+def _get_persistent_ctas(device: torch.device, ext=None) -> int:
+    dev = torch.device(device)
+    cached = _PERSISTENT_CTAS_BY_DEV.get(dev)
+    if cached is not None:
+        return cached
+    if dev.type == "cuda" and torch.cuda.is_current_stream_capturing():
+        return 188
+    with _LOCK:
+        if dev not in _PERSISTENT_CTAS_BY_DEV:
+            dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+            num_sms = int(torch.cuda.get_device_properties(dev_idx).multi_processor_count)
+            if ext is not None and hasattr(ext, "query_max_persistent_ctas"):
+                max_ctas = int(ext.query_max_persistent_ctas(dev_idx))
+            else:
+                max_ctas = num_sms
+            if _PERSISTENT_CTAS_OVERRIDE > 0:
+                ctas = min(_PERSISTENT_CTAS_OVERRIDE, max_ctas)
+            else:
+                # 2 CTAs/SM (376 on 188-SM RTX PRO 6000) fits co-resident alongside
+                # concurrent Shared Expert (1 CTA/SM) on current_stream -> zero deadlock.
+                ctas = min(2 * num_sms, max_ctas)
+            _PERSISTENT_CTAS_BY_DEV[dev] = max(1, ctas)
+    return _PERSISTENT_CTAS_BY_DEV[dev]
 
 
 def _get_workspace(device: torch.device) -> Optional[dict[str, torch.Tensor]]:
@@ -191,7 +241,8 @@ def _get_workspace(device: torch.device) -> Optional[dict[str, torch.Tensor]]:
         return None
     with _LOCK:
         if dev not in _WORKSPACES:
-            # Pre-allocated before CUDA graph capture: ~7.1 MB total (6.25 MB deterministic FP32 slot buf)
+            # Pre-allocated before CUDA graph capture: ~7.4 MB total
+            # (6.25 MB deterministic FP32 slot buf + 315 KB v3 FP4 scratch + 64 B barrier)
             f32_buf = (
                 torch.empty((_MAX_M_HARD * _TOPK, _H), dtype=torch.float32, device=dev)
                 if _OUT_MODE == 2
@@ -206,6 +257,12 @@ def _get_workspace(device: torch.device) -> Optional[dict[str, torch.Tensor]]:
                 ws_w=torch.zeros((_MAX_M_HARD * _TOPK,), dtype=torch.float32, device=dev),
                 ws_act=torch.empty((_MAX_M_HARD * _TOPK, _I), dtype=torch.bfloat16, device=dev),
                 ws_f32_out=f32_buf,
+                ws_barrier=torch.zeros((16,), dtype=torch.int32, device=dev),
+                ws_act_fp4=torch.empty((_MAX_M_HARD * _TOPK, _I // 2), dtype=torch.uint8, device=dev),
+                ws_act_sf=torch.empty((_MAX_M_HARD * _TOPK, _I // 16), dtype=torch.uint8, device=dev),
+                ws_x_fp4=torch.empty((_MAX_M_HARD, _H // 2), dtype=torch.uint8, device=dev),
+                ws_x_sf=torch.empty((_MAX_M_HARD, _H // 16), dtype=torch.uint8, device=dev),
+                ws_x_inv_gs=torch.empty((_MAX_M_HARD,), dtype=torch.float32, device=dev),
             )
     return _WORKSPACES[dev]
 
@@ -404,12 +461,14 @@ def maybe_run_sm120_lowm_moe(
     if quant_info.moe_tp_size != 1 or quant_info.moe_ep_size != 1:
         return None
 
-    # Eagerly pre-load extension & <1MB workspace on the first non-capturing FP4 MoE call
+    # Eagerly pre-load extension & workspace on the first non-capturing FP4 MoE call
     # (even if that call is a large prefill M > _MAX_M) so CUDA graph capture never sees a cold workspace.
     capturing = x.is_cuda and torch.cuda.is_current_stream_capturing()
     if x.is_cuda and not capturing:
-        _load_ext()
+        ext_warm = _load_ext()
         _get_workspace(x.device)
+        if _PERSISTENT_ENABLED and ext_warm is not None:
+            _get_persistent_ctas(x.device, ext_warm)
 
     if policy_kwargs:
         return None
@@ -468,42 +527,121 @@ def maybe_run_sm120_lowm_moe(
     if vt_arg is None and m > 32:
         prune_tau = 0.0
 
-    key = (m, vt_arg is not None, oea_k0 is not None, capturing)
+    use_v3 = (
+        _V3_ENABLED
+        and _OUT_MODE == 2
+        and m >= _V3_MIN_M
+        and hasattr(ext, "forward_v3")
+    )
+    use_persistent = (
+        not use_v3
+        and _PERSISTENT_ENABLED
+        and _OUT_MODE == 2
+        and m <= _PERSISTENT_MAX_M
+        and hasattr(ext, "forward_persistent")
+    )
+    path_tag = "v3_fp4tc" if use_v3 else ("persistent_1k" if use_persistent else "v2_w4a16")
+
+    key = (m, vt_arg is not None, oea_k0 is not None, capturing, path_tag)
     if key not in _LOGGED_SHAPES:
         _LOGGED_SHAPES.add(key)
         print(
-            f"[hb-sm120-lowm-moe] active v2: M={m} vt={int(vt_arg is not None)} "
-            f"oea={int(oea_k0 is not None)} tau={prune_tau} variant={_VARIANT} "
+            f"[hb-sm120-lowm-moe] active {path_tag}: M={m} vt={int(vt_arg is not None)} "
+            f"oea={int(oea_k0 is not None)} tau={prune_tau} variant={_V3_VARIANT if use_v3 else _VARIANT} "
             f"out_mode={_OUT_MODE} capturing={int(capturing)}",
             flush=True,
         )
 
-    ext.forward(
-        x,
-        ids_i32,
-        w_f32,
-        w13_weight,
-        w13_sf_swz,
-        g1_alphas,
-        a1_q,
-        w2_weight,
-        w2_sf_swz,
-        g2_alphas,
-        a2_q,
-        output,
-        ws["ws_int"],
-        ws["ws_w"],
-        ws["ws_act"],
-        ws["ws_f32_out"],
-        vt_arg,
-        oea_k0,
-        prune_tau,
-        prune_min_rank,
-        prune_min_rows,
-        prune_max_rows,
-        _VARIANT,
-        _OUT_MODE,
-        _ENABLE_PDL,
-        False,
-    )
+    if use_v3:
+        ext.forward_v3(
+            x,
+            ids_i32,
+            w_f32,
+            w13_weight,
+            w13_sf_swz,
+            g1_alphas,
+            a1_q,
+            w2_weight,
+            w2_sf_swz,
+            g2_alphas,
+            a2_q,
+            output,
+            ws["ws_int"],
+            ws["ws_w"],
+            ws["ws_act"],
+            ws["ws_act_fp4"],
+            ws["ws_act_sf"],
+            ws["ws_x_fp4"],
+            ws["ws_x_sf"],
+            ws["ws_x_inv_gs"],
+            ws["ws_f32_out"],
+            vt_arg,
+            oea_k0,
+            prune_tau,
+            prune_min_rank,
+            prune_min_rows,
+            prune_max_rows,
+            _V3_VARIANT,
+            _ENABLE_PDL,
+            False,
+        )
+    elif use_persistent:
+        resident_ctas = _get_persistent_ctas(x.device, ext)
+        ext.forward_persistent(
+            x,
+            ids_i32,
+            w_f32,
+            w13_weight,
+            w13_sf_swz,
+            g1_alphas,
+            a1_q,
+            w2_weight,
+            w2_sf_swz,
+            g2_alphas,
+            a2_q,
+            output,
+            ws["ws_int"],
+            ws["ws_w"],
+            ws["ws_act"],
+            ws["ws_f32_out"],
+            ws["ws_barrier"],
+            vt_arg,
+            oea_k0,
+            prune_tau,
+            prune_min_rank,
+            prune_min_rows,
+            prune_max_rows,
+            resident_ctas,
+            _ENABLE_PDL,
+            False,
+        )
+    else:
+        ext.forward(
+            x,
+            ids_i32,
+            w_f32,
+            w13_weight,
+            w13_sf_swz,
+            g1_alphas,
+            a1_q,
+            w2_weight,
+            w2_sf_swz,
+            g2_alphas,
+            a2_q,
+            output,
+            ws["ws_int"],
+            ws["ws_w"],
+            ws["ws_act"],
+            ws["ws_f32_out"],
+            vt_arg,
+            oea_k0,
+            prune_tau,
+            prune_min_rank,
+            prune_min_rows,
+            prune_max_rows,
+            _VARIANT,
+            _OUT_MODE,
+            _ENABLE_PDL,
+            False,
+        )
     return output
