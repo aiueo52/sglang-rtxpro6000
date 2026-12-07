@@ -130,6 +130,9 @@ def test_looped_hc_and_workspace_kernels():
     from sglang.srt.models.qwen4_exp_looped_kernels import triton_grouped_rms_unit
 
     dev = torch.device("cuda")
+    if CKPT_S2 is None or not CKPT_S2.is_file():
+        print("  [SKIP] Set SGLANG_LOOPED_CKPT to run GPU mixer parity", flush=True)
+        return
     tensors = st_torch.load_file(str(CKPT_S2), device="cpu")
     hidden, hc_count, rank = 2560, 4, 128
     hc_hidden = hidden * hc_count
@@ -191,6 +194,9 @@ def test_sliced_lora_triton_gpu():
     from sglang.srt.models.qwen4_exp_looped import SlicedLoRALinear, fold_lora_pair
 
     dev = torch.device("cuda")
+    if CKPT_S2 is None or not CKPT_S2.is_file():
+        print("  [SKIP] Set SGLANG_LOOPED_CKPT to run GPU mixer parity", flush=True)
+        return
     tensors = st_torch.load_file(str(CKPT_S2), device="cpu")
 
     def _pair(pfx):

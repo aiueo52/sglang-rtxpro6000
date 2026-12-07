@@ -695,6 +695,7 @@ def test_build_think_token_mask_1d():
 def test_serve_fast_wa_print_defaults_and_opt_in():
     script = str(REPO_ROOT / "serve-fast.sh")
     base_env = {k: v for k, v in os.environ.items() if not k.startswith("SGLANG_THINK_GUARD")}
+    base_env["TARGET_MODEL"] = "/tmp/dummy-model"
 
     # Strict normal tier: SGLANG_THINK_GUARD defaults to "0"
     res_norm = subprocess.run(

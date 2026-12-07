@@ -42,7 +42,17 @@ def test_normal_edition_leaves_loop_and_mxfp4_off():
     assert env["SGLANG_GDN_QKVZ_NVFP4"] == "0"
     assert env["SGLANG_MOE_PRUNE_SINGLETON_TAU"] == "0"
     assert env["SGLANG_HC_PREFILL_FUSED"] == "bf16"
-    assert env["SGLANG_SM120_LOWM_MOE"] == "0"
+    assert env["SGLANG_SM120_LOWM_MOE"] == "1"
+    assert env["SGLANG_SM120_LOWM_MOE_DET"] == "1"
+    assert env["SGLANG_SM120_MOE_V3"] == "0"
+    assert env["SGLANG_SM120_SHARED_EXPERT_CUDA"] == "0"
+    assert env["SGLANG_SM120_SE_LOWBIT"] == ""
+    assert env["SGLANG_SM120_GDN_QKVZ_BA_FUSED"] == "0"
+    assert env["SGLANG_SM120_NVFP4_OUTPROJ_V4"] == "0"
+    assert env["SGLANG_GDN_BOUNDARY_COND"] == "0"
+    assert env["SGLANG_THINK_GUARD"] == "0"
+    assert env["SGLANG_HYBRID_PLD"] == "1"
+    assert env["SGLANG_HYBRID_PLD_W32"] == "1"
     assert env["HB_1K_RHT_CUDA"] == "0"
     assert "SGLANG_LOEA_PRESET" not in env
     assert "SGLANG_QSA_PACKED_MXFP4" not in env
@@ -50,7 +60,7 @@ def test_normal_edition_leaves_loop_and_mxfp4_off():
     assert "SGLANG_LOOPED_CKPT" not in env
 
 
-def test_hyperpro_v3_edition_defaults():
+def test_hyperpro_v5_edition_defaults():
     out = _run_print({"FLASH_NEXT_EDITION": "hyperpro", "CONC": "4"})
     env = out["env"]
     assert env["FLASH_NEXT_EDITION"] == "hyperpro"
@@ -58,13 +68,25 @@ def test_hyperpro_v3_edition_defaults():
     assert env["SGLANG_LMHEAD_H22"] == "nvfp4"
     assert env["SGLANG_LOEA_PRESET"] == "L4_guard_k6_k3_cons"
     assert env["SGLANG_LOEA_BATCH_PRESET"] == "L4_guard_k6_k3_cons"
+    assert env["SGLANG_LOEA_BATCH_MIN_BS"] == "3"
     assert env["SGLANG_OEA_K0"] == "0"
     assert env["SGLANG_SM120_LOWM_MOE"] == "1"
+    assert env["SGLANG_SM120_LOWM_MOE_MAX_M"] == "64"
+    assert env["SGLANG_SM120_LOWM_MOE_DET"] == "1"
+    assert env["SGLANG_SM120_MOE_V3"] == "1"
+    assert env["SGLANG_SM120_SE_LOWBIT"] == "nvfp4_1k"
+    assert env["SGLANG_SM120_GDN_QKVZ_BA_FUSED"] == "1"
+    assert env["SGLANG_SM120_NVFP4_OUTPROJ_V4"] == "1"
+    assert env["SGLANG_HYBRID_PLD"] == "1"
+    assert env["SGLANG_HYBRID_PLD_W32"] == "1"
+    assert env["SGLANG_SM120_DRAFT_FAST"] == "1"
+    assert env["SGLANG_DL_WHILE"] == "1"
+    assert env["SGLANG_THINK_GUARD"] == "0"
     assert env["HB_1K_RHT_CUDA"] == "1"
     assert env["HB_1K_MTP_FC_MODE"] == "fp8"
     assert env["HB_1K_HC_MODE"] == "k1_nvfp4_k2_fp8"
-    assert env["SGLANG_ADAPTIVE_STEP_A"] == "6.2"
-    assert env["SGLANG_ADAPTIVE_STEP_B"] == "0.33"
+    assert env["SGLANG_ADAPTIVE_STEP_A"] == "5.0"
+    assert env["SGLANG_ADAPTIVE_STEP_B"] == "0.25"
 
 
 def test_minigun32_profile_defaults():
@@ -74,7 +96,14 @@ def test_minigun32_profile_defaults():
     assert env["SGLANG_EXPERT_TIER_K"] == "368"
     assert env["SGLANG_EXPERT_TIER_SOURCE"] == "pinned"
     assert env["SGLANG_EXPERT_TIER_BULK"] == "1"
+    assert env["SGLANG_EXPERT_TIER_MOE_OPT"] == "1"
+    assert env["SGLANG_EXPERT_TIER_LOEA"] == "1"
+    assert env["SGLANG_SM120_LOWM_MOE"] == "1"
+    assert env["SGLANG_SM120_MOE_V3"] == "0"
+    assert env["SGLANG_GDN_BOUNDARY_COND"] == "1"
+    assert env["SGLANG_HC_MIX2_MAX_ROWS"] == "64"
     assert env["SGLANG_QSA_PACKED_MXFP4"] == "1"
+    assert "SGLANG_HYBRID_PLD" not in env
     idx = out["argv"].index("--max-total-tokens")
     assert out["argv"][idx + 1] == "1703936"
 
@@ -89,18 +118,26 @@ def test_hyperloop_default_synth_preset(tmp_path):
     )
     env = out["env"]
     assert env["FLASH_NEXT_EDITION"] == "hyperloop"
-    assert env["SGLANG_QSA_PACKED_MXFP4"] == "1"
+    assert env["SGLANG_QSA_PACKED_MXFP4"] == "0"
     assert env["SGLANG_GDN_QKVZ_NVFP4"] == "0"
     assert env["SGLANG_OEA_K0"] == "0"
-    assert env["SGLANG_LOEA_PRESET"] == "L4_guard_k6_k3_cons"
+    assert env["SGLANG_LOEA_PRESET"] == "L1_guard_p2_k4"
     assert env["SGLANG_DENSE_NVFP4"] == "d4_rht"
     assert env["SGLANG_LMHEAD_H22"] == "nvfp4"
     assert env["SGLANG_SM120_LOWM_MOE"] == "1"
+    assert env["SGLANG_SM120_MOE_V3"] == "0"
+    assert env["SGLANG_SM120_SHARED_EXPERT_CUDA"] == "0"
+    assert env["SGLANG_SM120_SE_LOWBIT"] == ""
+    assert env["SGLANG_SM120_GDN_QKVZ_BA_FUSED"] == "1"
+    assert env["SGLANG_SM120_NVFP4_OUTPROJ_V4"] == "1"
+    assert env["SGLANG_HYBRID_PLD"] == "1"
+    assert env["SGLANG_HYBRID_PLD_W32"] == "1"
+    assert env["SGLANG_THINK_GUARD"] == "0"
     assert env["HB_1K_RHT_CUDA"] == "1"
-    assert env["SGLANG_MOE_PRUNE_SINGLETON_TAU"] == "0.08"
+    assert env["SGLANG_MOE_PRUNE_SINGLETON_TAU"] == "0"
     assert env["SGLANG_LOOPED_NUM_PASSES"] == "2"
     assert env["SGLANG_LOOPED_CD_OMEGA"] == "0.0"
-    assert env["SGLANG_ADAPTIVE_STEP_A"] == "8.5"
+    assert env["SGLANG_ADAPTIVE_STEP_A"] == "6.8"
     assert env["SGLANG_ADAPTIVE_STEP_B"] == "0.33"
     assert env["SGLANG_LOOPED_CKPT"] == str(tmp_path / "synth" / "adapter.safetensors")
     assert env["PYTHONPATH"].startswith(str(REPO / "flashinfer-vtoea"))
@@ -109,9 +146,9 @@ def test_hyperloop_default_synth_preset(tmp_path):
 @pytest.mark.parametrize(
     "preset,expected_passes,expected_step_a",
     [
-        ("synth", "2", "8.5"),
-        ("rlvr2", "3", "10.6"),
-        ("s1b2k", "3", "10.6"),
+        ("synth", "2", "6.8"),
+        ("rlvr2", "3", "9.0"),
+        ("s1b2k", "3", "9.0"),
     ],
 )
 def test_hyperloop_presets_and_c8_adaptive_tables(
@@ -128,6 +165,7 @@ def test_hyperloop_presets_and_c8_adaptive_tables(
     env = out["env"]
     assert env["SGLANG_LOOPED_NUM_PASSES"] == expected_passes
     assert env["SGLANG_ADAPTIVE_STEP_A"] == expected_step_a
+    assert env["SGLANG_QSA_PACKED_MXFP4"] == "1"
     assert env["SGLANG_LOOPED_CKPT"] == str(tmp_path / preset / "adapter.safetensors")
     expected_cfg = f"w16_c8_loop_t{expected_passes}.json"
     assert env["ADAPTIVE_CONFIG"].endswith(expected_cfg)

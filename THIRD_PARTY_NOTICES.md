@@ -81,7 +81,7 @@ The **4,962 wheel-original package files per variant are not redistributed here*
 | DeepSeek EPLB and LPLB-derived solvers | Not stated in the cited attribution | `S/srt/eplb/eplb_algorithms/deepseek.py` and `deepseek_vec.py`; `K/jit/csrc/lplb/ipm.cuh`. |
 | FlashMLA-derived dense FP8 utilities | Not stated in the cited provenance header; FlashAttention derivation is also attributed | `K/jit/csrc/sparse_mla_q8kv8_prefill_sm90/dense_fp8_utils.h`. |
 | Flash Linear Attention | MIT for incorporated original code; other files retain their individual attribution / Apache markers where present | `K/ops/attention/fla/kda.py`; full MIT notice below; attribution headers in `K/ops/attention/fla/`, including the modified `fused_sigmoid_gating_recurrent.py`. `third_party_licenses/flash-next-fast/LICENSE.flash-linear-attention` retains Copyright (c) 2023-2026 Songlin Yang, Yu Zhang, Zhiyuan Li. |
-| Triton LayerNorm tutorial | MIT for incorporated original code | FLA-derived `K/ops/attention/fla/layernorm_gated.py`; `third_party_licenses/flash-next-fast/LICENSE.triton` retains Copyright 2018-2020 Philippe Tillet and Copyright 2020-2022 OpenAI. Historical series patches 0071/0072 have net zero change to this file. |
+| Triton LayerNorm tutorial | MIT for incorporated original code | FLA-derived `K/ops/attention/fla/layernorm_gated.py`; `third_party_licenses/flash-next-fast/LICENSE.triton` retains Copyright 2018-2020 Philippe Tillet and Copyright 2020-2022 OpenAI. Modified by aiueo52 and contributors in v4/v5 (retaining original Tri Dao / FLA / Triton MIT notices). |
 | Mamba / SSD adaptations | Apache-2.0 in marked vLLM adaptations; original author attributions retained | `K/ops/mamba/triton_ops/ssd_chunk_state.py` and sibling files. The FlashInfer SSD implementation is not shipped. |
 | causal-conv1d adaptations | BSD-3-Clause for incorporated causal-conv1d code; Apache-2.0 where marked for adaptations; retained notices apply | Modified `K/ops/mamba/causal_conv1d_triton.py` attributes causal-conv1d and vLLM; `third_party_licenses/flash-next-fast/LICENSE.causal-conv1d` retains Copyright (c) 2022, the respective contributors (AUTHORS: Tri Dao). Also `S/srt/layers/attention/mamba/causal_conv1d.py`, `K/aot/csrc/mamba/causal_conv1d.h` and `K/jit/csrc/mamba/causal_conv1d.cuh`. |
 | Marlin, including Neural Magic modifications | Apache-2.0 in retained headers | `K/jit/csrc/gemm/marlin/gptq_marlin.cuh` and related files. |
@@ -145,7 +145,16 @@ Model weights are not included. The normal stock checkpoint, hyperpro ThinkingCa
 
 ### Looped Transformer runtime inspiration (`jasontitus/loopedqwen`, MIT)
 
-The recurrent-depth adapter math and checkpoint layout in `S/srt/models/qwen4_exp_looped.py` are adapted from [jasontitus/loopedqwen](https://github.com/jasontitus/loopedqwen) (MIT License; `third_party_licenses/flash-next-fast/LICENSE.loopedqwen` retains `Copyright (c) 2026 Jason Titus`). The SGLang runtime implementation (`S/srt/models/qwen4_exp_looped.py` and the real-packed RHT-256 + OCP MXFP4 KV kernels in `S/srt/layers/attention/qsa/packed_mxfp4.py`) is authored by aiueo52 and contributors under Apache-2.0.
+The recurrent-depth adapter math and checkpoint layout in `S/srt/models/qwen4_exp_looped.py` are adapted from [jasontitus/loopedqwen](https://github.com/jasontitus/loopedqwen) (MIT License; `third_party_licenses/flash-next-fast/LICENSE.loopedqwen` retains `Copyright (c) 2026 Jason Titus`). The SGLang runtime implementation (`S/srt/models/qwen4_exp_looped.py`, `S/srt/models/qwen4_exp_looped_kernels.py`, and the real-packed RHT-256 + OCP MXFP4 KV kernels in `S/srt/layers/attention/qsa/packed_mxfp4.py`) is authored by aiueo52 and contributors under Apache-2.0.
+
+### Algorithmic & publication references for v4 / v5 original kernels (Apache-2.0)
+
+The v4 and v5 kernels and runtime controllers listed below are clean-room implementations authored by aiueo52 and contributors under Apache-2.0 (no third-party source code copied), implementing published algorithmic ideas:
+
+- **ThinkGuard-CUSUM, NoWait, DRY-Spec, and ASC-Think** (`S/srt/speculative/think_guard.py`, `S/srt/speculative/asc_think.py`): two-phase CUSUM entropy change-point detection (`arXiv:2606.02020`), confidence-gated NoWait reflection suppression (`arXiv:2506.08343`), DRY-Spec suffix-extension loop breaking (`arXiv:2608.22761`), and ASC-Think activation steering (`arXiv:2507.04742`).
+- **CPU 4-bit N-gram PLE PTQ** (`S/srt/models/ple_q4.py`, `S/srt/models/csrc/ple_q4_cpu.cpp`): 16-level symmetric Gaussian N(0,1) Lloyd-Max quantization for Per-Layer Embeddings (`arXiv:2610.31646`, Chung & Du 2026).
+- **SM120 Hybrid Sub-4bit MoE & Blackwell PTX decode kernels** (`S/srt/layers/moe/csrc/sm120_sub4bit_moe.cu`, `S/srt/layers/moe/csrc/sm120_lowm_moe.cu`, `S/srt/layers/quantization/sm120_decode_kernels.cu`): Sinkhorn-Knopp column scaling (SINQ) + Super-Experts preservation with Blackwell hardware `cvt.rn.bf16x2.e2m1x2` / `OMMA.SF.16864` / `mxf8f6f4` PTX and resident grid-barrier patterns.
+- **Hybrid PLD & Schur-Doubling WY GDN** (`S/srt/speculative/hybrid_pld.py`, `S/srt/layers/attention/linear/kernels/gdn_wy_t32.py`): Prompt Lookup Decoding with streaming edit-aware cursor and parallel Schur-complement block doubling for `T=32` gated delta-rule verification/recovery.
 
 ### Public token-map data (CC BY-SA 4.0)
 

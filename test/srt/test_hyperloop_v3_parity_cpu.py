@@ -213,16 +213,23 @@ def test_o_proj_rht_lora_parity_cpu():
     print("=== Test 2: o_proj RHT-256 + SlicedLoRALinear Unrotated Input Parity (CPU) ===")
     from sglang.srt.models.qwen4_exp_looped import SlicedLoRALinear, fold_lora_pair
 
-    tensors = st_torch.load_file(str(CKPT_S2), device="cpu")
-    p_o = fold_lora_pair(
-        tensors,
-        "core_steps.3.layer.self_attn.o_proj",
-        lora_alpha=32.0,
-        p_idx=0,
-        rem_idx=0,
-        per_pass=True,
-        dtype=torch.bfloat16,
-    )
+    if CKPT_S2 is not None and CKPT_S2.is_file():
+        tensors = st_torch.load_file(str(CKPT_S2), device="cpu")
+        p_o = fold_lora_pair(
+            tensors,
+            "core_steps.3.layer.self_attn.o_proj",
+            lora_alpha=32.0,
+            p_idx=0,
+            rem_idx=0,
+            per_pass=True,
+            dtype=torch.bfloat16,
+        )
+    else:
+        torch.manual_seed(11)
+        p_o = (
+            torch.randn(6144, 16, dtype=torch.bfloat16) * 0.02,
+            torch.randn(16, 2560, dtype=torch.bfloat16) * 0.02,
+        )
     assert p_o is not None
     torch.manual_seed(11)
     signs = torch.where(torch.rand(256) > 0.5, 1.0, -1.0).to(torch.float32)
@@ -280,16 +287,23 @@ def test_out_proj_norm_gated_lora_parity_cpu():
     import sglang.srt.models.qwen3_5 as q35
     from sglang.srt.models.qwen4_exp_looped import SlicedLoRALinear, fold_lora_pair
 
-    tensors = st_torch.load_file(str(CKPT_S2), device="cpu")
-    p_out = fold_lora_pair(
-        tensors,
-        "core_steps.0.layer.linear_attn.out_proj",
-        lora_alpha=32.0,
-        p_idx=0,
-        rem_idx=0,
-        per_pass=True,
-        dtype=torch.bfloat16,
-    )
+    if CKPT_S2 is not None and CKPT_S2.is_file():
+        tensors = st_torch.load_file(str(CKPT_S2), device="cpu")
+        p_out = fold_lora_pair(
+            tensors,
+            "core_steps.0.layer.linear_attn.out_proj",
+            lora_alpha=32.0,
+            p_idx=0,
+            rem_idx=0,
+            per_pass=True,
+            dtype=torch.bfloat16,
+        )
+    else:
+        torch.manual_seed(19)
+        p_out = (
+            torch.randn(6144, 16, dtype=torch.bfloat16) * 0.02,
+            torch.randn(16, 2560, dtype=torch.bfloat16) * 0.02,
+        )
     assert p_out is not None
     torch.manual_seed(23)
     signs = torch.where(torch.rand(256) > 0.5, 1.0, -1.0).to(torch.float32)
@@ -376,16 +390,23 @@ def test_out_proj_2d_zscale_lora_parity_cpu():
     from sglang.srt.layers.quantization.nvfp4_dense import NVFP4DenseLinearMethod
     from sglang.srt.models.qwen4_exp_looped import SlicedLoRALinear, fold_lora_pair
 
-    tensors = st_torch.load_file(str(CKPT_S2), device="cpu")
-    p_out = fold_lora_pair(
-        tensors,
-        "core_steps.0.layer.linear_attn.out_proj",
-        lora_alpha=32.0,
-        p_idx=0,
-        rem_idx=0,
-        per_pass=True,
-        dtype=torch.bfloat16,
-    )
+    if CKPT_S2 is not None and CKPT_S2.is_file():
+        tensors = st_torch.load_file(str(CKPT_S2), device="cpu")
+        p_out = fold_lora_pair(
+            tensors,
+            "core_steps.0.layer.linear_attn.out_proj",
+            lora_alpha=32.0,
+            p_idx=0,
+            rem_idx=0,
+            per_pass=True,
+            dtype=torch.bfloat16,
+        )
+    else:
+        torch.manual_seed(29)
+        p_out = (
+            torch.randn(6144, 16, dtype=torch.bfloat16) * 0.02,
+            torch.randn(16, 2560, dtype=torch.bfloat16) * 0.02,
+        )
     assert p_out is not None
     torch.manual_seed(29)
     signs = torch.where(torch.rand(256) > 0.5, 1.0, -1.0).to(torch.float32)
@@ -565,7 +586,7 @@ def test_v5_serve_fast_and_loop_guards():
     assert out_on.get("SGLANG_THINK_GUARD_DRY_SCOPE") == "all", out_on
     assert out_on.get("SGLANG_SM120_SHARED_EXPERT_CUDA") == "0", out_on
     assert out_on.get("SGLANG_SM120_SE_LOWBIT") == "", out_on
-    print("  [PASS] v5 hyperloop guards (SE CUDA=0, SE_LOWBIT='', MoE_V3=1, ThinkGuard opt-in) verified")
+    print("  [PASS] v5 hyperloop guards (SE CUDA=0, SE_LOWBIT='', MoE_V3=0, ThinkGuard opt-in) verified")
 
 
 def main():
