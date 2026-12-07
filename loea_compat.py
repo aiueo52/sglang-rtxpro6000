@@ -140,6 +140,19 @@ def install() -> None:
             _lmspec.loader.exec_module(_lmmod)
             _lmmod.install()
 
+    if (
+        os.environ.get("SGLANG_SM120_SUB4BIT_MOE", "0").lower() in ("1", "true", "yes", "on")
+        and not getattr(fc_mod, "_hb_sub4bit_moe_installed", False)
+    ):
+        import importlib.util
+
+        _s4_path = REPO_ROOT / "lowbit_moe_compat.py"
+        if _s4_path.is_file():
+            _s4spec = importlib.util.spec_from_file_location("_flash_next_lowbit_moe_compat", _s4_path)
+            _s4mod = importlib.util.module_from_spec(_s4spec)
+            _s4spec.loader.exec_module(_s4mod)
+            _s4mod.install()
+
     config_path = os.environ.get("SGLANG_LOEA_CONFIG", str(REPO_ROOT / "policies/dynk_schedules.json"))
     allowed_widths = frozenset(
         int(x) for x in os.environ.get("SGLANG_LOEA_WIDTHS", "8,16").split(",") if x.strip()

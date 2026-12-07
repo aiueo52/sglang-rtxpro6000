@@ -1176,6 +1176,18 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         host_alloc = os.environ.get("SGLANG_PLE_HOST_ALLOC", "")
         async_pin = os.environ.get("SGLANG_PLE_HOST_ALLOC_ASYNC") == "1"
         shape, dtype = source_weight.shape, source_weight.dtype
+        from sglang.srt.models.ple_q4 import is_ple_q4_enabled, ple_q4_row_bytes
+
+        self._is_ple_q4 = is_ple_q4_enabled() and (dtype == torch.float8_e4m3fn)
+        if self._is_ple_q4:
+            shape = (shape[0], ple_q4_row_bytes(self.embedding_dim))
+            dtype = torch.uint8
+            logger.info(
+                "[ple-q4] 4-bit Lloyd-Max PLE enabled: %s uint8 (%.2f GB vs %.2f GB FP8, -48.8%% RAM, 0 VRAM)",
+                tuple(shape),
+                shape[0] * shape[1] / 1e9,
+                shape[0] * self.embedding_dim / 1e9,
+            )
         if not host_alloc:
             allocate = partial(
                 self._alloc_torch_pinned_weight,
@@ -1195,7 +1207,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
                 cuda_device=target_cuda_device,
                 release_gil=async_pin,
             )
-            if os.environ.get("SGLANG_PLE_EARLY_READ") == "1":
+            if os.environ.get("SGLANG_PLE_EARLY_READ") == "1" and not self._is_ple_q4:
                 from sglang.srt.model_loader import ple_early
 
                 allocate, self._ple_early = ple_early.wrap_allocate(
@@ -1298,16 +1310,28 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         flat_ids = input_ids.reshape(-1).long()
         if flat_ids.numel():
             weight = self._wait_for_host_weight()
-            _gather_ple_embedding_from_pinned_kernel[(flat_ids.numel(),)](
-                weight.data_ptr(),
-                flat_ids,
-                output,
-                embedding_dim=self.embedding_dim,
-                tp_vocab_start=self.shard_indices.org_vocab_start_index,
-                tp_vocab_end=self.shard_indices.org_vocab_end_index,
-                is_fp8=weight.dtype == torch.float8_e4m3fn,
-                BLOCK_D=self._block_d,
-            )
+            if getattr(self, "_is_ple_q4", False):
+                from sglang.srt.models.ple_q4 import gather_ple_q4_pinned_gpu
+
+                gather_ple_q4_pinned_gpu(
+                    weight,
+                    input_ids,
+                    embedding_dim=self.embedding_dim,
+                    tp_vocab_start=self.shard_indices.org_vocab_start_index,
+                    tp_vocab_end=self.shard_indices.org_vocab_end_index,
+                    out=output,
+                )
+            else:
+                _gather_ple_embedding_from_pinned_kernel[(flat_ids.numel(),)](
+                    weight.data_ptr(),
+                    flat_ids,
+                    output,
+                    embedding_dim=self.embedding_dim,
+                    tp_vocab_start=self.shard_indices.org_vocab_start_index,
+                    tp_vocab_end=self.shard_indices.org_vocab_end_index,
+                    is_fp8=weight.dtype == torch.float8_e4m3fn,
+                    BLOCK_D=self._block_d,
+                )
         return output
 
     def reduce(self, output: torch.Tensor) -> torch.Tensor:
@@ -3193,6 +3217,14 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                     if isinstance(emb, Qwen4ExpPinnedHostEmbedding)
                     else emb.weight
                 )
+                if getattr(emb, "_is_ple_q4", False):
+                    from sglang.srt.models.ple_q4 import pack_ple_fp8_to_q4
+
+                    pack_ple_fp8_to_q4(
+                        loaded_weight[src_start : src_start + n_rows],
+                        dst_q4=weight.data[local_start : local_start + n_rows],
+                    )
+                    return
                 if (
                     ple_copy_threads >= 2
                     and weight.device.type == "cpu"
@@ -3229,7 +3261,8 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 return False
             emb = ple_mod.ngram_embedding
             if (
-                loaded_weight.dtype == torch.float8_e4m3fn
+                not getattr(emb, "_is_ple_q4", False)
+                and loaded_weight.dtype == torch.float8_e4m3fn
                 and emb.weight.dtype != torch.float8_e4m3fn
             ):
                 if isinstance(emb, Qwen4ExpPinnedHostEmbedding):

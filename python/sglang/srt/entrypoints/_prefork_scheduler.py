@@ -124,6 +124,17 @@ def _install_compat_hooks(repo_dir: Path) -> None:
             else:
                 mod.install()
 
+    if os.environ.get("SGLANG_SM120_SUB4BIT_MOE", "0").lower() in ("1", "true", "yes", "on"):
+        p = repo_dir / "lowbit_moe_compat.py"
+        if p.is_file():
+            spec = importlib.util.spec_from_file_location("_flash_next_lowbit_moe_compat", p)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            if fast_front:
+                mod.install_lazy()
+            else:
+                mod.install()
+
     if os.environ.get("SGLANG_LOEA_PRESET", "").strip():
         p = repo_dir / "loea_compat.py"
         if p.is_file():

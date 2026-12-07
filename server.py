@@ -22,7 +22,11 @@ if __name__ == "__main__":
     _take_admin_key(sys.argv, os.environ)
 
 
-if __name__ == "__main__" and os.environ.get("SGLANG_PLE_EARLY_READ") == "1":
+if (
+    __name__ == "__main__"
+    and os.environ.get("SGLANG_PLE_EARLY_READ") == "1"
+    and os.environ.get("SGLANG_PLE_Q4", "0").strip().lower() not in ("1", "true", "yes", "on")
+):
     try:  # Start the PLE early reader before the sglang imports
         _pe_spec = importlib.util.spec_from_file_location(
             "sglang_ple_early_reader",
@@ -90,6 +94,16 @@ if __name__ in ("__main__", "__mp_main__") and (
         _lmcompat.install_lazy()
     else:
         _lmcompat.install()
+
+if __name__ in ("__main__", "__mp_main__") and os.environ.get("SGLANG_SM120_SUB4BIT_MOE", "0").lower() in ("1", "true", "yes", "on"):
+    _s4spec = importlib.util.spec_from_file_location(
+        "_flash_next_lowbit_moe_compat", Path(__file__).resolve().with_name("lowbit_moe_compat.py"))
+    _s4compat = importlib.util.module_from_spec(_s4spec)
+    _s4spec.loader.exec_module(_s4compat)
+    if os.environ.get("SGLANG_FAST_FRONT") == "1":
+        _s4compat.install_lazy()
+    else:
+        _s4compat.install()
 
 if __name__ in ("__main__", "__mp_main__") and os.environ.get("SGLANG_LOEA_PRESET", "").strip():
     _lspec = importlib.util.spec_from_file_location(

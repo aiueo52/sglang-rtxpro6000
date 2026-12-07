@@ -79,7 +79,8 @@ def make_row_copier(ple_modules, num_sync_shards, normalize, copy_threads):
                     raise ValueError(f"unknown PLE module: {prefix}")
                 emb = ple_modules[prefix].ngram_embedding
                 weight = emb._wait_for_host_weight()
-                if tensor.dtype != weight.dtype:
+                is_ple_q4 = getattr(emb, "_is_ple_q4", False)
+                if not is_ple_q4 and tensor.dtype != weight.dtype:
                     raise TypeError(
                         f"{name}: checkpoint dtype {tensor.dtype} differs from "
                         f"table dtype {weight.dtype}"
@@ -100,7 +101,11 @@ def make_row_copier(ple_modules, num_sync_shards, normalize, copy_threads):
                     rows = overlap_end - overlap_start
                     dst = weight.data[local_start : local_start + rows]
                     src = tensor[src_start : src_start + rows]
-                    if pool is None:
+                    if is_ple_q4:
+                        from sglang.srt.models.ple_q4 import pack_ple_fp8_to_q4
+
+                        pack_ple_fp8_to_q4(src, dst_q4=dst)
+                    elif pool is None:
                         dst.copy_(src)
                     else:
                         _copy_rows_threaded(dst, src, pool, copy_threads)
