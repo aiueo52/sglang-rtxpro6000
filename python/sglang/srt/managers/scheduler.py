@@ -944,6 +944,33 @@ class Scheduler(
                     "grammar-gated reasoning is disabled.",
                     reasoning_parser.detector.think_end_token,
                 )
+            from sglang.srt.speculative.think_guard import resolve_thinking_token_ids
+
+            (
+                self.model_config.think_start_id,
+                self.model_config.think_end_id,
+                self.model_config.newline_token_id,
+            ) = resolve_thinking_token_ids(
+                tokenizer=self.tokenizer,
+                model_config=self.model_config,
+                think_start_token=getattr(
+                    reasoning_parser.detector, "think_start_token", "<think>"
+                ),
+                think_end_token=getattr(
+                    reasoning_parser.detector, "think_end_token", "</think>"
+                ),
+            )
+        elif self.tokenizer is not None:
+            from sglang.srt.speculative.think_guard import resolve_thinking_token_ids
+
+            (
+                self.model_config.think_start_id,
+                self.model_config.think_end_id,
+                self.model_config.newline_token_id,
+            ) = resolve_thinking_token_ids(
+                tokenizer=self.tokenizer,
+                model_config=self.model_config,
+            )
 
     def _start_async_tokenizer_init(self):
         import contextvars
@@ -2618,6 +2645,9 @@ class Scheduler(
                 routed_dp_rank=recv_req.routed_dp_rank,
                 disagg_prefill_dp_rank=recv_req.disagg_prefill_dp_rank,
                 vocab_size=self.model_config.vocab_size,
+                think_start_token_id=getattr(self.model_config, "think_start_id", None),
+                think_end_token_id=getattr(self.model_config, "think_end_id", None),
+                newline_token_id=getattr(self.model_config, "newline_token_id", None),
                 priority=recv_req.priority,
                 metrics_collector=(
                     self.metrics_collector

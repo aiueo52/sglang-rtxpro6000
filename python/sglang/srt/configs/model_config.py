@@ -559,8 +559,15 @@ class ModelConfig:
 
         # Cache attributes
         self.hf_eos_token_id = self._get_hf_eos_token_id()
-        # Set by scheduler when reasoning_parser is enabled
+        # Set by scheduler when reasoning_parser / tokenizer is initialized
         self.think_end_ids: Optional[List[int]] = None
+        from sglang.srt.speculative.think_guard import resolve_thinking_token_ids
+
+        (
+            self.think_start_id,
+            self.think_end_id,
+            self.newline_token_id,
+        ) = resolve_thinking_token_ids(model_config=self, hf_config=self.hf_config)
 
         # multimodal
         self.image_token_id = getattr(

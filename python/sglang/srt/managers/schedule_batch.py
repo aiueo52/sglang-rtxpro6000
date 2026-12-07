@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 from __future__ import annotations
 
 from sglang.srt.dllm.config import DllmConfig
@@ -853,6 +855,9 @@ class Req(ReqDllmMixin):
         routed_dp_rank: Optional[int] = None,
         disagg_prefill_dp_rank: Optional[int] = None,
         vocab_size: Optional[int] = None,
+        think_start_token_id: Optional[int] = None,
+        think_end_token_id: Optional[int] = None,
+        newline_token_id: Optional[int] = None,
         priority: Optional[int] = None,
         metrics_collector: Optional[SchedulerMetricsCollector] = None,
         extra_key: Optional[str] = None,
@@ -931,6 +936,9 @@ class Req(ReqDllmMixin):
             }
         self.sampling_params = sampling_params
         self.custom_logit_processor = custom_logit_processor
+        self.think_start_token_id = think_start_token_id
+        self.think_end_token_id = think_end_token_id
+        self.newline_token_id = newline_token_id
         self.return_hidden_states = return_hidden_states
         self.return_hidden_states_mode = get_return_hidden_states_mode(
             return_hidden_states

@@ -745,6 +745,7 @@ def eagle_sample(
     batch: ScheduleBatch,
     logits_output: LogitsProcessorOutput,
     grammar_mask: Optional[GrammarMask] = None,
+    think_guard=None,
 ):
     """
     Verify and find accepted tokens based on logits output and batch
@@ -802,6 +803,20 @@ def eagle_sample(
                 sampling_info.logit_bias, verify_input.draft_token_num, dim=0
             )
         )
+
+    # Apply custom logit processors (e.g. ThinkingBudgetLogitProcessor)
+    if sampling_info.has_custom_logit_processor:
+        from sglang.srt.layers.sampler import apply_custom_logit_processor
+
+        apply_custom_logit_processor(
+            next_token_logits,
+            sampling_info,
+            num_tokens_in_batch=verify_input.draft_token_num,
+        )
+
+    # Apply ThinkGuard-CUSUM + DRY-Spec verify-side sparse biases (no-op when disabled)
+    if think_guard is not None and think_guard.has_active_slots:
+        think_guard.apply_verify_bias(next_token_logits, batch, verify_input)
 
     # Apply grammar mask if provided
     if grammar_mask is not None:
@@ -1117,7 +1132,16 @@ def eagle_sample(
     # `num_correct_drafts` stays drafts-only inside this function; the returned
     # tensor includes the trailing/bonus token via out-of-place +1 so the
     # name no longer flips semantics mid-function (naming doc C2).
-    return predict, num_correct_drafts + 1, accept_index
+    accept_lens = num_correct_drafts + 1
+    if think_guard is not None:
+        think_guard.observe_verify_gpu(
+            next_token_logits,
+            batch,
+            predict,
+            accept_index,
+            accept_lens,
+        )
+    return predict, accept_lens, accept_index
 
 
 def eagle_prepare_for_decode(batch: ScheduleBatch):

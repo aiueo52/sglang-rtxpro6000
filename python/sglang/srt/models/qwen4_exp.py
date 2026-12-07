@@ -32,6 +32,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
 from sglang.srt.environ import envs
+from sglang.srt.speculative.asc_think import get_asc_think_manager
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.layers.communicator import get_attn_tp_context
@@ -2230,6 +2231,7 @@ class Qwen4ExpAttentionDecoderLayer(
     ) -> None:
         config.attn_output_gate = True
         super().__init__(config, layer_id, quant_config, prefix, alt_stream, is_nextn)
+        self._is_nextn = bool(is_nextn)
         from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
         from sglang.srt.layers.attention.qsa.glue import build_qsa_indexer
 
@@ -2532,6 +2534,10 @@ class Qwen4ExpAttentionDecoderLayer(
             ple_batch=kwargs.get("ple_batch"),
             gate_stream=self._attn_gate_stream(hidden_states, forward_batch),
         )
+        if not self._is_nextn:
+            asc_mgr = get_asc_think_manager()
+            if asc_mgr is not None:
+                asc_mgr.maybe_steer_or_calib(self.layer_id, hidden_states, forward_batch)
 
         if not forward_batch.forward_mode.is_idle():
             defer_out = (
@@ -2830,6 +2836,9 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
 
                 hc_hidden_states = hidden_states
                 hidden_states, _ = self.hyper_connection_mixer.mix(hidden_states)
+            asc_mgr = get_asc_think_manager()
+            if asc_mgr is not None:
+                asc_mgr.maybe_steer_or_calib("final", hidden_states, forward_batch)
             if not forward_batch.forward_mode.is_idle():
                 return hidden_states, hc_hidden_states
 

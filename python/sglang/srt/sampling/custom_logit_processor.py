@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 import json
 from abc import ABC, abstractmethod
 from array import array
@@ -69,53 +71,145 @@ def _open_thinking_start(ids: list[int], start_id: int, end_id: int) -> int:
 
 
 class ThinkingBudgetLogitProcessor(CustomLogitProcessor):
-    """A logit processor that controls the length of thinking."""
+    """A logit processor that controls the length of thinking.
+
+    Resolves `<think>`, `</think>`, and newline token IDs dynamically from:
+      1. Explicit per-request `custom_params` keys (`think_start_token_id`,
+         `think_end_token_id`, `newline_token_id`),
+      2. Tokenizer/model-config-derived attributes on `req` (`think_start_token_id`,
+         `think_end_token_id`, `newline_token_id`),
+      3. Class-specific fallback (`_fallback_token_ids`).
+
+    Supports both single-token decode (`W=1`) and speculative verify blocks (`W>1`),
+    advancing the thinking-budget state across speculative rows without emitting
+    duplicate `</think>` tokens.
+    """
 
     THINKING_START_TOKEN_ID: int
     THINKING_END_TOKEN_ID: int
     NEW_LINE_TOKEN_ID: int
 
-    def __call__(self, logits, custom_param_list: list[dict[str, Any]]):
-        if custom_param_list is None or not custom_param_list:
-            return logits
-        for i, param_dict in enumerate(custom_param_list):
-            if param_dict is None:
+    def _fallback_token_ids(self, req: Optional["Req"]) -> tuple[int, int, int]:
+        return (
+            self.THINKING_START_TOKEN_ID,
+            self.THINKING_END_TOKEN_ID,
+            self.NEW_LINE_TOKEN_ID,
+        )
+
+    def _resolve_token_ids(
+        self,
+        param_dict: Dict[str, Any],
+        req: Optional["Req"],
+    ) -> tuple[int, int, int]:
+        fb_start, fb_end, fb_nl = self._fallback_token_ids(req)
+
+        def _pick(key: str, req_attr: str, fallback: int) -> int:
+            val = param_dict.get(key)
+            if isinstance(val, int) and val >= 0:
+                return val
+            if req is not None:
+                rval = getattr(req, req_attr, None)
+                if isinstance(rval, int) and rval >= 0:
+                    return rval
+            return fallback
+
+        return (
+            _pick("think_start_token_id", "think_start_token_id", fb_start),
+            _pick("think_end_token_id", "think_end_token_id", fb_end),
+            _pick("newline_token_id", "newline_token_id", fb_nl),
+        )
+
+    def _apply_for_request_rows(
+        self,
+        logits: torch.Tensor,
+        row_indices: List[int],
+        param_dict: Dict[str, Any],
+    ) -> None:
+        thinking_budget: int | None = param_dict.get("thinking_budget")
+
+        # Skip if thinking_budget is unset, or not an integer, or negative
+        if (
+            thinking_budget is None
+            or not isinstance(thinking_budget, int)
+            or thinking_budget < 0
+        ):
+            return
+        req: Optional["Req"] = param_dict.get("__req__")
+        if req is None:
+            return
+        start_id, end_id, nl_id = self._resolve_token_ids(param_dict, req)
+        cur_ids: list[int] = [*req.origin_input_ids, *req.output_ids]
+
+        # Check if out of thinking stage
+        start_index = _open_thinking_start(cur_ids, start_id, end_id)
+        if start_index < 0:
+            return
+
+        # Count the number of tokens after the thinking start token
+        cur_tokens_after_start = len(cur_ids) - start_index - 1
+        last_is_nl = bool(req.output_ids and req.output_ids[-1] == nl_id)
+        closed = False
+
+        for row_idx in row_indices:
+            if closed:
                 continue
-
-            thinking_budget: int | None = param_dict.get("thinking_budget")
-
-            # Skip if thinking_budget is unset, or not an integer, or negative
-            if (
-                thinking_budget is None
-                or not isinstance(thinking_budget, int)
-                or thinking_budget < 0
-            ):
-                continue
-            req: Req = param_dict.get("__req__")
-            cur_ids: list[int] = [*req.origin_input_ids, *req.output_ids]
-
-            # Check if out of thinking stage
-            start_index = _open_thinking_start(
-                cur_ids, self.THINKING_START_TOKEN_ID, self.THINKING_END_TOKEN_ID
-            )
-            if start_index < 0:
-                continue
-
-            # Count the number of tokens after the thinking start token
-            num_tokens_after_start = len(cur_ids) - start_index - 1
-
-            if num_tokens_after_start < thinking_budget:
+            if cur_tokens_after_start < thinking_budget:
+                cur_tokens_after_start += 1
+                last_is_nl = False
                 continue
 
             # Ensure new line token before thinking end token
-            if not req.output_ids or req.output_ids[-1] != self.NEW_LINE_TOKEN_ID:
-                logits[i, :] = -float("inf")
-                logits[i, self.NEW_LINE_TOKEN_ID] = 0.0
+            if not last_is_nl:
+                logits[row_idx, :] = -float("inf")
+                logits[row_idx, nl_id] = 0.0
+                last_is_nl = True
                 continue
 
-            # Assign highest probability to the thinking end token
-            logits[i, :] = -float("inf")
-            logits[i, self.THINKING_END_TOKEN_ID] = 0.0
+            # Assign highest probability to the thinking end token, then close
+            logits[row_idx, :] = -float("inf")
+            logits[row_idx, end_id] = 0.0
+            closed = True
+
+    def __call__(self, logits, custom_param_list: list[dict[str, Any]]):
+        if custom_param_list is None or not custom_param_list:
+            return logits
+
+        num_rows = int(logits.shape[0])
+        num_params = len(custom_param_list)
+
+        # Case 1: unrepeated param list with speculative rows (num_rows == num_params * W)
+        if num_rows > num_params and num_rows % num_params == 0:
+            rows_per_req = num_rows // num_params
+            for i, param_dict in enumerate(custom_param_list):
+                if param_dict is None:
+                    continue
+                base = i * rows_per_req
+                self._apply_for_request_rows(
+                    logits, list(range(base, base + rows_per_req)), param_dict
+                )
+            return logits
+
+        # Case 2: 1-to-1 rows (W=1 or repeated param list from apply_custom_logit_processor)
+        # Group consecutive rows referencing the same Req object so speculative rows
+        # advance thinking_budget cleanly without emitting duplicate </think>.
+        idx = 0
+        limit = min(num_rows, num_params)
+        while idx < limit:
+            param_dict = custom_param_list[idx]
+            if param_dict is None:
+                idx += 1
+                continue
+            req = param_dict.get("__req__")
+            end = idx + 1
+            if req is not None:
+                while end < limit:
+                    nxt = custom_param_list[end]
+                    if nxt is not None and nxt.get("__req__") is req:
+                        end += 1
+                    else:
+                        break
+            self._apply_for_request_rows(logits, list(range(idx, end)), param_dict)
+            idx = end
 
         return logits
 
@@ -129,10 +223,33 @@ class Glm4MoeThinkingBudgetLogitProcessor(ThinkingBudgetLogitProcessor):
 
 
 class Qwen3ThinkingBudgetLogitProcessor(ThinkingBudgetLogitProcessor):
-    """A logit processor that controls the length of thinking for Qwen3 models."""
+    """A logit processor that controls the length of thinking for Qwen3 / Qwen3.5 / Qwen3.8 / Qwen4 models.
+
+    Uses tokenizer/model-config-derived `<think>`/`</think>` IDs when available,
+    falling back to `248068/248069` for 248K-vocab Qwen3.5/3.8/4 models and
+    `151667/151668` for legacy 151K-vocab Qwen3 models.
+    """
 
     THINKING_START_TOKEN_ID: int = 151667
     THINKING_END_TOKEN_ID: int = 151668
+    NEW_LINE_TOKEN_ID: int = 198
+
+    def _fallback_token_ids(self, req: Optional["Req"]) -> tuple[int, int, int]:
+        vocab_size = getattr(req, "vocab_size", None) if req is not None else None
+        if isinstance(vocab_size, int) and vocab_size >= 248070:
+            return (248068, 248069, 198)
+        return (
+            self.THINKING_START_TOKEN_ID,
+            self.THINKING_END_TOKEN_ID,
+            self.NEW_LINE_TOKEN_ID,
+        )
+
+
+class Qwen38ThinkingBudgetLogitProcessor(Qwen3ThinkingBudgetLogitProcessor):
+    """Explicit Qwen3.8 / Qwen4 thinking-budget processor (`<think>=248068`, `</think>=248069`)."""
+
+    THINKING_START_TOKEN_ID: int = 248068
+    THINKING_END_TOKEN_ID: int = 248069
     NEW_LINE_TOKEN_ID: int = 198
 
 

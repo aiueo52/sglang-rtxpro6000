@@ -275,6 +275,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         self._dl_tau = dl_tau()
         self._dl_enabled = self._dl_tau > 0
         self._pld_engine = None
+        self._think_guard = None
+        self._asc_think = None
         _validate_hostw_startup(server_args, target_worker.model_runner.model_config.hf_config)
         if self._vt_enabled and (self.topk != 1 or not _is_cuda):
             raise ValueError("VT requires CUDA and speculative_eagle_topk=1")
@@ -473,6 +475,57 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 sparse_rs=self.sparse_rs,
                 support_k=support_k,
             )
+
+        from sglang.srt.speculative.asc_think import (
+            asc_think_env_active,
+            init_asc_think_manager_from_env,
+        )
+        from sglang.srt.speculative.think_guard import think_guard_env_enabled
+
+        if _is_cuda and req_to_token_pool is not None:
+            tg_env = think_guard_env_enabled()
+            asc_env = asc_think_env_active()
+            if tg_env or asc_env:
+                self._ensure_think_guard(allow_draft_mask=tg_env)
+            if asc_env:
+                if self._think_guard is not None:
+                    self._think_guard._shared_with_asc = True
+                self._asc_think = init_asc_think_manager_from_env(
+                    device=self.device,
+                    req_pool_size=req_to_token_pool.req_to_token.shape[0],
+                    hidden_size=self.target_worker.model_config.hidden_size,
+                    model_config=self.target_worker.model_config,
+                    pool_in_think=(
+                        self._think_guard.pool_in_think
+                        if self._think_guard is not None
+                        else None
+                    ),
+                )
+
+    def _ensure_think_guard(self, *, allow_draft_mask: bool = False):
+        if self._think_guard is not None:
+            return self._think_guard
+        if not _is_cuda or self.req_to_token_pool is None:
+            return None
+        from sglang.srt.speculative.think_guard import (
+            ThinkGuardGPUEngine,
+            think_guard_config_from_env,
+        )
+
+        cfg = think_guard_config_from_env(model_config=self.target_worker.model_config)
+        if not allow_draft_mask:
+            cfg.draft_mask_enabled = False
+        self._think_guard = ThinkGuardGPUEngine(
+            device=self.device,
+            vocab_size=self.target_worker.model_config.vocab_size,
+            req_pool_size=self.req_to_token_pool.req_to_token.shape[0],
+            max_slots=max((get_schedule().max_running_requests or 4) * 2, 16),
+            cfg=cfg,
+            hot_token_id=getattr(self, "hot_token_id", None),
+            max_batch_size=max(get_schedule().max_running_requests or 4, 16),
+            max_verify_width=max(self.speculative_num_draft_tokens, 32),
+        )
+        return self._think_guard
 
     def init_attention_backends(self):
         with (
@@ -1757,6 +1810,14 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     logits = logits_output.next_token_logits
                     vocab = logits.shape[-1]
                     hb_partials = getattr(logits_output, "_hb_recur_partials", None)
+                    if (
+                        self._think_guard is not None
+                        and self._think_guard.draft_mask_enabled
+                    ):
+                        self._think_guard.apply_draft_mask(
+                            logits, forward_batch.req_pool_indices
+                        )
+                        hb_partials = None
                     if hb_partials is not None:
                         pkeys, pmax, psum = hb_partials
                         cta_bn = vocab // pmax.shape[1]
@@ -1955,6 +2016,15 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                         step_conf.copy_(top1_prob(logits_output.next_token_logits))
                     if self.sparse_rs:
                         hb_partials = getattr(logits_output, "_hb_recur_partials", None)
+                        if (
+                            self._think_guard is not None
+                            and self._think_guard.draft_mask_enabled
+                        ):
+                            self._think_guard.apply_draft_mask(
+                                logits_output.next_token_logits,
+                                forward_batch.req_pool_indices,
+                            )
+                            hb_partials = None
                         _, _, topk_p, topk_index = rs_draft_proposal_sparse(
                             next_token_logits=logits_output.next_token_logits,
                             temperatures=forward_batch.sampling_info.temperatures,
@@ -2129,6 +2199,19 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 ctxv.update_committed(tail_tokens, None, 1)
             if self._pld_engine is not None:
                 self._pld_engine.seed_prefill(batch, next_token_ids)
+            if self._think_guard is not None:
+                self._think_guard.seed_prefill(batch, next_token_ids)
+            else:
+                from sglang.srt.speculative.think_guard import (
+                    batch_requests_think_guard,
+                )
+
+                if batch_requests_think_guard(batch):
+                    tg = self._ensure_think_guard(allow_draft_mask=False)
+                    if tg is not None:
+                        tg.seed_prefill(batch, next_token_ids)
+            if self._asc_think is not None:
+                self._asc_think.seed_prefill_requests(batch)
             new_input_ids = torch.empty_like(batch.input_ids)
             pt = 0
             for i, extend_len in enumerate(batch.extend_lens):
@@ -2770,9 +2853,16 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 if self.speculative_algorithm.is_standalone()
                 else CaptureHiddenMode.FULL
             )
-            batch_output = self.target_worker.forward_batch_generation(
-                batch, capture_hidden_mode=target_capture_mode
-            )
+            asc_mgr = getattr(self.draft_worker, "_asc_think", None)
+            if asc_mgr is not None and asc_mgr.calib_enabled:
+                with asc_mgr.extend_calib_context(batch):
+                    batch_output = self.target_worker.forward_batch_generation(
+                        batch, capture_hidden_mode=target_capture_mode
+                    )
+            else:
+                batch_output = self.target_worker.forward_batch_generation(
+                    batch, capture_hidden_mode=target_capture_mode
+                )
 
             # Spec_v2 convention: batch.seq_lens = length BEFORE this iter's tokens.
             # Extend processed L prompt tokens; next verify iter expects same L.
@@ -2988,12 +3078,21 @@ class EAGLEWorkerV2(BaseSpecWorker):
         pld = getattr(self._draft_worker, "_pld_engine", None)
         if pld is not None:
             pld.on_tokens_committed_cpu(reqs)
+        tg = getattr(self._draft_worker, "_think_guard", None)
+        if tg is not None:
+            tg.on_tokens_committed_cpu(reqs)
+        asc = getattr(self._draft_worker, "_asc_think", None)
+        if asc is not None:
+            asc.clear_finished_requests(reqs)
 
     def clear_cache_pool(self):
         super().clear_cache_pool()
         pld = getattr(self._draft_worker, "_pld_engine", None)
         if pld is not None:
             pld.clear()
+        tg = getattr(self._draft_worker, "_think_guard", None)
+        if tg is not None:
+            tg.clear()
 
     def activate_step_by_batch(self, batch_size: int) -> None:
         if self.adaptive_controller is None:
@@ -3334,6 +3433,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
             metadata_ready_pre_pad=False,
             finalize_tree_path=True,
             grammar_barrier=grammar_barrier,
+            think_guard=getattr(self.draft_worker, "_think_guard", None),
         )
 
     def update_weights_from_tensor(self, recv_req: UpdateWeightsFromTensorReqInput):
