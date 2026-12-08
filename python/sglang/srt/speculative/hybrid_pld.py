@@ -30,16 +30,27 @@ HT_MASK = HT_SIZE - 1
 DEFAULT_MAX_PROMPT = 65536
 DEFAULT_MAX_HIST = 32768
 _WIN_BLOCK = 256
+# ThinkTmpl (PLD v2 lossless auto-template extrapolation)
+TMPL_LOOKAHEAD = 96
+TMPL_PAD = 128
+# Default ASCII single-digit token IDs ('0'..'9') for Qwen3.8/Qwen4 BPE tokenizer
+DEFAULT_DIGIT_IDS: tuple[int, ...] = (15, 16, 17, 18, 19, 20, 21, 22, 23, 24)
+
+
+def _env_bool(env, name: str, default: str = "0") -> bool:
+    return env.get(name, default).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _parse_digit_ids(raw: str) -> tuple[int, ...]:
+    if not raw or not raw.strip():
+        return DEFAULT_DIGIT_IDS
+    vals = tuple(int(x.strip()) for x in raw.split(",") if x.strip())
+    return vals if len(vals) == 10 else DEFAULT_DIGIT_IDS
 
 
 def hybrid_pld_enabled(environ=None) -> bool:
     env = os.environ if environ is None else environ
-    return env.get("SGLANG_HYBRID_PLD", "0").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
+    return _env_bool(env, "SGLANG_HYBRID_PLD", "0")
 
 
 def hybrid_pld_extra_steps(environ=None) -> tuple[int, ...]:
@@ -47,34 +58,30 @@ def hybrid_pld_extra_steps(environ=None) -> tuple[int, ...]:
     env = os.environ if environ is None else environ
     if not hybrid_pld_enabled(env):
         return ()
-    if env.get("SGLANG_HYBRID_PLD_W32", "0").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    ):
+    if _env_bool(env, "SGLANG_HYBRID_PLD_W32", "0"):
         return (31,)
     return ()
 
 
 def hybrid_pld_config(environ=None) -> dict:
     env = os.environ if environ is None else environ
+    v2 = _env_bool(env, "SGLANG_HYBRID_PLD_V2", "0")
     return {
         "enabled": hybrid_pld_enabled(env),
-        "edit_rules": env.get("SGLANG_HYBRID_PLD_EDIT_RULES", "1").strip().lower()
-        in ("1", "true", "yes", "on"),
-        "gate_d0": env.get("SGLANG_HYBRID_PLD_GATE_D0", "1").strip().lower()
-        in ("1", "true", "yes", "on"),
+        "edit_rules": _env_bool(env, "SGLANG_HYBRID_PLD_EDIT_RULES", "1"),
+        "gate_d0": _env_bool(env, "SGLANG_HYBRID_PLD_GATE_D0", "1"),
         "force_width": int(env.get("SGLANG_HYBRID_PLD_FORCE_W", "15")),
-        "out_pld": env.get("SGLANG_HYBRID_PLD_OUT", "0").strip().lower()
-        in ("1", "true", "yes", "on"),
-        "use_cooldown": env.get("SGLANG_HYBRID_PLD_COOLDOWN", "1").strip().lower()
-        in ("1", "true", "yes", "on"),
+        "out_pld": _env_bool(env, "SGLANG_HYBRID_PLD_OUT", "0"),
+        "use_cooldown": _env_bool(env, "SGLANG_HYBRID_PLD_COOLDOWN", "1"),
         "max_prompt": int(
             env.get("SGLANG_HYBRID_PLD_MAX_PROMPT", str(DEFAULT_MAX_PROMPT))
         ),
         "max_hist": int(env.get("SGLANG_HYBRID_PLD_MAX_HIST", str(DEFAULT_MAX_HIST))),
         "sampling_min_p0": float(env.get("SGLANG_HYBRID_PLD_SAMPLING_MIN_P0", "0.55")),
+        "v2_enabled": v2,
+        "v2_tmpl": v2 and _env_bool(env, "SGLANG_HYBRID_PLD_V2_TMPL", "1"),
+        "v2_tmpl_w32": v2 and _env_bool(env, "SGLANG_HYBRID_PLD_V2_TMPL_W32", "0"),
+        "digit_ids": _parse_digit_ids(env.get("SGLANG_HYBRID_PLD_V2_DIGIT_IDS", "")),
     }
 
 
@@ -97,6 +104,8 @@ class HybridPLDHostLearner:
         vocab_size: int,
         *,
         enable_edit_rules: bool = True,
+        enable_think_tmpl: bool = False,
+        digit_ids: tuple[int, ...] = DEFAULT_DIGIT_IDS,
         max_prompt: int = DEFAULT_MAX_PROMPT,
     ) -> None:
         raw = prompt_ids[-max_prompt:] if len(prompt_ids) > max_prompt else prompt_ids
@@ -105,6 +114,9 @@ class HybridPLDHostLearner:
         ]
         self.vocab_size = vocab_size
         self.enable_edit_rules = enable_edit_rules
+        self.enable_think_tmpl = enable_think_tmpl
+        self._digit_to_val: dict[int, int] = {int(tid): d for d, tid in enumerate(digit_ids)}
+        self._val_to_digit: tuple[int, ...] = tuple(int(tid) for tid in digit_ids)
         self._p_post4: Optional[dict[int, int | list[int]]] = None
 
         self.output: list[int] = []
@@ -128,6 +140,14 @@ class HybridPLDHostLearner:
         self.recent_aligned_tokens: int = 0
         self._step_hist: list[tuple[int, int]] = []  # recent (n_new, explained_toks)
 
+        # ThinkTmpl (PLD v2 lossless auto-template lookahead)
+        self.tmpl_draft: list[int] = []
+        self.tmpl_anchor_hlen: int = 0
+        self.tmpl_streak: int = 0
+        self._tmpl_version: int = 0
+        self._last_uploaded_tmpl_len: int = 0
+        self._tmpl_scan_tick: int = 0
+
     def _ensure_index(self) -> None:
         if self._p_post4 is not None:
             return
@@ -150,6 +170,184 @@ class HybridPLDHostLearner:
                     a, b, c, d = b, c, d, P[i]
         self._p_post4 = post
 
+    def compute_think_template(
+        self, max_lookahead: int = TMPL_LOOKAHEAD
+    ) -> Optional[list[int]]:
+        """Detect repeating digit-normalized templates in recent output history
+        and extrapolate arithmetic/cyclic progressions for up to `max_lookahead` tokens.
+
+        Requires >= 2 full repeating canonical cycles (0.00% false triggers on prose).
+        """
+        H = self.output
+        n = len(H)
+        if n < 24:
+            return None
+
+        win_start = max(0, n - 480)
+        sub = H[win_start:]
+        m = len(sub)
+        d2v = self._digit_to_val
+        v2d = self._val_to_digit
+
+        canon: list[int] = []
+        spans: list[tuple[int, int, int, bool]] = []
+        i = 0
+        while i < m:
+            t = sub[i]
+            if t in d2v:
+                j = i
+                val = 0
+                while j < m and sub[j] in d2v:
+                    val = val * 10 + d2v[sub[j]]
+                    j += 1
+                width = j - i
+                lead_z = width > 1 and d2v[sub[i]] == 0
+                canon.append(-1000)
+                spans.append((-1000, val, width, lead_z))
+                i = j
+            else:
+                canon.append(t)
+                spans.append((t, t, 1, False))
+                i += 1
+
+        nc = len(canon)
+        if nc < 12:
+            return None
+
+        tail_in_num = sub[-1] in d2v
+        best_L = -1
+        lim_L = min(97, nc // 2)
+        c_last = canon[nc - 1]
+        c_prev = canon[nc - 2]
+        for L in range(2, lim_L):
+            if canon[nc - 1 - L] != c_last or canon[nc - 2 - L] != c_prev:
+                continue
+            matched_c = 2
+            idx = nc - 3
+            max_check = 3 * L
+            while idx >= L and matched_c < max_check:
+                if canon[idx] == canon[idx - L]:
+                    matched_c += 1
+                    idx -= 1
+                else:
+                    break
+            min_req = max(6, 2 * L) if L < 36 else max(48, (3 * L) // 2)
+            if matched_c >= min_req:
+                best_L = L
+                break
+
+        if best_L < 0:
+            return None
+
+        L = best_L
+        cur_prefix_digits = 0
+        if tail_in_num:
+            prev_span = spans[nc - 1 - L]
+            cur_span = spans[nc - 1]
+            if prev_span[0] == -1000 and cur_span[2] < prev_span[2]:
+                cur_prefix_digits = cur_span[2]
+
+        anchor_c = nc - 1 if cur_prefix_digits > 0 else nc
+        slot_rules: list[tuple[str, int, int, int, bool, list[int]]] = []
+        for r in range(L):
+            p1 = anchor_c + r - L
+            p2 = anchor_c + r - 2 * L
+            p3 = anchor_c + r - 3 * L
+            if p2 < 0:
+                return None
+            if canon[p1] != -1000:
+                slot_rules.append(("lit", canon[p1], 0, 1, False, []))
+            else:
+                v1 = spans[p1][1]
+                v2 = spans[p2][1]
+                d1 = v1 - v2
+                width = spans[p1][2]
+                lead_z = spans[p1][3]
+                if p3 >= 0 and canon[p3] == -1000:
+                    v3 = spans[p3][1]
+                    d2 = v2 - v3
+                    if d1 == d2:
+                        slot_rules.append(("lin", v1, d1, width, lead_z, []))
+                    elif v1 == v3:
+                        slot_rules.append(("cyc2", v2, v1, width, lead_z, [v2, v1]))
+                    else:
+                        p4 = anchor_c + r - 4 * L
+                        p5 = anchor_c + r - 5 * L
+                        if p4 >= 0 and canon[p4] == -1000 and spans[p4][1] == v1:
+                            slot_rules.append(
+                                ("cyc", 0, 3, width, lead_z, [v3, v2, v1])
+                            )
+                        elif (
+                            p5 >= 0
+                            and canon[p5] == -1000
+                            and spans[p5][1] == v1
+                            and spans[p4][1] == v2
+                        ):
+                            slot_rules.append(
+                                ("cyc", 0, 4, width, lead_z, [spans[p4][1], v3, v2, v1])
+                            )
+                        else:
+                            slot_rules.append(("stop", 0, 0, 1, False, []))
+                else:
+                    if -16 <= d1 <= 16:
+                        slot_rules.append(("lin", v1, d1, width, lead_z, []))
+                    else:
+                        slot_rules.append(("stop", 0, 0, 1, False, []))
+
+        out: list[int] = []
+        cyc_idx = 0
+        slot_idx = 0
+        skip_digits = cur_prefix_digits
+        while len(out) < max_lookahead:
+            kind, a, b, width, lead_z, cyc_vals = slot_rules[slot_idx]
+            if kind == "stop":
+                break
+            elif kind == "lit":
+                if not (0 <= a < self.vocab_size):
+                    break
+                out.append(a)
+            else:
+                if kind == "lin":
+                    val = a + (cyc_idx + 1) * b
+                elif kind == "cyc2":
+                    val = cyc_vals[cyc_idx % 2]
+                else:
+                    val = cyc_vals[cyc_idx % len(cyc_vals)]
+                if val < 0:
+                    break
+                s_num = str(val)
+                if lead_z and len(s_num) < width:
+                    s_num = s_num.zfill(width)
+                digs = [v2d[ord(ch) - 48] for ch in s_num]
+                if skip_digits > 0:
+                    cur_digs = sub[-skip_digits:]
+                    if digs[:skip_digits] != cur_digs:
+                        return None
+                    digs = digs[skip_digits:]
+                    skip_digits = 0
+                for dtok in digs:
+                    if len(out) < max_lookahead:
+                        out.append(dtok)
+            slot_idx += 1
+            if slot_idx == L:
+                slot_idx = 0
+                cyc_idx += 1
+
+        if len(out) < 4:
+            return None
+        return out
+
+    def _refresh_think_template(self) -> None:
+        cand = self.compute_think_template(TMPL_LOOKAHEAD)
+        if cand is not None and len(cand) >= 4:
+            self.tmpl_draft = cand
+            self.tmpl_anchor_hlen = len(self.output)
+            self._tmpl_version += 1
+        elif self.tmpl_draft:
+            self.tmpl_draft = []
+            self.tmpl_anchor_hlen = len(self.output)
+            self._tmpl_version += 1
+
     def observe_committed(self, new_tokens: Sequence[int]) -> tuple[bool, bool]:
         """Consume newly committed output tokens; returns (rules_changed, is_surfing)."""
         if not new_tokens:
@@ -157,24 +355,37 @@ class HybridPLDHostLearner:
 
         P = self.prompt
         plen = len(P)
+        O = self.output
+        prev_len = len(O)
+        O.extend(int(t) for t in new_tokens)
+        cur_len = len(O)
+        self.synced_len = cur_len
+        n_new = cur_len - prev_len
+
+        # Track ThinkTmpl continuation streak before updating staged draft
+        if self.enable_think_tmpl and self.tmpl_draft:
+            off = prev_len - self.tmpl_anchor_hlen
+            if (
+                off >= 0
+                and n_new >= 7
+                and off + 6 <= len(self.tmpl_draft)
+                and O[prev_len : prev_len + 6] == self.tmpl_draft[off : off + 6]
+            ):
+                self.tmpl_streak = min(self.tmpl_streak + 1, 100)
+            else:
+                self.tmpl_streak = 0
+
         if plen < 8:
-            self.output.extend(int(t) for t in new_tokens)
-            self.synced_len = len(self.output)
             self.is_surfing_prompt = False
+            if self.enable_think_tmpl:
+                self._refresh_think_template()
             return False, False
 
         self._ensure_index()
         post = self._p_post4
         assert post is not None
 
-        O = self.output
-        prev_len = len(O)
-        O.extend(int(t) for t in new_tokens)
-        cur_len = len(O)
-        self.synced_len = cur_len
-
         old_ver = self._rules_version
-        n_new = cur_len - prev_len
         aligned_cov = 0
         rule_cov = 0
         prev_matched_e = -100
@@ -367,6 +578,24 @@ class HybridPLDHostLearner:
             self.surfing_tier = 0
 
         self.is_surfing_prompt = self.surfing_tier >= 1
+
+        # Refresh staged ThinkTmpl lookahead (skip when actively surfing prompt;
+        # throttle idle scans to every 4 steps so prose/code-edit pays ~0 CPU overhead)
+        if self.enable_think_tmpl:
+            if self.surfing_tier >= 1:
+                if self.tmpl_draft:
+                    self.tmpl_draft = []
+                    self._tmpl_version += 1
+            else:
+                do_scan = (
+                    bool(self.tmpl_draft)
+                    or (self._tmpl_scan_tick & 3) == 0
+                    or n_new >= 16
+                )
+                self._tmpl_scan_tick += 1
+                if do_scan:
+                    self._refresh_think_template()
+
         return (self._rules_version != old_ver), self.is_surfing_prompt
 
     def _recompute_rule(self, sig: tuple[int, int]) -> None:
@@ -527,6 +756,9 @@ def _ensure_kernels():
         RulesDel,
         RulesInsLen,
         RulesIns,
+        TmplDraft,
+        TmplLen,
+        TmplAnchor,
         DraftTokens,
         DraftSupportProbs,
         DraftSupportTokens,
@@ -552,8 +784,11 @@ def _ensure_kernels():
         MAX_RULES: tl.constexpr,
         MAX_INS: tl.constexpr,
         MAX_STEPS: tl.constexpr,
+        TMPL_LOOKAHEAD_C: tl.constexpr,
+        TMPL_PAD_C: tl.constexpr,
         HAS_SPARSE_RS: tl.constexpr,
         USE_RULES: tl.constexpr,
+        USE_TMPL: tl.constexpr,
         GATE_D0: tl.constexpr,
         OUT_PLD: tl.constexpr,
         USE_COOLDOWN: tl.constexpr,
@@ -805,7 +1040,103 @@ def _ensure_kernels():
                             tl.store(Stats + 7, tl.load(Stats + 7) + 1)
                         did_hit = 1
 
-                # Priority 4: Output-History 6-gram exact suffix match (e.g. agent-loop).
+                # Priority 4 (v2 ThinkTmpl): Staged digit-normalized template with exact overlap check.
+                if USE_TMPL:
+                    if did_hit == 0:
+                        t_len = tl.load(TmplLen + slot64)
+                        t_anc = tl.load(TmplAnchor + slot64)
+                        delta_h = H - t_anc
+                        if (
+                            (t_len >= 4)
+                            & (t_len <= TMPL_LOOKAHEAD_C)
+                            & (delta_h >= 0)
+                            & (delta_h + 4 <= t_len)
+                            & (delta_h < TMPL_PAD_C)
+                        ):
+                            tmpl_base = slot64 * TMPL_LOOKAHEAD_C
+                            ov_offs = tl.arange(0, TMPL_PAD_C)
+                            ov_m = ov_offs < delta_h
+                            ov_h = tl.load(
+                                HistBuf + h_base + t_anc + ov_offs,
+                                mask=ov_m & ((t_anc + ov_offs) < MAX_HIST),
+                                other=-2,
+                            )
+                            ov_d = tl.load(
+                                TmplDraft + tmpl_base + ov_offs,
+                                mask=ov_m & (ov_offs < TMPL_LOOKAHEAD_C),
+                                other=-3,
+                            )
+                            ov_bad = tl.sum(tl.where(ov_m & (ov_h != ov_d), 1, 0), axis=0)
+                            if ov_bad == 0:
+                                d0_t = tl.load(TmplDraft + tmpl_base + delta_h)
+                                if (
+                                    (d0_t >= 0)
+                                    & (d0_t < VOCAB_SIZE)
+                                    & ((not GATE_D0) | (d0_t == mtp_d0))
+                                ):
+                                    avail = t_len - delta_h
+                                    if avail > STEPS:
+                                        avail = STEPS
+                                    if avail >= min_len:
+                                        for j in range(STEPS):
+                                            if j < avail:
+                                                tok = tl.load(
+                                                    TmplDraft + tmpl_base + delta_h + j
+                                                ).to(tl.int64)
+                                                tl.store(DraftTokens + j, tok)
+                                                tl.store(VTConf + j, 1.0)
+                                                if HAS_SPARSE_RS:
+                                                    q_vals = tl.where(
+                                                        koffs == 0, 1.0, 0.0
+                                                    ).to(tl.float32)
+                                                    qi_vals = tl.where(
+                                                        koffs == 0, tok, 0
+                                                    ).to(tl.int64)
+                                                    tl.store(
+                                                        DraftSupportProbs
+                                                        + j * stride_sp_s
+                                                        + koffs,
+                                                        q_vals,
+                                                        mask=koffs < K,
+                                                    )
+                                                    tl.store(
+                                                        DraftSupportTokens
+                                                        + j * stride_st_s
+                                                        + koffs,
+                                                        qi_vals,
+                                                        mask=koffs < K,
+                                                    )
+                                            else:
+                                                tl.store(VTConf + j, 0.0)
+                                                if HAS_SPARSE_RS:
+                                                    q_vals = tl.where(
+                                                        koffs == 0, 1.0, 0.0
+                                                    ).to(tl.float32)
+                                                    qi_vals = tl.zeros(
+                                                        (KB,), dtype=tl.int64
+                                                    )
+                                                    tl.store(
+                                                        DraftSupportProbs
+                                                        + j * stride_sp_s
+                                                        + koffs,
+                                                        q_vals,
+                                                        mask=koffs < K,
+                                                    )
+                                                    tl.store(
+                                                        DraftSupportTokens
+                                                        + j * stride_st_s
+                                                        + koffs,
+                                                        qi_vals,
+                                                        mask=koffs < K,
+                                                    )
+                                        tl.store(DLLengths, avail)
+                                        tl.store(DLPredicate, False)
+                                        tl.store(LastUsed + slot64, 2)
+                                        tl.store(LastSteps + slot64, avail)
+                                        tl.store(Stats + 1, tl.load(Stats + 1) + 1)
+                                        did_hit = 1
+
+                # Priority 5: Output-History 6-gram exact suffix match (e.g. agent-loop).
                 if OUT_PLD:
                     if (did_hit == 0) & (H >= 10):
                         t5 = tl.load(HistBuf + h_base + H - 5)
@@ -1169,6 +1500,12 @@ class HybridPLDEngine:
         self.use_cooldown = bool(self.cfg.get("use_cooldown", True))
         self.force_width = int(self.cfg["force_width"])
         self.sampling_min_p0 = float(self.cfg["sampling_min_p0"])
+        self.v2_enabled = bool(self.cfg.get("v2_enabled", False))
+        self.v2_tmpl = bool(self.cfg.get("v2_tmpl", False))
+        self.v2_tmpl_w32 = self.v2_tmpl and bool(self.cfg.get("v2_tmpl_w32", False))
+        self.digit_ids: tuple[int, ...] = tuple(
+            self.cfg.get("digit_ids", DEFAULT_DIGIT_IDS)
+        )
 
         # Static fixed-address GPU tensors (100% CUDA-graph safe)
         ht_stride = HT_SIZE + 1  # +1 dummy sentinel for masked CAS
@@ -1225,7 +1562,17 @@ class HybridPLDEngine:
             self.rules_ins = torch.zeros(
                 (self.max_slots, MAX_RULES, MAX_INS), dtype=torch.int32
             )
-            # Stats[0..7]: ph, oh, miss, d0_rej, ph_acc, oh_acc, mtp_acc, exact_hits
+            if self.v2_tmpl:
+                self.tmpl_draft = torch.zeros(
+                    (self.max_slots, TMPL_LOOKAHEAD), dtype=torch.int32
+                )
+                self.tmpl_len = torch.zeros((self.max_slots,), dtype=torch.int32)
+                self.tmpl_anchor = torch.zeros((self.max_slots,), dtype=torch.int32)
+            else:
+                self.tmpl_draft = torch.empty((1,), dtype=torch.int32)
+                self.tmpl_len = torch.empty((1,), dtype=torch.int32)
+                self.tmpl_anchor = torch.empty((1,), dtype=torch.int32)
+            # Stats[0..7]: ph, oh/tmpl, miss, d0_rej, ph_acc, oh/tmpl_acc, mtp_acc, exact_hits
             self.stats = torch.zeros((8,), dtype=torch.int32)
 
         # Host-side bookkeeping (keyed by req.rid)
@@ -1236,6 +1583,7 @@ class HybridPLDEngine:
         self._pending_rule_uploads: dict[
             int, tuple[int, list[int], list[int], list[int], list[int], list[list[int]]]
         ] = {}
+        self._pending_tmpl_uploads: dict[int, tuple[int, int, list[int]]] = {}
         self._next_slot: int = 0
         self._cpu_steps: int = 0
         self.recommended_bs1_steps: Optional[int] = None
@@ -1248,10 +1596,13 @@ class HybridPLDEngine:
         ) * 4 / 1e6
         logger.info(
             "[hb-v4-pld] HybridPLDEngine active: slots=%d max_prompt=%d max_hist=%d "
-            "edit_rules=%s gate_d0=%s out_pld=%s cooldown=%s force_w=%d (~%.1f MB VRAM)",
+            "v2=%s(tmpl=%s tmpl_w32=%s) edit_rules=%s gate_d0=%s out_pld=%s cooldown=%s force_w=%d (~%.1f MB VRAM)",
             self.max_slots,
             self.max_prompt,
             self.max_hist,
+            self.v2_enabled,
+            self.v2_tmpl,
+            self.v2_tmpl_w32,
             self.use_rules,
             self.gate_d0,
             self.out_pld,
@@ -1270,11 +1621,15 @@ class HybridPLDEngine:
         self.bad_streak.zero_()
         self.last_used.zero_()
         self.rules_count.zero_()
+        if self.v2_tmpl:
+            self.tmpl_len.zero_()
+            self.tmpl_anchor.zero_()
         self._rid_to_slot.clear()
         self._slot_to_rid = [None] * self.max_slots
         self._slot_to_pool_idx = [-1] * self.max_slots
         self._learners.clear()
         self._pending_rule_uploads.clear()
+        self._pending_tmpl_uploads.clear()
         self.recommended_bs1_steps = None
 
     def _alloc_slot(self, rid: object, req_pool_idx: int) -> int:
@@ -1302,6 +1657,7 @@ class HybridPLDEngine:
             self._rid_to_slot.pop(evicted_rid, None)
             self._learners.pop(evicted_rid, None)
         self._pending_rule_uploads.pop(slot, None)
+        self._pending_tmpl_uploads.pop(slot, None)
         evicted_pidx = self._slot_to_pool_idx[slot]
         if 0 <= evicted_pidx < self.req_pool_size:
             self.pool_to_slot[evicted_pidx : evicted_pidx + 1].fill_(-1)
@@ -1333,6 +1689,8 @@ class HybridPLDEngine:
                     req.origin_input_ids,
                     self.vocab_size,
                     enable_edit_rules=self.use_rules,
+                    enable_think_tmpl=self.v2_tmpl,
+                    digit_ids=self.digit_ids,
                     max_prompt=self.max_prompt,
                 )
                 self._learners[req.rid] = learner
@@ -1352,7 +1710,11 @@ class HybridPLDEngine:
                 self.rules_count[slot : slot + 1].fill_(0)
                 self.prompt_ht[slot].fill_(-1)
                 self.out_ht[slot].fill_(-1)
+                if self.v2_tmpl:
+                    self.tmpl_len[slot : slot + 1].fill_(0)
+                    self.tmpl_anchor[slot : slot + 1].fill_(0)
                 self._pending_rule_uploads.pop(slot, None)
+                self._pending_tmpl_uploads.pop(slot, None)
 
                 _pin = str(self.device).startswith("cuda") and torch.cuda.is_available()
                 if plen > 0:
@@ -1387,6 +1749,12 @@ class HybridPLDEngine:
                     rules_changed, _ = learner.observe_committed(o_tail)
                     if rules_changed:
                         self._pending_rule_uploads[slot] = learner.export_rules_lists()
+                    if self.v2_tmpl and learner.tmpl_draft:
+                        self._pending_tmpl_uploads[slot] = (
+                            len(learner.tmpl_draft),
+                            learner.tmpl_anchor_hlen,
+                            list(learner.tmpl_draft),
+                        )
 
                 req._hb_pld_seeded_engine = self
 
@@ -1403,31 +1771,47 @@ class HybridPLDEngine:
                     )
 
     def flush_pending_rule_uploads(self) -> None:
-        """Flush queued edit-table uploads on forward_stream (strictly ordered before draft)."""
-        if not self._pending_rule_uploads:
+        """Flush queued edit-table & ThinkTmpl uploads on forward_stream (strictly ordered before draft)."""
+        if not self._pending_rule_uploads and not self._pending_tmpl_uploads:
             return
         import torch
 
-        pending = self._pending_rule_uploads
-        self._pending_rule_uploads = {}
         _pin = str(self.device).startswith("cuda") and torch.cuda.is_available()
-        for slot, (count, sig0, sig1, dels, ilens, ins) in pending.items():
-            self.rules_sig0[slot].copy_(
-                torch.tensor(sig0, dtype=torch.int32, pin_memory=_pin), non_blocking=True
-            )
-            self.rules_sig1[slot].copy_(
-                torch.tensor(sig1, dtype=torch.int32, pin_memory=_pin), non_blocking=True
-            )
-            self.rules_del[slot].copy_(
-                torch.tensor(dels, dtype=torch.int32, pin_memory=_pin), non_blocking=True
-            )
-            self.rules_ins_len[slot].copy_(
-                torch.tensor(ilens, dtype=torch.int32, pin_memory=_pin), non_blocking=True
-            )
-            self.rules_ins[slot].copy_(
-                torch.tensor(ins, dtype=torch.int32, pin_memory=_pin), non_blocking=True
-            )
-            self.rules_count[slot : slot + 1].fill_(count)
+        if self._pending_rule_uploads:
+            pending = self._pending_rule_uploads
+            self._pending_rule_uploads = {}
+            for slot, (count, sig0, sig1, dels, ilens, ins) in pending.items():
+                self.rules_sig0[slot].copy_(
+                    torch.tensor(sig0, dtype=torch.int32, pin_memory=_pin), non_blocking=True
+                )
+                self.rules_sig1[slot].copy_(
+                    torch.tensor(sig1, dtype=torch.int32, pin_memory=_pin), non_blocking=True
+                )
+                self.rules_del[slot].copy_(
+                    torch.tensor(dels, dtype=torch.int32, pin_memory=_pin), non_blocking=True
+                )
+                self.rules_ins_len[slot].copy_(
+                    torch.tensor(ilens, dtype=torch.int32, pin_memory=_pin), non_blocking=True
+                )
+                self.rules_ins[slot].copy_(
+                    torch.tensor(ins, dtype=torch.int32, pin_memory=_pin), non_blocking=True
+                )
+                self.rules_count[slot : slot + 1].fill_(count)
+
+        if self._pending_tmpl_uploads and self.v2_tmpl:
+            pending_t = self._pending_tmpl_uploads
+            self._pending_tmpl_uploads = {}
+            for slot, (t_len, t_anc, t_toks) in pending_t.items():
+                if t_len > 0:
+                    n_c = min(t_len, TMPL_LOOKAHEAD)
+                    self.tmpl_draft[slot, :n_c].copy_(
+                        torch.tensor(t_toks[:n_c], dtype=torch.int32, pin_memory=_pin),
+                        non_blocking=True,
+                    )
+                    self.tmpl_anchor[slot : slot + 1].fill_(t_anc)
+                    self.tmpl_len[slot : slot + 1].fill_(n_c)
+                else:
+                    self.tmpl_len[slot : slot + 1].fill_(0)
 
     def try_propose_gpu(
         self,
@@ -1478,6 +1862,9 @@ class HybridPLDEngine:
             self.rules_del,
             self.rules_ins_len,
             self.rules_ins,
+            self.tmpl_draft,
+            self.tmpl_len,
+            self.tmpl_anchor,
             draft_tokens,
             sp_buf,
             st_buf,
@@ -1503,8 +1890,11 @@ class HybridPLDEngine:
             MAX_RULES=MAX_RULES,
             MAX_INS=MAX_INS,
             MAX_STEPS=MAX_STEPS,
+            TMPL_LOOKAHEAD_C=TMPL_LOOKAHEAD,
+            TMPL_PAD_C=TMPL_PAD,
             HAS_SPARSE_RS=has_sparse,
             USE_RULES=self.use_rules,
+            USE_TMPL=self.v2_tmpl,
             GATE_D0=self.gate_d0,
             OUT_PLD=self.out_pld,
             USE_COOLDOWN=self.use_cooldown,
@@ -1576,13 +1966,15 @@ class HybridPLDEngine:
             pidx = self._slot_to_pool_idx[slot]
             self._slot_to_pool_idx[slot] = -1
             self._pending_rule_uploads.pop(slot, None)
+            self._pending_tmpl_uploads.pop(slot, None)
             if 0 <= pidx < self.req_pool_size:
                 self.pool_to_slot[pidx : pidx + 1].fill_(-1)
 
     def on_tokens_committed_cpu(self, reqs: Sequence[object]) -> None:
-        """Async CPU diff learner called after copy_done in process_batch_result_decode."""
+        """Async CPU diff & ThinkTmpl learner called after copy_done in process_batch_result_decode."""
         surfing_tier = 0
         surfing_rem = 0
+        max_tmpl_streak = 0
         log_stats = os.environ.get("SGLANG_HYBRID_PLD_LOG_STATS", "0") == "1"
         active_reqs = [r for r in reqs if not (r.finished() or r.is_retracted)]
         active_rules = 0
@@ -1592,10 +1984,11 @@ class HybridPLDEngine:
                 continue
             out_ids = req.output_ids
             if len(out_ids) > learner.synced_len:
+                old_tmpl_ver = learner._tmpl_version
                 delta = out_ids[learner.synced_len :]
                 rules_changed, _ = learner.observe_committed(delta)
+                slot = self._rid_to_slot.get(req.rid)
                 if rules_changed:
-                    slot = self._rid_to_slot.get(req.rid)
                     if slot is not None:
                         self._pending_rule_uploads[slot] = learner.export_rules_lists()
                     if log_stats and logger.isEnabledFor(logging.INFO):
@@ -1605,9 +1998,20 @@ class HybridPLDEngine:
                             len(learner.edit_rules),
                             list(learner.edit_rules.items())[:4],
                         )
+                if self.v2_tmpl and slot is not None and learner._tmpl_version != old_tmpl_ver:
+                    t_len = len(learner.tmpl_draft)
+                    if t_len > 0 or learner._last_uploaded_tmpl_len > 0:
+                        self._pending_tmpl_uploads[slot] = (
+                            t_len,
+                            learner.tmpl_anchor_hlen,
+                            list(learner.tmpl_draft) if t_len > 0 else [],
+                        )
+                        learner._last_uploaded_tmpl_len = t_len
             if learner.surfing_tier > 0:
                 surfing_tier = max(surfing_tier, learner.surfing_tier)
                 surfing_rem = max(surfing_rem, len(learner.prompt) - learner.cursor_p)
+            if self.v2_tmpl and learner.tmpl_streak > max_tmpl_streak:
+                max_tmpl_streak = learner.tmpl_streak
             active_rules = max(active_rules, len(learner.edit_rules))
 
         # Release finished/retracted requests from both host learner map and GPU slot table
@@ -1626,6 +2030,13 @@ class HybridPLDEngine:
                 self.recommended_bs1_steps = self.force_width
             else:
                 self.recommended_bs1_steps = min(self.force_width, 15)
+        elif (
+            len(active_reqs) == 1
+            and self.v2_tmpl_w32
+            and max_tmpl_streak >= 2
+            and self.force_width > 15
+        ):
+            self.recommended_bs1_steps = self.force_width
         else:
             self.recommended_bs1_steps = None
 

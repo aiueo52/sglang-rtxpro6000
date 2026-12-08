@@ -137,6 +137,12 @@ case "$FLASH_NEXT_EDITION" in
     EDITION_SM120_FUSED_ROUTER=0
     EDITION_SM120_GREEN_CTX=0
     EDITION_HC_PREFILL_FUSED="bf16"
+    EDITION_DRAFT_FIFO_OPT_VOCAB=0
+    EDITION_DRAFT_TEMP_CAL=0
+    EDITION_HYBRID_PLD_V2=0
+    EDITION_GDN_TREE_WY=0
+    EDITION_LUMOTREE_PLE=0
+    EDITION_GRAFT_HYBRID_TREE=0
     ;;
   super)
     EDITION_OEA=0
@@ -172,6 +178,12 @@ case "$FLASH_NEXT_EDITION" in
     EDITION_SM120_FUSED_ROUTER=0
     EDITION_SM120_GREEN_CTX=0
     EDITION_HC_PREFILL_FUSED="fp8"
+    EDITION_DRAFT_FIFO_OPT_VOCAB=0
+    EDITION_DRAFT_TEMP_CAL=0
+    EDITION_HYBRID_PLD_V2=0
+    EDITION_GDN_TREE_WY=0
+    EDITION_LUMOTREE_PLE=0
+    EDITION_GRAFT_HYBRID_TREE=0
     ;;
   hyper|hyperpro)
     EDITION_OEA=1
@@ -207,6 +219,14 @@ case "$FLASH_NEXT_EDITION" in
     EDITION_SM120_FUSED_ROUTER=0
     EDITION_SM120_GREEN_CTX=0
     EDITION_HC_PREFILL_FUSED="fp8"
+    # Lossless PLD v2 ThinkTmpl ON by default for hyper/hyperpro (normal/super keep OFF);
+    # TreeWY / LumoTree / Graft, FIFO-32K, and Draft TempCal ship as opt-in default OFF.
+    EDITION_DRAFT_FIFO_OPT_VOCAB=0
+    EDITION_DRAFT_TEMP_CAL=0
+    EDITION_HYBRID_PLD_V2=1
+    EDITION_GDN_TREE_WY=0
+    EDITION_LUMOTREE_PLE=0
+    EDITION_GRAFT_HYBRID_TREE=0
     ;;
   hyperloop)
     # Non-pro (standard RadixArk Qwen3.8-Flash-Next NVFP4 base, no ThinkingCap):
@@ -246,6 +266,12 @@ case "$FLASH_NEXT_EDITION" in
     EDITION_SM120_FUSED_ROUTER=0
     EDITION_SM120_GREEN_CTX=0
     EDITION_HC_PREFILL_FUSED="fp8"
+    EDITION_DRAFT_FIFO_OPT_VOCAB=0
+    EDITION_DRAFT_TEMP_CAL=0
+    EDITION_HYBRID_PLD_V2=1
+    EDITION_GDN_TREE_WY=0
+    EDITION_LUMOTREE_PLE=0
+    EDITION_GRAFT_HYBRID_TREE=0
     ;;
   *) echo "[serve-fast] FLASH_NEXT_EDITION must be normal, super, hyper, hyperpro or hyperloop" >&2; exit 2 ;;
 esac
@@ -817,10 +843,33 @@ if [ "$ORIG_PROFILE" = wa ]; then
     else
       export SGLANG_HYBRID_PLD_FORCE_W="${SGLANG_HYBRID_PLD_FORCE_W:-15}"
     fi
+    # Lossless PLD v2 ThinkTmpl (TMPL_W32=0; hyper/hyperpro/hyperloop default ON, normal/super OFF).
+    export SGLANG_HYBRID_PLD_V2="${SGLANG_HYBRID_PLD_V2:-$EDITION_HYBRID_PLD_V2}"
+    export SGLANG_HYBRID_PLD_V2_TMPL="${SGLANG_HYBRID_PLD_V2_TMPL:-1}"
+    export SGLANG_HYBRID_PLD_V2_TMPL_W32="${SGLANG_HYBRID_PLD_V2_TMPL_W32:-0}"
   else
     export SGLANG_HYBRID_PLD_W32=0
+    export SGLANG_HYBRID_PLD_V2=0
   fi
 fi
+# Opt-in same-budget Dynamic Hybrid Tree (TreeWY + LumoTree PLE/QSA + Graft, W in {4, 8}, lossless; default OFF).
+export SGLANG_GDN_TREE_WY="${SGLANG_GDN_TREE_WY:-$EDITION_GDN_TREE_WY}"
+export SGLANG_LUMOTREE_PLE="${SGLANG_LUMOTREE_PLE:-$EDITION_LUMOTREE_PLE}"
+export SGLANG_GRAFT_HYBRID_TREE="${SGLANG_GRAFT_HYBRID_TREE:-$EDITION_GRAFT_HYBRID_TREE}"
+export SGLANG_DYNAMIC_TREE_W="${SGLANG_DYNAMIC_TREE_W:-4,8}"
+export SGLANG_TREE_BRANCH_P_HI="${SGLANG_TREE_BRANCH_P_HI:-0.58}"
+export SGLANG_GRAFT_PRUNE_TAU="${SGLANG_GRAFT_PRUNE_TAU:-0.06}"
+# Opt-in FIFO-optimized 32K draft vocab & post-hoc Draft Calibration (default OFF).
+export SGLANG_DRAFT_FIFO_OPT_VOCAB="${SGLANG_DRAFT_FIFO_OPT_VOCAB:-$EDITION_DRAFT_FIFO_OPT_VOCAB}"
+export SGLANG_DRAFT_FIFO_OPT_VOCAB_PATH="${SGLANG_DRAFT_FIFO_OPT_VOCAB_PATH:-}"
+if [ "$SGLANG_DRAFT_FIFO_OPT_VOCAB" = 1 ]; then
+  if [ -z "$SGLANG_DRAFT_FIFO_OPT_VOCAB_PATH" ] || [ ! -f "$SGLANG_DRAFT_FIFO_OPT_VOCAB_PATH" ]; then
+    echo "[serve-fast] SGLANG_DRAFT_FIFO_OPT_VOCAB=1 requires an existing SGLANG_DRAFT_FIFO_OPT_VOCAB_PATH" >&2
+    exit 2
+  fi
+  TOKEN_MAP="$SGLANG_DRAFT_FIFO_OPT_VOCAB_PATH"
+fi
+export SGLANG_DRAFT_TEMP_CAL="${SGLANG_DRAFT_TEMP_CAL:-$EDITION_DRAFT_TEMP_CAL}"
 # Opt-in inference-time thinking compression & DRY-Spec loop guard (default OFF for strict bit-identity).
 export SGLANG_THINK_GUARD="${SGLANG_THINK_GUARD:-0}"
 if [ "$OEA" = 1 ] && [ "$PROFILE" != ngram ]; then

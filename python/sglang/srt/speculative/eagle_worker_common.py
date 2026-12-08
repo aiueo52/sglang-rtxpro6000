@@ -711,6 +711,48 @@ def run_eagle_verify(
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             num_draft_tokens=num_draft_tokens,
         )
+    elif (
+        finalize_tree_path
+        and not batch.forward_mode.is_idle()
+        and getattr(verify_input, "is_dynamic_tree", False)
+        and bs == 1
+    ):
+        from sglang.srt.speculative.lumotree_triton import lumotree_move_accept_kv_cache
+
+        lumotree_move_accept_kv_cache(
+            kv_pool=token_to_kv_pool_allocator.get_kvcache(),
+            req_to_token=req_to_token_pool.req_to_token,
+            req_pool_indices=batch.req_pool_indices[:1],
+            prefix_len=batch.seq_lens[:1],
+            out_cache_loc=batch.out_cache_loc,
+            accept_index=accept_index,
+            accept_lens=accept_lens,
+            W=num_draft_tokens,
+        )
+        predict = _compact_accept_to_front(
+            predict, accept_index, bs, num_draft_tokens=num_draft_tokens
+        )
+        if logits_output.hidden_states is not None:
+            logits_output.hidden_states = _compact_accept_to_front(
+                logits_output.hidden_states,
+                accept_index,
+                bs,
+                num_draft_tokens=num_draft_tokens,
+            )
+
+    _target_ab = target_worker.model_runner.attn_backend
+    if (
+        not batch.forward_mode.is_idle()
+        and hasattr(_target_ab, "lumotree_qsa_active")
+        and _target_ab.lumotree_qsa_active(bs, num_draft_tokens)
+    ):
+        _target_ab.commit_qsa_tree_state(
+            req_pool_indices=batch.req_pool_indices[:1],
+            prefix_len=batch.seq_lens[:1],
+            accept_index=accept_index,
+            accept_lens=accept_lens,
+            w=num_draft_tokens,
+        )
 
     next_draft_input = EagleDraftInput(bonus_tokens=bonus_tokens)
 

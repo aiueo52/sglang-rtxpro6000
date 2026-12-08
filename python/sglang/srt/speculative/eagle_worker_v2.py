@@ -106,7 +106,13 @@ from sglang.srt.speculative.eagle_worker_common import (
 from sglang.srt.speculative.mtp_recur_head import is_recur_head_mode
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.vt_policy import vt_grammar_enabled, vt_tau
-from sglang.srt.speculative.dl_policy import dl_hostw_enabled, dl_tau
+from sglang.srt.speculative.dl_policy import (
+    dl_hostw_enabled,
+    dl_tau,
+    draft_conf_cal_gammas,
+    draft_recur_rs_params,
+    draft_temp_cal_enabled,
+)
 from sglang.srt.speculative.hostw_policy import (
     read_max_length,
     select_verify_steps,
@@ -274,9 +280,30 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         self._vt_grammar = vt_grammar_enabled() if self._vt_enabled else True
         self._dl_tau = dl_tau()
         self._dl_enabled = self._dl_tau > 0
+        self._draft_temp_cal = draft_temp_cal_enabled()
+        self._draft_conf_gamma0, self._draft_conf_gamma_recur = draft_conf_cal_gammas()
+        self._draft_recur_temp_scale, self._draft_recur_onehot_above = draft_recur_rs_params(
+            RS_DRAFT_TEMP_SCALE, RS_DRAFT_ONEHOT_ABOVE
+        )
+        if self._draft_temp_cal:
+            logger.info(
+                "[hb-v6-cal] Draft Temperature & Confidence Calibration active: "
+                "gamma0=%.3f gamma_recur=%.3f temp_scale_recur=%.3f onehot_above_recur=%.3f "
+                "(base temp_scale=%.3f onehot_above=%.3f)",
+                self._draft_conf_gamma0,
+                self._draft_conf_gamma_recur,
+                self._draft_recur_temp_scale,
+                self._draft_recur_onehot_above,
+                RS_DRAFT_TEMP_SCALE,
+                RS_DRAFT_ONEHOT_ABOVE,
+            )
         self._pld_engine = None
         self._think_guard = None
         self._asc_think = None
+        # Hyperburst v6 Step 2: per-width fixed-address dynamic Spine-Fork + Graft workspaces
+        self._lumotree_draft_ws: dict = {}
+        self._root_top4_toks: Optional[torch.Tensor] = None
+        self._root_top4_probs: Optional[torch.Tensor] = None
         _validate_hostw_startup(server_args, target_worker.model_runner.model_config.hf_config)
         if self._vt_enabled and (self.topk != 1 or not _is_cuda):
             raise ValueError("VT requires CUDA and speculative_eagle_topk=1")
@@ -1423,6 +1450,48 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             draft_support_tokens = payload["draft_support_tokens"]
             target_attn_backend = hostw_states[verify_steps].target_attn_backend
 
+        _lumotree_w = verify_steps + 1
+        if (
+            hostw_states is None
+            and not batch.forward_mode.is_idle()
+            and batch.seq_lens.shape[0] == 1
+            and self._dl_enabled
+            and self.sparse_rs
+            and self.topk == 1
+            and _lumotree_w in self._lumotree_draft_ws
+        ):
+            dws = self._lumotree_draft_ws[_lumotree_w]
+            # EAGLEDraftCudaGraphRunner does not stage bonus_tokens inside the draft graph;
+            # inject live root bonus_tokens[0] eagerly on the main stream before verify.
+            dws.tree_tokens[:1].copy_(draft_input.bonus_tokens[:1])
+            # Pass draft-independent base positions [P, ..., P] so plan_stream's
+            # compute_spec_mrope_positions never races dws.build_retrieve_tables on main
+            # stream; _sync_lumotree_in_graph adds exact tree depths inside target verify.
+            base_positions = batch.seq_lens[:1].to(torch.int64).expand(_lumotree_w)
+            return EagleVerifyInput(
+                draft_token=dws.tree_tokens,
+                custom_mask=dws.dummy_custom_mask,
+                positions=base_positions,
+                retrieve_index=dws.retrieve_index.unsqueeze(0),
+                retrieve_next_token=dws.retrieve_next_token.unsqueeze(0),
+                retrieve_next_sibling=dws.retrieve_next_sibling.unsqueeze(0),
+                retrieve_cum_len=None,
+                spec_steps=verify_steps,
+                topk=self.topk,
+                draft_token_num=_lumotree_w,
+                capture_hidden_mode=None,
+                seq_lens_sum=None,
+                seq_lens_cpu=None,
+                draft_probs=None,
+                draft_support_probs=draft_support_probs,
+                draft_support_tokens=draft_support_tokens,
+                vt_lens=None,
+                tree_parents=dws.tree_parents.unsqueeze(0),
+                is_dynamic_tree=True,
+                tree_primary_q_probs=dws.tree_q_probs.unsqueeze(0),
+                tree_primary_q_tokens=dws.tree_q_toks.unsqueeze(0),
+            )
+
         verify_input = build_eagle_verify_input(
             batch=batch,
             draft_input=draft_input,
@@ -1739,6 +1808,42 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 while_iter = torch.empty((1,), dtype=torch.int32, device=dev)
                 while_handle = create_while_handle()
 
+                from sglang.srt.speculative.lumotree_triton import (
+                    LumoTreeDraftWorkspace,
+                    dynamic_tree_widths,
+                    graft_hybrid_tree_enabled,
+                    graft_prune_tau,
+                    lumotree_extract_top4_from_partials,
+                    tree_branch_p_hi,
+                )
+
+                _w_draft = self.speculative_num_steps + 1
+                _use_lumotree_draft = (
+                    graft_hybrid_tree_enabled()
+                    and _w_draft in dynamic_tree_widths()
+                    and self.sparse_rs
+                    and self.topk == 1
+                )
+                dws = None
+                if _use_lumotree_draft:
+                    dws = self._lumotree_draft_ws.get(_w_draft)
+                    if dws is None:
+                        with torch.inference_mode(False):
+                            dws = LumoTreeDraftWorkspace(
+                                W=_w_draft,
+                                support_k=draft_support_probs.shape[-1],
+                                device=dev,
+                            )
+                        self._lumotree_draft_ws[_w_draft] = dws
+                    if self._root_top4_toks is None:
+                        with torch.inference_mode(False):
+                            self._root_top4_toks = torch.zeros(
+                                (4,), dtype=torch.int64, device=dev
+                            )
+                            self._root_top4_probs = torch.zeros(
+                                (4,), dtype=torch.float32, device=dev
+                            )
+
                 _while_ext.run_reset_chain_while_m1(
                     topk_index.reshape(-1),
                     p0.reshape(-1),
@@ -1761,7 +1866,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     while_iter,
                     tau_vec,
                     self.speculative_num_steps,
-                    0 if self._pld_engine is not None else while_handle,
+                    0 if (self._pld_engine is not None or _use_lumotree_draft) else while_handle,
+                    self._draft_conf_gamma0,
                 )
 
                 if self._pld_engine is not None:
@@ -1775,6 +1881,30 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                         dl_predicate=self._dl_predicate,
                         top_ks=forward_batch.sampling_info.top_ks,
                         num_steps=self.speculative_num_steps,
+                    )
+                    if while_handle != 0 and not _use_lumotree_draft:
+                        _while_ext.run_set_while_handle_from_pred(
+                            self._dl_predicate,
+                            while_handle,
+                        )
+
+                if _use_lumotree_draft:
+                    dws.lookup_graft(
+                        self._pld_engine,
+                        forward_batch.req_pool_indices,
+                        topk_index.reshape(-1),
+                    )
+                    dws.init_tree(
+                        bonus_tok=dws._zero_i32,
+                        primary_tok0=topk_index.reshape(-1),
+                        p0=p0.reshape(-1),
+                        root_top4_toks=self._root_top4_toks,
+                        root_top4_probs=self._root_top4_probs,
+                        spec_q_probs=spec_info.draft_support_probs,
+                        spec_q_toks=spec_info.draft_support_tokens,
+                        dl_predicate=self._dl_predicate,
+                        branch_p_hi=tree_branch_p_hi(),
+                        prune_tau=graft_prune_tau(),
                     )
                     if while_handle != 0:
                         _while_ext.run_set_while_handle_from_pred(
@@ -1872,12 +2002,39 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                         k_eff,
                         kb_eff,
                         self.speculative_num_steps,
-                        RS_DRAFT_TEMP_SCALE,
-                        RS_DRAFT_ONEHOT_ABOVE,
+                        self._draft_recur_temp_scale,
+                        self._draft_recur_onehot_above,
                         bool(RS_GREEDY_FAST),
-                        while_handle,
+                        0 if _use_lumotree_draft else while_handle,
                         SM120_DRAFT_PDL,
+                        self._draft_conf_gamma_recur,
                     )
+                    if _use_lumotree_draft:
+                        lumotree_extract_top4_from_partials(
+                            logits,
+                            pkeys,
+                            pmax,
+                            psum,
+                            decode_token_map,
+                            dws.step_top4_toks,
+                            dws.step_top4_probs,
+                            cta_bn=cta_bn,
+                        )
+                        dws.step_tree(
+                            while_iter=while_iter,
+                            draft_tokens_topk1=draft_tokens_topk1,
+                            vt_conf_buf=vt_conf_buf,
+                            draft_support_probs=draft_support_probs,
+                            draft_support_tokens=draft_support_tokens,
+                            dl_predicate=self._dl_predicate,
+                            branch_p_hi=tree_branch_p_hi(),
+                            prune_tau=graft_prune_tau(),
+                        )
+                        if while_handle != 0:
+                            _while_ext.run_set_while_handle_from_pred(
+                                self._dl_predicate,
+                                while_handle,
+                            )
 
                 with IndexTopKShareState.mtp_iteration(
                     forward_batch,
@@ -1892,6 +2049,16 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                         # and restore seq_lens_0 so warmup does not drift metadata.
                         _run_while_body()
                         seq_lens_0.sub_(1)
+
+                if _use_lumotree_draft:
+                    dws.build_retrieve_tables(
+                        dl_lengths=self._dl_lengths,
+                        bonus_tok=dws._zero_i32,
+                        draft_tokens_topk1=draft_tokens_topk1,
+                        draft_support_probs=draft_support_probs,
+                        draft_support_tokens=draft_support_tokens,
+                        seq_len=forward_batch.seq_lens,
+                    )
 
                 top_scores_index = self._topk1_score_indices_prealloc[:bs]
                 parent_list = self._topk1_parents_prealloc[:bs]
@@ -1910,10 +2077,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 from sglang.kernels.ops.speculative.pb_dl import reset_chain
 
                 pb_state = (self._dl_product, self._dl_lengths, self._dl_predicate,
-                            self._dl_forwards, self.speculative_num_steps, dl_threshold)
+                            self._dl_forwards, self.speculative_num_steps, dl_threshold,
+                            self._draft_conf_gamma_recur)
                 reset_chain(topk_index, p0, spec_info.draft_support_probs, spec_info.draft_support_tokens,
                             draft_tokens_topk1, vt_conf_buf, chain_conf_buf, draft_support_probs,
-                            draft_support_tokens, pb_state)
+                            draft_support_tokens, pb_state[:6],
+                            conf_gamma0=self._draft_conf_gamma0)
             else:
                 draft_tokens_topk1[:, 1:].zero_()
                 vt_conf_buf[:, 1:].zero_()
@@ -1927,7 +2096,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 self._dl_forwards.zero_()
                 advance(vt_conf_buf[:bs], self._dl_product, self._dl_lengths,
                         self._dl_predicate, self._dl_forwards, 0,
-                        self.speculative_num_steps, dl_threshold)
+                        self.speculative_num_steps, dl_threshold,
+                        conf_gamma=self._draft_conf_gamma0)
             if self._pld_engine is not None:
                 self._pld_engine.try_propose_gpu(
                     req_pool_indices=forward_batch.req_pool_indices,
@@ -2032,7 +2202,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                             top_ps=forward_batch.sampling_info.top_ps,
                             min_ps=forward_batch.sampling_info.min_ps if SPEC_MIN_P else None,
                             uniforms=uniforms[:, i], k=RS_DRAFT_TOPK,
-                            temp_scale=RS_DRAFT_TEMP_SCALE, onehot_above=RS_DRAFT_ONEHOT_ABOVE,
+                            temp_scale=self._draft_recur_temp_scale,
+                            onehot_above=self._draft_recur_onehot_above,
                             **({"greedy_fast": True} if RS_GREEDY_FAST else {}),
                             hot_token_id=decode_token_map, positions=forward_batch.positions,
                             draft_tokens=draft_tokens_topk1, draft_token_column=i + 1,
@@ -2108,7 +2279,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     if dl_enabled and not pb_fused:
                         advance(vt_conf_buf[:bs], self._dl_product, self._dl_lengths,
                                 self._dl_predicate, self._dl_forwards, i + 1,
-                                self.speculative_num_steps, dl_threshold)
+                                self.speculative_num_steps, dl_threshold,
+                                conf_gamma=self._draft_conf_gamma_recur)
 
         # Organize the results
         if draft_tokens_topk1 is not None:
@@ -2184,6 +2356,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         """
         if self._vt_position0 is not None:
             self._hostw_req_indices = batch.req_pool_indices
+        if self._root_top4_probs is not None:
+            self._root_top4_probs.zero_()
         # Construct input_ids
         if not batch.forward_mode.is_idle():
             # Chunked-prefill-aware tail tokens (see PR #26329).
@@ -2419,7 +2593,35 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             )
             if p0_buf is not None:
                 self._store_position0_confidence(p0_buf)
+            from sglang.srt.speculative.lumotree_triton import (
+                graft_hybrid_tree_enabled,
+                lumotree_extract_top4_from_partials,
+            )
+
+            if graft_hybrid_tree_enabled():
+                if self._root_top4_toks is None:
+                    with torch.inference_mode(False):
+                        self._root_top4_toks = torch.zeros(
+                            (4,), dtype=torch.int64, device=logits.device
+                        )
+                        self._root_top4_probs = torch.zeros(
+                            (4,), dtype=torch.float32, device=logits.device
+                        )
+                pkeys_r, pmax_r, psum_r = hb_partials
+                cta_bn_r = logits.shape[-1] // pmax_r.shape[1]
+                lumotree_extract_top4_from_partials(
+                    logits,
+                    pkeys_r,
+                    pmax_r,
+                    psum_r,
+                    self.hot_token_id,
+                    self._root_top4_toks,
+                    self._root_top4_probs,
+                    cta_bn=cta_bn_r,
+                )
         else:
+            if self._root_top4_probs is not None:
+                self._root_top4_probs.zero_()
             eff_accept = torch.ones_like(accept_lens) if is_compacted else accept_lens
             eff_tpr = 1 if is_compacted else self.speculative_num_draft_tokens
             support_probs, support_tokens, topk_p, topk_index, hidden_states, rows, conf = (
@@ -2484,6 +2686,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # Batch 2: Draft extend
         if self._vt_position0 is not None:
             self._hostw_req_indices = batch.req_pool_indices
+        if self._root_top4_probs is not None:
+            self._root_top4_probs.zero_()
         self._update_context_from_verify(batch, batch_result)
         draft_extend_input = EagleDraftExtendInput(
             hidden_states=batch_result.logits_output.hidden_states,

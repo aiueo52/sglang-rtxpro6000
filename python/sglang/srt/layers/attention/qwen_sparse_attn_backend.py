@@ -2202,7 +2202,24 @@ class QwenSparseAttnBackend(AttentionBackend):
             else forward_batch.req_pool_indices
         )
         seq_lens = metadata.sequence_lengths
-        if compact_anchor is not None and q.shape[0] == compact_anchor.shape[0]:
+        _lumotree_ws = getattr(self, "_lumotree_ws", None)
+        _lumotree_qsa = False
+        if (
+            _lumotree_ws is not None
+            and forward_batch.forward_mode.is_target_verify()
+            and forward_batch.batch_size == 1
+        ):
+            from sglang.srt.speculative.lumotree_triton import (
+                dynamic_tree_widths,
+                lumotree_ple_enabled,
+            )
+
+            if lumotree_ple_enabled() and q.shape[0] in dynamic_tree_widths():
+                _lumotree_qsa = True
+        if _lumotree_qsa:
+            seq_lens = _lumotree_ws.attn_seq_lens[: q.shape[0]]
+            vt_lens = None
+        elif compact_anchor is not None and q.shape[0] == compact_anchor.shape[0]:
             if row_req_pool_indices.shape[0] != q.shape[0]:
                 row_req_pool_indices = row_req_pool_indices.index_select(0, compact_anchor)
             if seq_lens.shape[0] != q.shape[0]:

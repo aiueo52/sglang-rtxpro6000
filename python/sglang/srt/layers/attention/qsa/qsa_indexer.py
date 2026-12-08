@@ -242,6 +242,8 @@ class QSAIndexer(MultiPlatformOp):
         q_heads_padded: int | None = None,
         forward_batch=None,
         extend_cache: dict | None = None,
+        key_state_buffer_override: torch.Tensor | None = None,
+        rope_position_buffer_override: torch.Tensor | None = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, bool]:
         weight = getattr(self.index_qk_proj, "weight", None)
         bias = getattr(self.index_qk_proj, "bias", None)
@@ -292,7 +294,16 @@ class QSAIndexer(MultiPlatformOp):
             )
 
             self._maybe_ensure_cos_sin_cache(positions, forward_batch=forward_batch)
-            key_state_buffer = pool.get_qsa_key_state_buffer(self.layer_id)
+            key_state_buffer = (
+                key_state_buffer_override
+                if key_state_buffer_override is not None
+                else pool.get_qsa_key_state_buffer(self.layer_id)
+            )
+            rope_pos_buffer = (
+                rope_position_buffer_override
+                if rope_position_buffer_override is not None
+                else pool.qsa_rope_position_buffer
+            )
             if extend_cache is not None:
                 pos_key = ("pos_i64", positions.data_ptr(), positions.shape)
                 pos_i64 = extend_cache.get(pos_key)
@@ -315,7 +326,7 @@ class QSAIndexer(MultiPlatformOp):
                 self.q_layernorm.weight.data,
                 cloc_i64,
                 key_state_buffer.view(key_state_buffer.shape[0], -1),
-                pool.qsa_rope_position_buffer,
+                rope_pos_buffer,
                 self.index_n_heads,
                 self.rotary_emb.rotary_dim,
                 self.q_layernorm.variance_epsilon,
@@ -352,6 +363,7 @@ class QSAIndexer(MultiPlatformOp):
         write_locs: torch.Tensor,
         source_keys: torch.Tensor | None = None,
         source_rope: torch.Tensor | None = None,
+        compressed_buffer_override: torch.Tensor | None = None,
     ) -> None:
         """Fused mean -> gemma norm -> MRoPE -> compressed-cache store.
 
@@ -366,7 +378,11 @@ class QSAIndexer(MultiPlatformOp):
             source_keys = pool.get_qsa_key_state_buffer(self.layer_id)
         if source_rope is None:
             source_rope = pool.qsa_rope_position_buffer
-        compressed_buffer = pool.get_qsa_compressed_k_buffer(self.layer_id)
+        compressed_buffer = (
+            compressed_buffer_override
+            if compressed_buffer_override is not None
+            else pool.get_qsa_compressed_k_buffer(self.layer_id)
+        )
         qsa_index_k_compress_store(
             source_keys.reshape(source_keys.shape[0], -1)
             .contiguous()
@@ -778,6 +794,131 @@ class QSAIndexer(MultiPlatformOp):
             if positions.ndim == 2
             else positions[:num_valid_tokens]
         )
+        # Hyperburst v6 Step 2: 0-error LumoTree QSA tree indexer (bs=1, W in {4, 8}).
+        # Zero mutation of live pending_ring / compressed_k_buffer during verify; only
+        # the accepted path is committed post-verify by lumotree_qsa_commit_accepted_path.
+        if is_target_verify and forward_batch.batch_size == 1:
+            from sglang.srt.model_executor.forward_context import get_attn_backend
+            from sglang.srt.speculative.lumotree_triton import (
+                dynamic_tree_widths,
+                lumotree_ple_enabled,
+            )
+
+            _ws = getattr(get_attn_backend(), "_lumotree_ws", None)
+            if (
+                _ws is not None
+                and lumotree_ple_enabled()
+                and num_valid_tokens in dynamic_tree_widths()
+                and self.block_topk == 512
+                and self.compress_ratio == _ws.compress_ratio
+            ):
+                from sglang.kernels.ops.elementwise.fast_topk import fast_topk
+                from sglang.srt.speculative.lumotree_triton import (
+                    lumotree_qsa_copy_prefix_tail,
+                    lumotree_qsa_remap_topk,
+                    lumotree_qsa_score_extra_blocks,
+                )
+
+                W = num_valid_tokens
+                slot = _ws.register_qsa_indexer(self)
+                pool = indexer_metadata.token_to_kv_pool
+                ring_k = pool.get_qsa_key_state_buffer(self.layer_id)
+                lumotree_qsa_copy_prefix_tail(
+                    ring_k,
+                    pool.qsa_rope_position_buffer,
+                    _ws.prefix_tail_ring,
+                    _ws.qsa_tree_k_scratch[slot],
+                    _ws.qsa_tree_rope_scratch,
+                    copy_rope=(slot == 0),
+                )
+                q_heads_padded = ((self.index_n_heads + 7) // 8) * 8
+                q, token_k, state_stored = self.project_qk(
+                    hidden_states,
+                    positions,
+                    pool=pool,
+                    cache_loc=_ws.qsa_node_cache_locs[:W],
+                    q_heads_padded=q_heads_padded,
+                    forward_batch=forward_batch,
+                    key_state_buffer_override=_ws.qsa_tree_k_scratch[slot],
+                    rope_position_buffer_override=_ws.qsa_tree_rope_scratch,
+                )
+                if not state_stored:
+                    _ws.qsa_tree_k_scratch[slot, _ws.compress_ratio : _ws.compress_ratio + W].copy_(
+                        token_k.squeeze(1).to(_ws.qsa_tree_k_scratch.dtype)
+                    )
+                    if slot == 0:
+                        _ws.qsa_tree_rope_scratch[_ws.compress_ratio : _ws.compress_ratio + W].copy_(
+                            build_rope_position_matrix(positions, W)
+                        )
+                if self._use_fused_compress(pool):
+                    self._fused_compress_store(
+                        pool,
+                        _ws.extra_group_locs[: 2 * W],
+                        _ws.qsa_extra_write_locs[: 2 * W],
+                        source_keys=_ws.qsa_tree_k_scratch[slot],
+                        source_rope=_ws.qsa_tree_rope_scratch,
+                        compressed_buffer_override=_ws.qsa_tree_comp_k_scratch[: 2 * W],
+                    )
+                else:
+                    key_groups = _ws.qsa_tree_k_scratch[slot][
+                        _ws.extra_group_locs[: 2 * W].long()
+                    ].unsqueeze(2)
+                    pooled = average_pool_qsa_keys(key_groups)
+                    rope_pos = self._rope_from_matrix(
+                        _ws.qsa_tree_rope_scratch[_ws.extra_group_locs[: 2 * W, 0].long()]
+                    )
+                    normed = self.normalize_compressed_keys(pooled, rope_pos)
+                    _ws.qsa_tree_comp_k_scratch[: 2 * W].copy_(
+                        normed.squeeze(1).to(_ws.qsa_tree_comp_k_scratch.dtype)
+                    )
+                compressed_cache, page_table, _, max_model_len = (
+                    indexer_metadata.get_decode_mqa_inputs(self.layer_id)
+                )
+                use_fast_qsa = _HB_1K_QSA_OPT and q.is_cuda
+                logits = qsa_mqa_decode(
+                    q,
+                    compressed_cache,
+                    page_table,
+                    _ws.prefix_comp_lens[:W],
+                    max_model_len,
+                    vt_lens=None,
+                    skip_fill=use_fast_qsa,
+                    skip_le_topk=(self.block_topk - 2) if use_fast_qsa else 0,
+                    num_real_heads=self.index_n_heads if use_fast_qsa else None,
+                )
+                lumotree_qsa_score_extra_blocks(
+                    q,
+                    _ws.qsa_tree_comp_k_scratch[: 2 * W],
+                    logits,
+                    _ws.prefix_comp_lens[:W],
+                    _ws.extra_valid[:W],
+                    num_real_heads=self.index_n_heads,
+                    skip_le_topk=self.block_topk if use_fast_qsa else 0,
+                )
+                row_starts = (
+                    self._get_row_starts_zeros(W, q.device) if use_fast_qsa else None
+                )
+                block_indices = fast_topk(
+                    logits,
+                    _ws.eff_comp_lens[:W],
+                    topk=self.block_topk,
+                    row_starts=row_starts,
+                )
+                topk_raw = expand_qsa_block_indices(
+                    block_indices,
+                    _ws.positions[:W],
+                    _ws.seq_lens[:W],
+                    compress_ratio=self.compress_ratio,
+                    token_topk=self.token_topk,
+                )
+                return lumotree_qsa_remap_topk(
+                    topk_raw,
+                    _ws.paths[:W],
+                    _ws.depths[:W],
+                    _ws.prefix_len_buf,
+                    W=W,
+                )
+
         state_slots = indexer_metadata.pending_ring_slots
         if state_slots is None:
             state_slots = self._pending_ring_slots(

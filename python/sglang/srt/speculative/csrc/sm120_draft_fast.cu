@@ -2221,7 +2221,8 @@ __global__ void __launch_bounds__(256, 1) reset_chain_while_m1_kernel(
     int steps,
     int K,
     int hidden_dim,
-    uint64_t while_handle_u64) {
+    uint64_t while_handle_u64,
+    float conf_gamma0) {
   int const tid = threadIdx.x;
 
   // 1. Copy seed_hidden -> cur_hidden (uint4 vectorized: 10240 bf16 = 1280 uint4s)
@@ -2269,8 +2270,11 @@ __global__ void __launch_bounds__(256, 1) reset_chain_while_m1_kernel(
     vt_conf[0] = p0;
     if (chain_conf != nullptr) chain_conf[0] = p0;
 
+    float p0_cal = (conf_gamma0 != 1.0f && p0 > 0.0f && p0 < 1.0f)
+        ? __powf(p0, conf_gamma0)
+        : p0;
     float tau0 = tau_vec[0];
-    float prod = (tau0 == 0.0f) ? 1.0f : p0;
+    float prod = (tau0 == 0.0f) ? 1.0f : p0_cal;
     bool keep = (tau0 == 0.0f) || ((p0 >= 0.0f) && (p0 <= 1.0f) && (prod >= tau0));
     dl_product[0] = keep ? prod : 0.0f;
     dl_lengths[0] = keep ? 1 : 0;
@@ -2308,7 +2312,8 @@ void run_reset_chain_while_m1(
     torch::Tensor iter_idx,
     torch::Tensor tau_vec,
     int steps,
-    uint64_t while_handle_u64) {
+    uint64_t while_handle_u64,
+    double conf_gamma0 = 1.0) {
   cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
   int K = static_cast<int>(seed_q.size(-1));
   int hidden_dim = static_cast<int>(seed_hidden.numel());
@@ -2347,7 +2352,8 @@ void run_reset_chain_while_m1(
       steps,
       K,
       hidden_dim,
-      while_handle_u64);
+      while_handle_u64,
+      static_cast<float>(conf_gamma0));
 }
 
 __global__ void __launch_bounds__(32, 1) set_while_handle_from_pred_kernel(
@@ -2518,7 +2524,8 @@ __global__ void __launch_bounds__(256, 2) draft_finalize_while_m1_prod_kernel(
     float temp_scale,
     float onehot_above,
     bool greedy_fast,
-    uint64_t while_handle_u64) {
+    uint64_t while_handle_u64,
+    float conf_gamma_recur) {
   extern __shared__ float s_cand_vals[];
   __shared__ int s_top_blks[64];
   __shared__ int64_t s_best_keys[64];
@@ -2655,9 +2662,12 @@ __global__ void __launch_bounds__(256, 2) draft_finalize_while_m1_prod_kernel(
     vt_conf[col] = conf;
     if (chain_conf != nullptr) chain_conf[col] = conf;
 
+    float conf_cal = (conf_gamma_recur != 1.0f && conf > 0.0f && conf < 1.0f)
+        ? __powf(conf, conf_gamma_recur)
+        : conf;
     float tau = tau_vec[col];
     float prev_prod = dl_product[0];
-    float prod = (tau == 0.0f) ? 1.0f : (prev_prod * conf);
+    float prod = (tau == 0.0f) ? 1.0f : (prev_prod * conf_cal);
     bool keep = (tau == 0.0f) || ((conf >= 0.0f) && (conf <= 1.0f) && (prod >= tau));
     dl_product[0] = keep ? prod : 0.0f;
     if (keep) {
@@ -2951,7 +2961,8 @@ void run_draft_finalize_while_m1(
     double onehot_above,
     bool greedy_fast,
     uint64_t while_handle_u64,
-    bool use_pdl) {
+    bool use_pdl,
+    double conf_gamma_recur = 1.0) {
   int vocab = static_cast<int>(logits.size(-1));
   int splits = static_cast<int>(pmax_in.numel());
   int hidden_dim = static_cast<int>(new_hidden.numel());
@@ -2999,7 +3010,7 @@ void run_draft_finalize_while_m1(
         tau_vec.data_ptr<float>(),
         vocab, splits, cta_bn, K, KB, steps, hidden_dim,
         static_cast<float>(temp_scale), static_cast<float>(onehot_above),
-        greedy_fast, while_handle_u64);
+        greedy_fast, while_handle_u64, static_cast<float>(conf_gamma_recur));
   } else {
     launch_pdl(
         draft_finalize_while_m1_prod_kernel<__nv_bfloat16>, dim3(1), dim3(256), smem_bytes, stream, use_pdl,
@@ -3033,7 +3044,7 @@ void run_draft_finalize_while_m1(
         tau_vec.data_ptr<float>(),
         vocab, splits, cta_bn, K, KB, steps, hidden_dim,
         static_cast<float>(temp_scale), static_cast<float>(onehot_above),
-        greedy_fast, while_handle_u64);
+        greedy_fast, while_handle_u64, static_cast<float>(conf_gamma_recur));
   }
 }
 
@@ -3052,8 +3063,26 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("create_while_handle", &sglang_sm120_draft_fast::create_while_handle);
   m.def("begin_capture_to_while_node", &sglang_sm120_draft_fast::begin_capture_to_while_node);
   m.def("end_capture_to_while_node", &sglang_sm120_draft_fast::end_capture_to_while_node);
-  m.def("run_reset_chain_while_m1", &sglang_sm120_draft_fast::run_reset_chain_while_m1);
+  m.def("run_reset_chain_while_m1", &sglang_sm120_draft_fast::run_reset_chain_while_m1,
+        py::arg("seed_token"), py::arg("p0"), py::arg("seed_q"), py::arg("seed_t"),
+        py::arg("seed_hidden"), py::arg("all_cache_loc"), py::arg("draft_tokens"),
+        py::arg("vt_conf"), py::arg("chain_conf"), py::arg("out_q"), py::arg("out_t"),
+        py::arg("dl_product"), py::arg("dl_lengths"), py::arg("dl_predicate"),
+        py::arg("dl_forwards"), py::arg("cur_token"), py::arg("cur_hidden"),
+        py::arg("cur_cache_loc"), py::arg("iter_idx"), py::arg("tau_vec"),
+        py::arg("steps"), py::arg("while_handle_u64"), py::arg("conf_gamma0") = 1.0);
   m.def("run_set_while_handle_from_pred", &sglang_sm120_draft_fast::run_set_while_handle_from_pred);
   m.def("run_partial_blockmax_m1", &sglang_sm120_draft_fast::run_partial_blockmax_m1);
-  m.def("run_draft_finalize_while_m1", &sglang_sm120_draft_fast::run_draft_finalize_while_m1);
+  m.def("run_draft_finalize_while_m1", &sglang_sm120_draft_fast::run_draft_finalize_while_m1,
+        py::arg("logits"), py::arg("pkeys"), py::arg("pmax_in"), py::arg("psum_in"),
+        py::arg("temps"), py::arg("top_ks"), py::arg("top_ps"), py::arg("min_ps"),
+        py::arg("uniforms"), py::arg("hot_tokens"), py::arg("out_probs"), py::arg("out_tokens"),
+        py::arg("draft_tokens"), py::arg("vt_conf"), py::arg("chain_conf"),
+        py::arg("positions"), py::arg("seq_lens"), py::arg("all_cache_loc"),
+        py::arg("cur_token"), py::arg("new_hidden"), py::arg("cur_hidden"),
+        py::arg("cur_cache_loc"), py::arg("iter_idx"), py::arg("dl_product"),
+        py::arg("dl_lengths"), py::arg("dl_predicate"), py::arg("dl_forwards"),
+        py::arg("tau_vec"), py::arg("cta_bn"), py::arg("K"), py::arg("KB"), py::arg("steps"),
+        py::arg("temp_scale"), py::arg("onehot_above"), py::arg("greedy_fast"),
+        py::arg("while_handle_u64"), py::arg("use_pdl"), py::arg("conf_gamma_recur") = 1.0);
 }

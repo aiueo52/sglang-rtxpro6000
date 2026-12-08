@@ -1049,6 +1049,198 @@ class HybridLinearAttnBackend(AttentionBackend):
         # None until capture_recovery_graphs() succeeds; while None, recovery runs
         # eagerly on the side stream (the known-good overlap path).
         self._rec_capture_bs: Optional[list[int]] = None
+        # Hyperburst v6 Step 2: LumoTree verify workspace + TreeWY recovery buffers
+        self._lumotree_ws = None
+        self._lumotree_chain_parents_cache: dict[int, torch.Tensor] = {}
+        self._rec_tree_path_buf: Optional[torch.Tensor] = None
+        self._rec_tree_lens_buf: Optional[torch.Tensor] = None
+        self._rec_tree_track_lens_buf: Optional[torch.Tensor] = None
+        self._pb_commit_meta_cache_tree: dict = {}
+
+    def _resolve_qsa_kv_pool(self):
+        kv_pool = getattr(self.full_attn_backend, "token_to_kv_pool", None)
+        if kv_pool is None:
+            runner = getattr(self.full_attn_backend, "runner", None)
+            if runner is not None:
+                kv_pool = getattr(runner, "token_to_kv_pool", None)
+        if kv_pool is not None and hasattr(kv_pool, "get_qsa_key_state_buffer"):
+            return kv_pool
+        inner = getattr(kv_pool, "full_kv_pool", None)
+        if inner is not None and hasattr(inner, "get_qsa_key_state_buffer"):
+            return inner
+        return kv_pool
+
+    def _ensure_lumotree_ws(self, device: torch.device):
+        if self._lumotree_ws is not None:
+            return self._lumotree_ws
+        from sglang.srt.speculative.lumotree_triton import LumoTreeVerifyWorkspace
+
+        qsa_pool = self._resolve_qsa_kv_pool()
+        compress_ratio = int(getattr(qsa_pool, "qsa_compress_ratio", 4) or 4)
+        ring_size = int(getattr(qsa_pool, "qsa_ring_size", 36) or 36)
+        qsa_layers = tuple(sorted(int(lid) for lid in self.full_attn_layers))
+        qsa_state_dtype = getattr(qsa_pool, "index_state_dtype", torch.bfloat16)
+        qsa_head_dim = 128
+        if qsa_pool is not None and qsa_layers and hasattr(qsa_pool, "get_qsa_key_state_buffer"):
+            try:
+                ks = qsa_pool.get_qsa_key_state_buffer(qsa_layers[0])
+                if ks is not None:
+                    qsa_head_dim = int(ks.shape[-1])
+                    qsa_state_dtype = ks.dtype
+            except Exception:
+                pass
+        with torch.inference_mode(False):
+            ws = LumoTreeVerifyWorkspace(
+                max_w=8,
+                compress_ratio=compress_ratio,
+                ring_size=ring_size,
+                qsa_layer_ids=qsa_layers,
+                qsa_index_head_dim=qsa_head_dim,
+                qsa_state_dtype=qsa_state_dtype,
+                device=device,
+            )
+        logger.info(
+            "[hb-v6-step2] LumoTreeVerifyWorkspace active: max_w=%d ratio=%d ring_size=%d qsa_layers=%d head_dim=%d (pool=%s)",
+            ws.max_w,
+            ws.compress_ratio,
+            ws.ring_size,
+            len(qsa_layers),
+            qsa_head_dim,
+            type(qsa_pool).__name__ if qsa_pool is not None else "None",
+        )
+        self._lumotree_ws = ws
+        self.linear_attn_backend._lumotree_ws = ws
+        self.full_attn_backend._lumotree_ws = ws
+        return ws
+
+    def lumotree_active_for_batch(self, forward_batch: ForwardBatch):
+        if (
+            forward_batch.forward_mode.is_target_verify()
+            and forward_batch.batch_size == 1
+            and forward_batch.spec_info is not None
+        ):
+            from sglang.srt.speculative.lumotree_triton import is_lumotree_verify_width
+
+            w = int(forward_batch.spec_info.draft_token_num)
+            if is_lumotree_verify_width(1, w):
+                return self._ensure_lumotree_ws(forward_batch.seq_lens.device)
+        return None
+
+    def _stage_lumotree_parents(self, spec_info, device: torch.device) -> None:
+        if spec_info is None:
+            return
+        from sglang.srt.speculative.lumotree_triton import is_lumotree_verify_width
+
+        w = int(getattr(spec_info, "draft_token_num", 0))
+        if not is_lumotree_verify_width(1, w):
+            return
+        ws = self._ensure_lumotree_ws(device)
+        tp = getattr(spec_info, "tree_parents", None)
+        if tp is not None:
+            ws.parents[:w].copy_(tp.reshape(-1)[:w])
+        else:
+            chain = self._lumotree_chain_parents_cache.get(w)
+            if chain is None or chain.device != device:
+                chain = torch.arange(-1, w - 1, dtype=torch.int32, device=device)
+                self._lumotree_chain_parents_cache[w] = chain
+            ws.parents[:w].copy_(chain)
+
+    def _sync_lumotree_in_graph(self, forward_batch: ForwardBatch) -> None:
+        ws = self.lumotree_active_for_batch(forward_batch)
+        if ws is None:
+            return
+        w = int(forward_batch.spec_info.draft_token_num)
+        ws.build_metadata(
+            ws.parents,
+            forward_batch.seq_lens[:1],
+            forward_batch.req_pool_indices[:1],
+            W=w,
+        )
+        if forward_batch.positions is not None and forward_batch.positions.numel() >= w:
+            forward_batch.positions[:w].copy_(ws.positions[:w])
+        mrope_pos = getattr(forward_batch, "mrope_positions", None)
+        if mrope_pos is not None and mrope_pos.ndim == 2 and mrope_pos.shape[1] >= w:
+            mrope_pos[:, :w].copy_(mrope_pos[:, :1] + ws.depths[:w].unsqueeze(0))
+
+    def lumotree_qsa_active(self, bs: int, w: int) -> bool:
+        from sglang.srt.speculative.lumotree_triton import (
+            dynamic_tree_widths,
+            lumotree_ple_enabled,
+        )
+
+        return (
+            bs == 1
+            and w in dynamic_tree_widths()
+            and lumotree_ple_enabled()
+            and self._lumotree_ws is not None
+            and bool(self._lumotree_ws.qsa_indexers)
+        )
+
+    def commit_qsa_tree_state(
+        self,
+        *,
+        req_pool_indices: torch.Tensor,
+        prefix_len: torch.Tensor,
+        accept_index: torch.Tensor,
+        accept_lens: torch.Tensor,
+        w: int,
+    ) -> None:
+        ws = self._lumotree_ws
+        if ws is None or not ws.qsa_indexers:
+            return
+        pool = self._resolve_qsa_kv_pool()
+        if pool is None:
+            return
+        from sglang.srt.speculative.lumotree_triton import lumotree_qsa_commit_accepted_path
+
+        qsa_indexers = [ws.qsa_indexers[lid] for lid in sorted(ws.qsa_indexers)]
+        req_to_token = self.full_attn_backend.req_to_token_pool.req_to_token
+        if prefix_len.is_cuda and not torch.cuda.is_current_stream_capturing():
+            # Stage the 4 tiny scalars on the caller (main) stream, then replay the
+            # fused all-12-layer QSA commit graph asynchronously on _recovery_stream
+            # so it overlaps 100% behind draft_extend + next draft (~0 us critical path).
+            self._ensure_recovery_stream()
+            ws.stage_qsa_commit_inputs(
+                req_pool_indices=req_pool_indices,
+                prefix_len=prefix_len,
+                accept_index=accept_index,
+                accept_lens=accept_lens,
+                W=w,
+            )
+            self._recovery_join_event.record()
+            self._recovery_stream.wait_event(self._recovery_join_event)
+            with self._recovery_stream_ctx:
+                lumotree_qsa_commit_accepted_path(
+                    ws=ws,
+                    qsa_indexers=qsa_indexers,
+                    pool=pool,
+                    req_to_token=req_to_token,
+                    req_pool_indices=req_pool_indices,
+                    prefix_len=prefix_len,
+                    accept_index=accept_index,
+                    accept_lens=accept_lens,
+                    W=w,
+                    inputs_staged=True,
+                    use_cuda_graph=True,
+                    graph_stream=self._recovery_stream,
+                )
+            self._recovery_event.record(self._recovery_stream)
+            self._recovery_event_pending = True
+            return
+
+        lumotree_qsa_commit_accepted_path(
+            ws=ws,
+            qsa_indexers=qsa_indexers,
+            pool=pool,
+            req_to_token=req_to_token,
+            req_pool_indices=req_pool_indices,
+            prefix_len=prefix_len,
+            accept_index=accept_index,
+            accept_lens=accept_lens,
+            W=w,
+            inputs_staged=False,
+            use_cuda_graph=False,
+        )
 
     @property
     def data_type(self):
@@ -1140,6 +1332,14 @@ class HybridLinearAttnBackend(AttentionBackend):
                     self._recovery_event.wait()
                 self._pb_plan_commit_pending = False
             self._wait_recovery_if_pending()
+        if (
+            forward_batch.forward_mode.is_target_verify()
+            and forward_batch.batch_size == 1
+            and forward_batch.spec_info is not None
+        ):
+            self._stage_lumotree_parents(
+                forward_batch.spec_info, forward_batch.seq_lens.device
+            )
         for attn_backend in self.attn_backend_list:
             attn_backend.init_forward_metadata_out_graph(
                 forward_batch, in_capture=in_capture
@@ -1156,6 +1356,7 @@ class HybridLinearAttnBackend(AttentionBackend):
             # skip linear/mamba metadata (mirrors init_forward_metadata).
             self.full_attn_backend.init_forward_metadata_in_graph(forward_batch)
             return
+        self._sync_lumotree_in_graph(forward_batch)
         for attn_backend in self.attn_backend_list:
             attn_backend.init_forward_metadata_in_graph(forward_batch)
 
@@ -1179,6 +1380,10 @@ class HybridLinearAttnBackend(AttentionBackend):
         # Plan-stream fixup after draft completes: forward to both children.
         # Sub-backends that cannot run under the plan stream keep the fail-loud
         # NotImplementedError base behavior.
+        if spec_info is not None and (cuda_graph_bs is None or cuda_graph_bs == 1):
+            dev_t = getattr(spec_info, "draft_token", None)
+            if dev_t is not None and dev_t.is_cuda:
+                self._stage_lumotree_parents(spec_info, dev_t.device)
         for attn_backend in self.attn_backend_list:
             attn_backend.update_verify_buffers_to_fill_after_draft(
                 spec_info=spec_info, cuda_graph_bs=cuda_graph_bs
@@ -1191,6 +1396,15 @@ class HybridLinearAttnBackend(AttentionBackend):
             self.full_attn_backend.init_forward_metadata(forward_batch)
             return
         self._wait_recovery_if_pending()
+        if (
+            forward_batch.forward_mode.is_target_verify()
+            and forward_batch.batch_size == 1
+            and forward_batch.spec_info is not None
+        ):
+            self._stage_lumotree_parents(
+                forward_batch.spec_info, forward_batch.seq_lens.device
+            )
+        self._sync_lumotree_in_graph(forward_batch)
         for attn_backend in self.attn_backend_list:
             attn_backend.init_forward_metadata(forward_batch)
 
@@ -1353,6 +1567,9 @@ class HybridLinearAttnBackend(AttentionBackend):
         mamba_steps_to_track: Optional[torch.Tensor],
         model,
         req_pool_indices: Optional[torch.Tensor] = None,
+        accept_index: Optional[torch.Tensor] = None,
+        accept_lens: Optional[torch.Tensor] = None,
+        mamba_track_lens: Optional[torch.Tensor] = None,
     ):
         """Update mamba states after MTP verify via a fused gather-scatter kernel.
 
@@ -1425,33 +1642,58 @@ class HybridLinearAttnBackend(AttentionBackend):
                 state_indices_tensor=state_indices_tensor,
                 mamba_track_indices=mamba_track_indices,
                 mamba_steps_to_track=mamba_steps_to_track,
+                accept_index=accept_index,
+                accept_lens=accept_lens,
+                mamba_track_lens=mamba_track_lens,
             )
+            _use_tree_conv = False
+            if request_number == 1 and self.linear_attn_backend._tree_conv_states_pool is not None:
+                from sglang.srt.speculative.lumotree_triton import (
+                    dynamic_tree_widths,
+                    gdn_tree_wy_enabled,
+                )
+
+                _no_cache_w = self.linear_attn_backend._no_cache_draft_token_num
+                if gdn_tree_wy_enabled() and _no_cache_w in dynamic_tree_widths():
+                    _use_tree_conv = True
             if self._commit_glue_fused and self._commit_glue_scatter(
                 mamba_caches=mamba_caches,
                 state_indices_tensor=state_indices_tensor,
                 last_correct_step_indices=last_correct_step_indices,
                 mamba_track_indices=mamba_track_indices,
                 mamba_steps_to_track=mamba_steps_to_track,
+                use_tree_conv=_use_tree_conv,
             ):
                 return
-            # Conv-state rollback uses the cached (deduplicated sliding-window)
-            # conv windows via the strided-read scatter variant.
-            fused_conv_window_scatter_with_mask(
-                conv_states,
-                intermediate_conv_window_cache,
-                state_indices_tensor,
-                last_correct_step_indices,
-            )
-            # Conv boundary checkpoint: mirror the SSM boundary pass by writing the
-            # tracked prefix conv window to the ping-pong track slot (same masked
-            # scatter the full-mode path uses; step == -1 rows are skipped).
-            if mamba_track_indices is not None:
+            if _use_tree_conv:
+                _tree_conv_src = self.linear_attn_backend._tree_conv_states_pool
+                fused_commit_glue_scatter(
+                    conv_pairs=[],
+                    flat_pairs=[(conv_states, _tree_conv_src)],
+                    dst_indices_raw=state_indices_tensor,
+                    step_indices_raw=last_correct_step_indices,
+                    dst_indices2_raw=mamba_track_indices,
+                    step_indices2_raw=mamba_steps_to_track,
+                )
+            else:
+                # Conv-state rollback uses the cached (deduplicated sliding-window)
+                # conv windows via the strided-read scatter variant.
                 fused_conv_window_scatter_with_mask(
                     conv_states,
                     intermediate_conv_window_cache,
-                    mamba_track_indices,
-                    mamba_steps_to_track,
+                    state_indices_tensor,
+                    last_correct_step_indices,
                 )
+                # Conv boundary checkpoint: mirror the SSM boundary pass by writing the
+                # tracked prefix conv window to the ping-pong track slot (same masked
+                # scatter the full-mode path uses; step == -1 rows are skipped).
+                if mamba_track_indices is not None:
+                    fused_conv_window_scatter_with_mask(
+                        conv_states,
+                        intermediate_conv_window_cache,
+                        mamba_track_indices,
+                        mamba_steps_to_track,
+                    )
         else:
             scatter_mamba_states_after_mtp_verify(
                 mamba_caches,
@@ -1526,10 +1768,31 @@ class HybridLinearAttnBackend(AttentionBackend):
         _out_idx = _init_idx if out_idx_buf is init_idx_buf else out_idx_buf[:n]
         _acc_steps = acc_steps_buf[:n]
         _T = self.linear_attn_backend._no_cache_draft_token_num
+        use_tree_wy_recover = False
+        if n == 1:
+            from sglang.srt.speculative.lumotree_triton import (
+                dynamic_tree_widths,
+                gdn_tree_wy_enabled,
+            )
+
+            if gdn_tree_wy_enabled() and _T in dynamic_tree_widths():
+                use_tree_wy_recover = True
         use_wy_recover_t32 = (
-            16 < _T <= 32 and os.environ.get("SGLANG_GDN_WY_RECOVER_T32", "1") == "1"
+            not use_tree_wy_recover
+            and 16 < _T <= 32
+            and os.environ.get("SGLANG_GDN_WY_RECOVER_T32", "1") == "1"
         )
-        if use_wy_recover_t32:
+        if use_tree_wy_recover:
+            from sglang.srt.layers.attention.linear.kernels.gdn_tree_wy_schur import (
+                gdn_tree_wy_recover_path,
+            )
+
+            _tree_lens_buf = (
+                self._rec_tree_track_lens_buf
+                if out_idx_buf is not init_idx_buf
+                else self._rec_tree_lens_buf
+            )
+        elif use_wy_recover_t32:
             from sglang.srt.layers.attention.linear.kernels.gdn_wy_t32 import (
                 gdn_wy_recover_t32,
             )
@@ -1543,7 +1806,21 @@ class HybridLinearAttnBackend(AttentionBackend):
             k_pv, v_pv = self._persist_kv(layer_id, conv_dims, n, _T)
             q_k = k_pv.view(n, _T, k_pv.shape[2], k_pv.shape[3])
             v_bat = v_pv.view(n, _T, v_pv.shape[2], v_pv.shape[3])
-            if use_wy_recover_t32:
+            if use_tree_wy_recover:
+                gdn_tree_wy_recover_path(
+                    A_log=stash["A_log_f32"],
+                    a=stash["a"][:1],
+                    dt_bias=stash["dt_bias"],
+                    k=q_k,
+                    v=v_bat,
+                    b=stash["b"][:1],
+                    initial_state_source=layer_ssm_states,
+                    initial_state_indices=_init_idx,
+                    output_state_indices=_out_idx,
+                    accept_path=self._rec_tree_path_buf[:, :_T],
+                    accept_lens=_tree_lens_buf[:1],
+                )
+            elif use_wy_recover_t32:
                 gdn_wy_recover_t32(
                     A_log=stash["A_log_f32"],
                     a=stash["a"][:n],
@@ -1646,6 +1923,14 @@ class HybridLinearAttnBackend(AttentionBackend):
         self._rec_acc_steps_buf.fill_(0)
         self._rec_track_idx_buf.fill_(0)
         self._rec_track_steps_buf.fill_(0)
+        if self._rec_tree_path_buf is None:
+            self._rec_tree_path_buf = torch.arange(8, dtype=torch.int32, device=dev).unsqueeze(0)
+            self._rec_tree_lens_buf = torch.ones(1, dtype=torch.int32, device=dev)
+            self._rec_tree_track_lens_buf = torch.zeros(1, dtype=torch.int32, device=dev)
+        else:
+            self._rec_tree_path_buf.copy_(torch.arange(8, dtype=torch.int32, device=dev).unsqueeze(0))
+            self._rec_tree_lens_buf.fill_(1)
+            self._rec_tree_track_lens_buf.fill_(0)
 
         # Capture the interval-checkpoint boundary pass too when mamba radix
         # tracking is on. Tracking is a server-level setting, so this is decided
@@ -1789,6 +2074,9 @@ class HybridLinearAttnBackend(AttentionBackend):
         state_indices_tensor: torch.Tensor,
         mamba_track_indices: Optional[torch.Tensor] = None,
         mamba_steps_to_track: Optional[torch.Tensor] = None,
+        accept_index: Optional[torch.Tensor] = None,
+        accept_lens: Optional[torch.Tensor] = None,
+        mamba_track_lens: Optional[torch.Tensor] = None,
     ):
         """Recover accepted GDN SSM state for gdn_mtp_cache_mode=none.
 
@@ -1925,6 +2213,48 @@ class HybridLinearAttnBackend(AttentionBackend):
             _grouped_foreach_copy_(refresh_dsts, refresh_srcs)
             if do_boundary:
                 self._rec_track_idx_buf[:B].mul_(crossed)
+            if B == 1:
+                from sglang.srt.speculative.lumotree_triton import (
+                    dynamic_tree_widths,
+                    gdn_tree_wy_enabled,
+                )
+
+                if gdn_tree_wy_enabled() and draft_token_num in dynamic_tree_widths():
+                    dev = state_indices_tensor.device
+                    if self._rec_tree_path_buf is None:
+                        self._rec_tree_path_buf = torch.arange(
+                            8, dtype=torch.int32, device=dev
+                        ).unsqueeze(0)
+                        self._rec_tree_lens_buf = torch.ones(
+                            1, dtype=torch.int32, device=dev
+                        )
+                        self._rec_tree_track_lens_buf = torch.zeros(
+                            1, dtype=torch.int32, device=dev
+                        )
+                    if accept_index is not None:
+                        w_copy = min(draft_token_num, accept_index.shape[1])
+                        self._rec_tree_path_buf[0, :w_copy].copy_(
+                            accept_index[0, :w_copy]
+                        )
+                    else:
+                        self._rec_tree_path_buf[0, :draft_token_num].copy_(
+                            torch.arange(draft_token_num, dtype=torch.int32, device=dev)
+                        )
+                    if accept_lens is not None:
+                        self._rec_tree_lens_buf[:1].copy_(accept_lens[:1])
+                    else:
+                        self._rec_tree_lens_buf[:1].copy_(accepted_steps[:1] + 1)
+                    if do_boundary:
+                        if mamba_track_lens is not None:
+                            self._rec_tree_track_lens_buf[:1].copy_(mamba_track_lens[:1])
+                        else:
+                            self._rec_tree_track_lens_buf[:1].copy_(
+                                torch.where(
+                                    crossed[:1],
+                                    mamba_steps_to_track[:1] + 1,
+                                    torch.zeros_like(mamba_steps_to_track[:1]),
+                                )
+                            )
             if B_bucket is not None and B_bucket > B:
                 # Pad rows [B:bucket] → reserved slot 0 (never a real request, so
                 # their recovery output is discarded harmlessly).
@@ -2167,15 +2497,24 @@ class HybridLinearAttnBackend(AttentionBackend):
         last_correct_step_indices: torch.Tensor,
         mamba_track_indices: Optional[torch.Tensor],
         mamba_steps_to_track: Optional[torch.Tensor],
+        use_tree_conv: bool = False,
     ) -> bool:
         """SGLANG_OPT_COMMIT_GLUE_FUSED: the RecoverSSM conv-window rollback plus
         _update_ple_state_after_mtp_verify in one launch; False -> per-pair path."""
         if mamba_track_indices is not None:
             assert mamba_steps_to_track is not None
-        conv_pairs = [
-            (mamba_caches.conv[0], mamba_caches.intermediate_conv_window[0])
-        ]
-        flat_pairs = self._ple_state_pairs()
+        if use_tree_conv and self.linear_attn_backend._tree_conv_states_pool is not None:
+            conv_pairs = []
+            flat_pairs = [
+                (mamba_caches.conv[0], self.linear_attn_backend._tree_conv_states_pool)
+            ] + self._ple_state_pairs()
+            meta_cache = self._pb_commit_meta_cache_tree
+        else:
+            conv_pairs = [
+                (mamba_caches.conv[0], mamba_caches.intermediate_conv_window[0])
+            ]
+            flat_pairs = self._ple_state_pairs()
+            meta_cache = getattr(self, "_pb_commit_meta_cache", None)
         if not commit_glue_eligible(conv_pairs=conv_pairs, flat_pairs=flat_pairs):
             return False
         # Accept and track slots are disjoint pool slots, as the existing
@@ -2198,7 +2537,7 @@ class HybridLinearAttnBackend(AttentionBackend):
                     fused_commit_glue_scatter(
                         conv_pairs=conv_pairs, flat_pairs=flat_pairs,
                         dst_indices_raw=state_indices_tensor, step_indices_raw=last_correct_step_indices,
-                        meta_cache=self._pb_commit_meta_cache,
+                        meta_cache=meta_cache,
                     )
                 finally:
                     self._recovery_event.record(self._recovery_stream)

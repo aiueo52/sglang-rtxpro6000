@@ -1140,15 +1140,38 @@ def commit_mamba_states_after_verify(
             accept_lens=accept_lens,
             draft_token_num=draft_token_num,
         )
+        mamba_track_lens = None
+        if batch.mamba_track_indices is not None:
+            ti = mamba_track_grid(batch.tree_cache.page_size)
+            seq_pre = batch.seq_lens
+            seq_post = batch.seq_lens + accept_lens
+            to_track_mask = seq_pre // ti != seq_post // ti
+            tracking_point = seq_post // ti * ti
+            to_track_ith = torch.clamp(tracking_point - seq_pre - 1, min=0)
+            mamba_track_lens = torch.where(
+                to_track_mask, to_track_ith + 1, torch.zeros_like(to_track_ith)
+            )
 
         if hasattr(attn_backend, "update_mamba_state_after_mtp_verify"):
-            attn_backend.update_mamba_state_after_mtp_verify(
-                last_correct_step_indices=last_correct_step_indices,
-                mamba_track_indices=batch.mamba_track_indices,
-                mamba_steps_to_track=mamba_steps_to_track,
-                model=model_runner.model,
-                req_pool_indices=batch.req_pool_indices[:bs],
-            )
+            try:
+                attn_backend.update_mamba_state_after_mtp_verify(
+                    last_correct_step_indices=last_correct_step_indices,
+                    mamba_track_indices=batch.mamba_track_indices,
+                    mamba_steps_to_track=mamba_steps_to_track,
+                    model=model_runner.model,
+                    req_pool_indices=batch.req_pool_indices[:bs],
+                    accept_index=accept_index,
+                    accept_lens=accept_lens,
+                    mamba_track_lens=mamba_track_lens,
+                )
+            except TypeError:
+                attn_backend.update_mamba_state_after_mtp_verify(
+                    last_correct_step_indices=last_correct_step_indices,
+                    mamba_track_indices=batch.mamba_track_indices,
+                    mamba_steps_to_track=mamba_steps_to_track,
+                    model=model_runner.model,
+                    req_pool_indices=batch.req_pool_indices[:bs],
+                )
 
 
 def spec_prepare_for_decode(batch: ScheduleBatch) -> None:

@@ -41,6 +41,11 @@ class EagleVerifyInput(SpecInput):
     vt_lens: Optional[torch.Tensor] = None
     # HOSTW may verify fewer rows than the draft's already-reserved KV window.
     draft_reserved_token_num: Optional[int] = None
+    # Hyperburst v6 Step 2: dynamic same-budget tree (W in {4, 8}, bs=1).
+    tree_parents: Optional[torch.Tensor] = None
+    is_dynamic_tree: bool = False
+    tree_primary_q_probs: Optional[torch.Tensor] = None
+    tree_primary_q_tokens: Optional[torch.Tensor] = None
 
     # Shape info for padding
     num_tokens_per_req: int = -1  # -1 auto-fills from draft_token_num.
@@ -62,7 +67,7 @@ class EagleVerifyInput(SpecInput):
     def tree_topk(self) -> int:
         """Branching factor passed to the tree-verify kernels; -1 means an
         irregular tree (no fixed per-level branching)."""
-        return self.topk
+        return -1 if self.is_dynamic_tree else self.topk
 
     @classmethod
     def create_idle_input(

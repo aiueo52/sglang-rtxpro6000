@@ -96,6 +96,7 @@ def _draft_finalize_kernel(
     Product, Lengths, Predicate, Forwards, DL: tl.constexpr,
     DL_COL: tl.constexpr, DL_STEPS: tl.constexpr, DL_TAU: tl.constexpr,
     WRITE_PROB: tl.constexpr, SPLITS: tl.constexpr, SPLIT_BLOCK: tl.constexpr,
+    DL_CONF_GAMMA: tl.constexpr = 1.0,
 ):
     row = tl.program_id(0).to(tl.int64)
     if WRITE_PROB:
@@ -106,7 +107,7 @@ def _draft_finalize_kernel(
         confidence = 1.0 / tl.sum(psum * tl.exp(pmax - tl.max(pmax, axis=0)), axis=0)
         tl.store(pointer=Conf + row, value=confidence)
         if DL:
-            keep, product = dl_decision(confidence, tl.load(Product), DL_TAU)
+            keep, product = dl_decision(confidence, tl.load(Product), DL_TAU, DL_CONF_GAMMA)
             tl.store(Product, product)
             if keep:
                 tl.store(Lengths, DL_COL + 1)
@@ -214,6 +215,7 @@ def _draft_finalize_fused_m1_kernel(
     Product, Lengths, Predicate, Forwards, DL: tl.constexpr,
     DL_COL: tl.constexpr, DL_STEPS: tl.constexpr, DL_TAU: tl.constexpr,
     WRITE_PROB: tl.constexpr, SPLITS: tl.constexpr, SPLIT_BLOCK: tl.constexpr,
+    DL_CONF_GAMMA: tl.constexpr = 1.0,
 ):
     """M=1 finalize consuming per-CTA partials directly (greedy) or exact block-pruned top-K (sampling)."""
     row = tl.program_id(0).to(tl.int64)
@@ -226,7 +228,7 @@ def _draft_finalize_fused_m1_kernel(
         confidence = 1.0 / tl.sum(terms, axis=0)
         tl.store(pointer=Conf + row, value=confidence)
         if DL:
-            keep, product = dl_decision(confidence, tl.load(Product), DL_TAU)
+            keep, product = dl_decision(confidence, tl.load(Product), DL_TAU, DL_CONF_GAMMA)
             tl.store(Product, product)
             if keep:
                 tl.store(Lengths, DL_COL + 1)
@@ -454,6 +456,7 @@ def _rs_proposal_sparse(
             DL=pb_state is not None, DL_COL=draft_token_column if pb_state else 0,
             DL_STEPS=pb_state[4] if pb_state else 0, DL_TAU=pb_state[5] if pb_state else 0.,
             WRITE_PROB=conf is not None, SPLITS=splits, SPLIT_BLOCK=triton.next_power_of_2(splits),
+            DL_CONF_GAMMA=float(pb_state[6]) if (pb_state and len(pb_state) > 6) else 1.0,
             num_warps=4,
         )
         return probs, tokens, topk_p, topk_index, hidden_out, rows_out, conf
@@ -482,6 +485,7 @@ def _rs_proposal_sparse(
         DL=pb_state is not None, DL_COL=draft_token_column if pb_state else 0,
         DL_STEPS=pb_state[4] if pb_state else 0, DL_TAU=pb_state[5] if pb_state else 0.,
         WRITE_PROB=conf is not None, SPLITS=splits, SPLIT_BLOCK=triton.next_power_of_2(splits),
+        DL_CONF_GAMMA=float(pb_state[6]) if (pb_state and len(pb_state) > 6) else 1.0,
         num_warps=4,
     )
     return probs, tokens, topk_p, topk_index, hidden_out, rows_out, conf

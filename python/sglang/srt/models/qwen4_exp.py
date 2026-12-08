@@ -429,6 +429,10 @@ class _PLEBatch(msgspec.Struct, frozen=True):
     # is valid and (req_indices, token_offsets) is the row-major walk of the
     # (rows, row_width) grid; _ple_rows_full_holds checks this on the tensors.
     rows_full: bool = False
+    # Hyperburst v6: LumoTree parent-chain gather for PLE NGram & short_conv.
+    lumotree_ws: Optional[Any] = None
+    tree_ngram_windows: Optional[torch.Tensor] = None
+    tree_ngram_inter: Optional[torch.Tensor] = None
 
 
 def _prepare_ple_batch(
@@ -563,6 +567,21 @@ def _prepare_ple_batch(
             valid, state_indices, torch.zeros_like(state_indices)
         )
 
+    lumotree_ws = None
+    tree_ngram_windows = None
+    tree_ngram_inter = None
+    if mode.is_target_verify() and sequence_count == 1:
+        _backend = get_attn_backend()
+        _ws = getattr(_backend, "_lumotree_ws", None)
+        if _ws is not None:
+            from sglang.srt.speculative.lumotree_triton import (
+                dynamic_tree_widths,
+                lumotree_ple_enabled,
+            )
+
+            if lumotree_ple_enabled() and row_width in dynamic_tree_widths():
+                lumotree_ws = _ws
+
     ngram_context = None
     if ngram_size is not None:
         assert ngram_eos_token_id is not None
@@ -590,6 +609,20 @@ def _prepare_ple_batch(
                 f"{history.shape[1]=} {ngram_size=}"
             )
         ngram_context = torch.cat([history, padded], dim=1)
+        if lumotree_ws is not None and ngram_size == 3 and processed_tokens == row_width:
+            # Exact LumoTree parent-chain gather for 3-gram context [anc_2, anc_1, tok]
+            # using precomputed ws.anc_k3[:W, 1:3] (0 CPU sync, CUDA-graph & side-stream safe).
+            anc2 = lumotree_ws.anc_k3[:row_width, 1:3].to(torch.long)
+            self_idx = torch.arange(
+                row_width, device=tokens.device, dtype=torch.long
+            ).unsqueeze(1)
+            cols = (torch.cat([anc2, self_idx], dim=1) + 2).clamp(
+                min=0, max=2 + row_width - 1
+            )
+            tree_ngram_windows = (
+                ngram_context[0].index_select(0, cols.reshape(-1)).view(row_width, 3)
+            )
+            tree_ngram_inter = tree_ngram_windows[:, 1:].unsqueeze(0).contiguous()
 
     return _PLEBatch(
         mode=mode,
@@ -605,6 +638,9 @@ def _prepare_ple_batch(
         ngram_context=ngram_context,
         ngram_eos_token_id=ngram_eos_token_id,
         rows_full=rows_full,
+        lumotree_ws=lumotree_ws,
+        tree_ngram_windows=tree_ngram_windows,
+        tree_ngram_inter=tree_ngram_inter,
     )
 
 
@@ -638,6 +674,9 @@ def _commit_ple_batch(batch: Optional[_PLEBatch], forward_batch: ForwardBatch) -
     context = batch.ngram_context
     context_len = context.shape[1] - batch.row_width
     if batch.mode.is_target_verify():
+        if batch.tree_ngram_inter is not None:
+            pool.set_ngram_intermediate_context(batch.tree_ngram_inter)
+            return
         step_contexts = context.unfold(1, context_len, 1)[:, 1:]
         if _RND_PLE_B and batch.rows_full:
             # PLE full-row verify: every step is valid, so the where keeps step_contexts
@@ -1068,7 +1107,9 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         if cached is not None and cached[0] is batch:
             contexts = cached[1]
         else:
-            if batch.use_decode_fast_path:
+            if batch.tree_ngram_windows is not None:
+                contexts = batch.tree_ngram_windows
+            elif batch.use_decode_fast_path:
                 contexts = batch.ngram_context
             else:
                 contexts = batch.ngram_context.unfold(1, self.ngram_size, 1)[
@@ -1454,6 +1495,33 @@ class Qwen4ExpPLELayer(nn.Module):
         pool = get_req_to_token_pool()
         conv_state = pool.short_conv_layer_cache(self.layer_id)
 
+        if (
+            batch.mode.is_target_verify()
+            and batch.lumotree_ws is not None
+            and batch.processed_tokens == batch.row_width
+            and self.short_conv_dilation == 3
+            and self.short_conv_state_len == 9
+        ):
+            from sglang.srt.speculative.lumotree_triton import (
+                lumotree_ple_short_conv_triton,
+            )
+
+            w = batch.row_width
+            intermediate_cache = pool.short_conv_layer_intermediate_cache(self.layer_id)
+            inter_out = (
+                intermediate_cache[0, :w]
+                if intermediate_cache is not None
+                else x.new_empty((w, self.conv_channels, 9), dtype=conv_state.dtype)
+            )
+            return lumotree_ple_short_conv_triton(
+                x.view(w, self.conv_channels),
+                conv_state,
+                batch.state_indices[:1],
+                self.conv1d.weight,
+                batch.lumotree_ws.anc_ple9[:w],
+                inter_out,
+            )
+
         if batch.use_decode_fast_path:
             # Preserve the native depthwise-convolution and SiLU implementations;
             # only remove decode identities around them.  With row_width=1 the
@@ -1752,6 +1820,8 @@ class Qwen4ExpPLELayer(nn.Module):
                 batch.valid_tokens,
                 batch.state_indices,
                 batch.ngram_context,
+                batch.tree_ngram_windows,
+                batch.tree_ngram_inter,
             ),
             main,
         )

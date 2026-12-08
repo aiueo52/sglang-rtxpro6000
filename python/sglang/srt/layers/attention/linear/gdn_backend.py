@@ -451,6 +451,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
         # per layer (stable address for CUDA graph replay); empty and unused on the
         # Triton-recovery path (which uses the flat k/v stash instead).
         self._conv_out_persist: Dict[int, torch.Tensor] = {}
+        # Hyperburst v6 Step 2: LumoTree verify workspace (set by HybridLinearAttnBackend)
+        # and contiguous non-overlapping per-node conv state buffer [L, 1, max_w, D, 3].
+        self._lumotree_ws = None
+        self._tree_conv_states_pool: Optional[torch.Tensor] = None
 
     def _fi_ab_stash(self, layer, draft_token_num: int, head_shape, dtype, device):
         """Allocate-or-return this layer's FlashInfer-recovery a/b stash.
@@ -974,6 +978,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
             ssm_states_contig = ssm_states
             state_cache_indices = cache_indices
 
+        _use_lumotree_gdn = False
+        _lumotree_ws = None
         if is_target_verify:
             batch_size = seq_len // forward_batch.spec_info.draft_token_num
             draft_token_num = forward_batch.spec_info.draft_token_num
@@ -988,6 +994,16 @@ class GDNAttnBackend(MambaAttnBackendBase):
             )
 
             _use_fi_recovery = fi_recovery_kernel(self) is not None
+            _lumotree_ws = getattr(self, "_lumotree_ws", None)
+            if _lumotree_ws is not None and batch_size == 1 and self._recover_ssm:
+                from sglang.srt.speculative.lumotree_triton import (
+                    dynamic_tree_widths,
+                    gdn_tree_wy_enabled,
+                )
+
+                if gdn_tree_wy_enabled() and draft_token_num in dynamic_tree_widths():
+                    _use_lumotree_gdn = True
+
             mixed_qkv_reshaped = mixed_qkv.view(
                 batch_size, draft_token_num, -1
             ).transpose(1, 2)
@@ -999,7 +1015,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             # transpose/view stays a no-copy view and the buffer address is stable
             # across CUDA graph capture/replay.
             _conv_out_arg = None
-            if self._recover_ssm and _use_fi_recovery:
+            if self._recover_ssm and (_use_fi_recovery or _use_lumotree_gdn):
                 conv_dim = mixed_qkv_reshaped.shape[1]
                 pool_size = self.req_to_token_pool.size
                 pbuf = self._conv_out_persist.get(layer.layer_id)
@@ -1017,27 +1033,69 @@ class GDNAttnBackend(MambaAttnBackendBase):
                         )
                     self._conv_out_persist[layer.layer_id] = pbuf
                 _conv_out_arg = pbuf[:batch_size].transpose(1, 2)
-            from sglang.srt.speculative.vt_kernels import dense_verify_lengths
+            if _use_lumotree_gdn:
+                from sglang.srt.speculative.lumotree_triton import (
+                    lumotree_gdn_conv1d_triton,
+                )
 
-            vt_lens = dense_verify_lengths(
-                forward_batch, seq_len, mixed_qkv_reshaped.device
-            )
-            mixed_qkv_processed = causal_conv1d_update(
-                mixed_qkv_reshaped,
-                conv_states,
-                layer.conv_weights,
-                layer.bias,
-                layer.activation,
-                conv_state_indices=cache_indices[:batch_size],
-                intermediate_conv_window=intermediate_conv_window_cache,
-                intermediate_state_indices=intermediate_state_indices[:batch_size],
-                retrieve_next_token=retrieve_next_token,
-                retrieve_next_sibling=retrieve_next_sibling,
-                retrieve_parent_token=retrieve_parent_token,
-                out=_conv_out_arg,
-                vt_lens=vt_lens,
-            )
-            mixed_qkv = mixed_qkv_processed.transpose(1, 2).view(seq_len, -1)
+                conv_dim = mixed_qkv_reshaped.shape[1]
+                mamba_caches_all = self.req_to_token_pool.get_speculative_mamba2_params_all_layers()
+                num_mamba_layers = mamba_caches_all.conv[0].shape[0]
+                state_len = conv_states.shape[-1]
+                if (
+                    self._tree_conv_states_pool is None
+                    or self._tree_conv_states_pool.shape[0] != num_mamba_layers
+                    or self._tree_conv_states_pool.shape[2] < _lumotree_ws.max_w
+                    or self._tree_conv_states_pool.shape[3] != conv_dim
+                ):
+                    with torch.inference_mode(False):
+                        self._tree_conv_states_pool = torch.zeros(
+                            (
+                                num_mamba_layers,
+                                1,
+                                _lumotree_ws.max_w,
+                                conv_dim,
+                                state_len,
+                            ),
+                            dtype=conv_states.dtype,
+                            device=conv_states.device,
+                        )
+                mamba_idx = self.req_to_token_pool.mamba2_layer_index(layer.layer_id)
+                out_tok_major = pbuf[0]
+                lumotree_gdn_conv1d_triton(
+                    mixed_qkv.view(draft_token_num, conv_dim),
+                    conv_states,
+                    cache_indices[:1],
+                    layer.conv_weights,
+                    layer.bias,
+                    _lumotree_ws.anc_k3[:draft_token_num],
+                    out_tok_major,
+                    self._tree_conv_states_pool[mamba_idx, 0, :draft_token_num],
+                    activation=layer.activation,
+                )
+                mixed_qkv = out_tok_major
+            else:
+                from sglang.srt.speculative.vt_kernels import dense_verify_lengths
+
+                vt_lens = dense_verify_lengths(
+                    forward_batch, seq_len, mixed_qkv_reshaped.device
+                )
+                mixed_qkv_processed = causal_conv1d_update(
+                    mixed_qkv_reshaped,
+                    conv_states,
+                    layer.conv_weights,
+                    layer.bias,
+                    layer.activation,
+                    conv_state_indices=cache_indices[:batch_size],
+                    intermediate_conv_window=intermediate_conv_window_cache,
+                    intermediate_state_indices=intermediate_state_indices[:batch_size],
+                    retrieve_next_token=retrieve_next_token,
+                    retrieve_next_sibling=retrieve_next_sibling,
+                    retrieve_parent_token=retrieve_parent_token,
+                    out=_conv_out_arg,
+                    vt_lens=vt_lens,
+                )
+                mixed_qkv = mixed_qkv_processed.transpose(1, 2).view(seq_len, -1)
         else:
             mixed_qkv = mixed_qkv.transpose(0, 1)
             if forward_metadata.has_mamba_track_mask:
@@ -1109,7 +1167,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 batch_size = actual_seq_len // draft_token_num
 
                 stash_entry = self._no_cache_stash.get(layer.layer_id)
-                if _use_fi_recovery:
+                if _use_fi_recovery or _use_lumotree_gdn:
                     # FlashInfer recovery: k/v are strided views of the
                     # persistent conv-out buffer written above via out=, so only
                     # a/b (projection outputs), the gating params, and the slice
@@ -1184,7 +1242,24 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     self._no_cache_draft_token_num = (
                         forward_batch.spec_info.draft_token_num
                     )
-            if use_replayssm_fold:
+            if _use_lumotree_gdn:
+                from sglang.srt.layers.attention.linear.kernels.gdn_tree_wy_schur import (
+                    gdn_tree_wy_output_only,
+                )
+
+                core_attn_out = gdn_tree_wy_output_only(
+                    A_log=layer.A_log.detach(),
+                    a=a.view(1, draft_token_num, layer.num_v_heads),
+                    dt_bias=layer.dt_bias.detach(),
+                    q=query,
+                    k=key,
+                    v=value,
+                    b=b.view(1, draft_token_num, layer.num_v_heads),
+                    initial_state_source=ssm_states,
+                    initial_state_indices=cache_indices[:1],
+                    parents=_lumotree_ws.parents[:draft_token_num].unsqueeze(0),
+                )
+            elif use_replayssm_fold:
                 core_attn_out = self._replayssm_fold_target_verify(
                     layer=layer,
                     query=query,

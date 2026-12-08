@@ -13,9 +13,14 @@ from sglang.srt.speculative.dl_policy import dl_hostw_enabled
 
 @triton.jit
 def _advance_kernel(confidence, product, lengths, predicate, forwards,
-                    K: tl.constexpr, STEPS: tl.constexpr, TAU: tl.constexpr):
+                    K: tl.constexpr, STEPS: tl.constexpr, TAU: tl.constexpr,
+                    CONF_GAMMA: tl.constexpr = 1.0):
     c = tl.load(confidence + K)
-    p = tl.where(TAU == 0.0, 1.0, tl.load(product) * c)
+    if CONF_GAMMA != 1.0:
+        c_cal = tl.where((c > 0.0) & (c < 1.0), tl.exp(CONF_GAMMA * tl.log(tl.maximum(c, 1e-30))), c)
+    else:
+        c_cal = c
+    p = tl.where(TAU == 0.0, 1.0, tl.load(product) * c_cal)
     keep = (TAU == 0.0) | ((c >= 0.0) & (c <= 1.0) & (p >= TAU))
     tl.store(product, tl.where(keep, p, 0.0))
     if keep:
@@ -29,12 +34,17 @@ def _advance_kernel(confidence, product, lengths, predicate, forwards,
 def _advance_batch_kernel(confidence, product, lengths, predicate, forwards,
                           STRIDE: tl.constexpr, BS: tl.constexpr,
                           K: tl.constexpr, STEPS: tl.constexpr,
-                          TAU: tl.constexpr, BLOCK: tl.constexpr):
+                          TAU: tl.constexpr, BLOCK: tl.constexpr,
+                          CONF_GAMMA: tl.constexpr = 1.0):
     row = tl.arange(0, BLOCK)
     live = (row < BS) & (tl.load(lengths + row, mask=row < BS, other=-1) == K)
     c = tl.load(confidence + row * STRIDE + K, mask=row < BS, other=0.0)
+    if CONF_GAMMA != 1.0:
+        c_cal = tl.where((c > 0.0) & (c < 1.0), tl.exp(CONF_GAMMA * tl.log(tl.maximum(c, 1e-30))), c)
+    else:
+        c_cal = c
     previous = tl.load(product + row, mask=row < BS, other=0.0)
-    p = tl.where(TAU == 0.0, 1.0, previous * c)
+    p = tl.where(TAU == 0.0, 1.0, previous * c_cal)
     keep = live & ((TAU == 0.0) | ((c >= 0.0) & (c <= 1.0) & (p >= TAU)))
     tl.store(product + row, tl.where(keep, p, 0.0), mask=row < BS)
     tl.store(lengths + row, K + 1, mask=keep)
@@ -44,7 +54,7 @@ def _advance_batch_kernel(confidence, product, lengths, predicate, forwards,
         tl.store(forwards, tl.load(forwards) + 1)
 
 
-def advance(confidence, product, lengths, predicate, forwards, k, steps, tau):
+def advance(confidence, product, lengths, predicate, forwards, k, steps, tau, conf_gamma: float = 1.0):
     if dl_hostw_enabled() and confidence.shape[0] > 1:
         if (
             confidence.ndim != 2
@@ -74,10 +84,10 @@ def advance(confidence, product, lengths, predicate, forwards, k, steps, tau):
         _advance_batch_kernel[(1,)](
             confidence, product, lengths, predicate, forwards,
             STRIDE=confidence.stride(0), BS=bs, K=k, STEPS=steps, TAU=tau,
-            BLOCK=triton.next_power_of_2(bs), num_warps=4,
+            BLOCK=triton.next_power_of_2(bs), CONF_GAMMA=float(conf_gamma), num_warps=4,
         )
         return
     _advance_kernel[(1,)](
         confidence, product, lengths, predicate, forwards,
-        K=k, STEPS=steps, TAU=tau, num_warps=1,
+        K=k, STEPS=steps, TAU=tau, CONF_GAMMA=float(conf_gamma), num_warps=1,
     )

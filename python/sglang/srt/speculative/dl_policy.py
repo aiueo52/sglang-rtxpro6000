@@ -93,6 +93,83 @@ def dl_stepup_steps(steps, available_steps, environ=None) -> int:
     return destination if destination in available_steps else steps
 
 
+def _parse_positive_float(raw, name: str, default: float) -> float:
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return default
+    try:
+        val = float(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{name} must be a positive finite number") from exc
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"{name} must be a positive finite number")
+    return val
+
+
+def draft_temp_cal_enabled(environ=None) -> bool:
+    """Master switch for post-hoc Draft Temperature & Confidence Calibration (arXiv:2611.33111)."""
+    env = os.environ if environ is None else environ
+    return _flag_enabled(env, "SGLANG_DRAFT_TEMP_CAL")
+
+
+def draft_conf_cal_gammas(environ=None) -> tuple[float, float]:
+    """Return (gamma0, gamma_recur) power calibration exponents for DL early-stop.
+
+    When SGLANG_DRAFT_TEMP_CAL=0, returns exact identity (1.0, 1.0).
+    When SGLANG_DRAFT_TEMP_CAL=1, defaults to (1.20, 1.35) fitted on ThinkingCap
+    50,245-step S=15 trace (corrects +9.24 pp k=2..4 overconfidence while leaving
+    code-edit p~0.985 virtually untouched).
+    """
+    env = os.environ if environ is None else environ
+    if not draft_temp_cal_enabled(env):
+        return (1.0, 1.0)
+    g0 = _parse_positive_float(
+        env.get("SGLANG_DRAFT_CONF_CAL_GAMMA0"),
+        "SGLANG_DRAFT_CONF_CAL_GAMMA0",
+        1.20,
+    )
+    gr = _parse_positive_float(
+        env.get("SGLANG_DRAFT_CONF_CAL_GAMMA_RECUR"),
+        "SGLANG_DRAFT_CONF_CAL_GAMMA_RECUR",
+        1.35,
+    )
+    return (g0, gr)
+
+
+def draft_recur_rs_params(
+    base_temp_scale: float,
+    base_onehot_above: float,
+    environ=None,
+) -> tuple[float, float]:
+    """Return calibrated (temp_scale_recur, onehot_above_recur) for recurrent draft steps k>=1.
+
+    When SGLANG_DRAFT_TEMP_CAL=0, returns exact (base_temp_scale, base_onehot_above).
+    When SGLANG_DRAFT_TEMP_CAL=1, defaults to (1.0, 0.95) so overconfident k>=1 logits
+    are not further over-sharpened by base temp_scale=0.7 during T>0 sampling.
+    """
+    env = os.environ if environ is None else environ
+    if not draft_temp_cal_enabled(env):
+        return (float(base_temp_scale), float(base_onehot_above))
+    ts = _parse_positive_float(
+        env.get("SGLANG_DRAFT_TEMP_SCALE_RECUR"),
+        "SGLANG_DRAFT_TEMP_SCALE_RECUR",
+        1.0,
+    )
+    oh_raw = env.get("SGLANG_DRAFT_ONEHOT_ABOVE_RECUR")
+    if oh_raw is None or not str(oh_raw).strip():
+        oh = 0.95
+    else:
+        oh = _parse_tau(oh_raw, "SGLANG_DRAFT_ONEHOT_ABOVE_RECUR")
+    return (ts, oh)
+
+
+def calibrate_confidence(confidence: float, depth: int, gamma0: float = 1.0, gamma_recur: float = 1.0) -> float:
+    """Apply depth-dependent post-hoc power calibration p_cal = p^gamma_k."""
+    gamma = gamma0 if depth == 0 else gamma_recur
+    if gamma == 1.0 or not (0.0 < confidence < 1.0):
+        return confidence
+    return confidence ** gamma
+
+
 class DraftState(NamedTuple):
     product: float
     length: int
@@ -105,7 +182,16 @@ class DraftResult(NamedTuple):
     recursive_forwards: int
 
 
-def update_state(state: DraftState, confidence, k: int, steps: int, tau: float) -> DraftState:
+def update_state(
+    state: DraftState,
+    confidence,
+    k: int,
+    steps: int,
+    tau: float,
+    *,
+    gamma0: float = 1.0,
+    gamma_recur: float = 1.0,
+) -> DraftState:
     """Consume confidence k, then decide whether to generate position k+1."""
     tau = _parse_tau(tau, "SGLANG_RND_DL_TAU")
     if isinstance(steps, bool) or not isinstance(steps, int) or steps < 1:
@@ -127,7 +213,8 @@ def update_state(state: DraftState, confidence, k: int, steps: int, tau: float) 
         valid = False
     if not valid:
         return DraftState(0.0, state.length, False)
-    product = state.product * confidence
+    conf_cal = calibrate_confidence(float(confidence), k, gamma0, gamma_recur)
+    product = state.product * conf_cal
     passed = product >= tau
     return DraftState(
         product if passed else 0.0,
@@ -136,7 +223,14 @@ def update_state(state: DraftState, confidence, k: int, steps: int, tau: float) 
     )
 
 
-def reference(confidences, tau: float, steps=None) -> DraftResult:
+def reference(
+    confidences,
+    tau: float,
+    steps=None,
+    *,
+    gamma0: float = 1.0,
+    gamma_recur: float = 1.0,
+) -> DraftResult:
     """c0 is already known; the first failed position is generated but not in L."""
     tau = _parse_tau(tau, "SGLANG_RND_DL_TAU")
     if steps is None:
@@ -151,7 +245,9 @@ def reference(confidences, tau: float, steps=None) -> DraftResult:
         return DraftResult(steps, steps, steps - 1)
     state = DraftState(1.0, 0, True)
     for k in range(steps):
-        state = update_state(state, confidences[k], k, steps, tau)
+        state = update_state(
+            state, confidences[k], k, steps, tau, gamma0=gamma0, gamma_recur=gamma_recur
+        )
         if not state.active:
             break
     length = state.length

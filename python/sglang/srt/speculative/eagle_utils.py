@@ -904,20 +904,42 @@ def eagle_sample(
             device=device,
         )
         if SPEC_SPARSE_RS:
-            from sglang.kernels.ops.speculative.sparse_rs import chain_speculative_sampling_sparse
+            if (
+                getattr(verify_input, "is_dynamic_tree", False)
+                and bs == 1
+                and verify_input.tree_primary_q_probs is not None
+            ):
+                from sglang.srt.speculative.lumotree_triton import (
+                    verify_tree_sampling_strict_gpu,
+                )
 
-            chain_speculative_sampling_sparse(
-                predicts=predict, accept_index=accept_index, accept_token_num=num_correct_drafts,
-                candidates=candidates, retrive_index=verify_input.retrieve_index,
-                uniform_samples=coins, uniform_samples_for_final_sampling=coins_for_final_sampling,
-                target_probs=target_probs.view(bs, num_draft, sparse_kp),
-                target_index=target_index.view(bs, num_draft, sparse_kp),
-                draft_support_probs=verify_input.draft_support_probs,
-                draft_support_tokens=verify_input.draft_support_tokens,
-                vocab_size=next_token_logits.shape[-1],
-                **({"block_verify": RS_BLOCK_VERIFY} if RS_BLOCK_VERIFY else {}),
-                **({"vt_lens": vt_lens} if vt_lens is not None else {}),
-            )
+                predict, accept_index, num_correct_drafts = verify_tree_sampling_strict_gpu(
+                    candidates=candidates,
+                    retrieve_next_token=retrieve_next_token,
+                    retrieve_next_sibling=verify_input.retrieve_next_sibling,
+                    target_probs=target_probs.view(bs, num_draft, sparse_kp),
+                    target_index=target_index.view(bs, num_draft, sparse_kp),
+                    primary_q_probs=verify_input.tree_primary_q_probs,
+                    primary_q_tokens=verify_input.tree_primary_q_tokens,
+                    uniform_samples=coins,
+                    uniform_final=coins_for_final_sampling,
+                    max_tree_depth=verify_input.max_tree_depth,
+                )
+            else:
+                from sglang.kernels.ops.speculative.sparse_rs import chain_speculative_sampling_sparse
+
+                chain_speculative_sampling_sparse(
+                    predicts=predict, accept_index=accept_index, accept_token_num=num_correct_drafts,
+                    candidates=candidates, retrive_index=verify_input.retrieve_index,
+                    uniform_samples=coins, uniform_samples_for_final_sampling=coins_for_final_sampling,
+                    target_probs=target_probs.view(bs, num_draft, sparse_kp),
+                    target_index=target_index.view(bs, num_draft, sparse_kp),
+                    draft_support_probs=verify_input.draft_support_probs,
+                    draft_support_tokens=verify_input.draft_support_tokens,
+                    vocab_size=next_token_logits.shape[-1],
+                    **({"block_verify": RS_BLOCK_VERIFY} if RS_BLOCK_VERIFY else {}),
+                    **({"vt_lens": vt_lens} if vt_lens is not None else {}),
+                )
             if RS_DUMP_DIR:
                 from sglang.srt.speculative.rs_dump import record_verify
 
@@ -1020,73 +1042,103 @@ def eagle_sample(
                 target_probs = target_probs * keep
                 target_probs = target_probs / target_probs.sum(dim=-1, keepdim=True)
             target_probs = target_probs.reshape(bs, verify_input.draft_token_num, -1)
-            draft_probs = (
-                verify_input.draft_probs
-                if use_rejection_sampling
-                else torch.zeros_like(target_probs)
-            )
-            if SPEC_SPARSE_RS:
-                draft_probs = torch.zeros(
-                    (*verify_input.draft_support_probs.shape[:2], target_probs.shape[-1]),
-                    dtype=torch.float32, device=device,
-                )
-                vocab_n = target_probs.shape[-1]
-                supp_toks = verify_input.draft_support_tokens
-                valid_supp = (supp_toks >= 0) & (supp_toks < vocab_n)
-                safe_supp_toks = supp_toks.clamp(0, vocab_n - 1)
-                safe_supp_probs = torch.where(
-                    valid_supp, verify_input.draft_support_probs, 0.0
-                )
-                draft_probs.scatter_add_(
-                    dim=2, index=safe_supp_toks, src=safe_supp_probs
-                )
-            # Defense-in-depth behind the spec_hook startup allowlist: validate
-            # the actual kernel inputs before the Triton kernel.
-            if use_rejection_sampling and (
-                draft_probs is None or draft_probs.shape[-1] != target_probs.shape[-1]
+            if (
+                getattr(verify_input, "is_dynamic_tree", False)
+                and bs == 1
+                and verify_input.tree_primary_q_probs is not None
+                and target_probs.is_cuda
             ):
-                raise ValueError(
-                    "Rejection sampling requires a target-vocab draft proposal "
-                    "distribution; the current speculative algorithm/draft worker "
-                    "does not produce one (draft_probs missing or vocab-mismatched)."
+                from sglang.srt.speculative.lumotree_triton import (
+                    verify_tree_sampling_strict_dense_gpu,
                 )
 
-            coins, coins_for_final_sampling = _verify_coins(
-                sampling_info=sampling_info,
-                seq_lens=batch.seq_lens,
-                draft_token_num=verify_input.draft_token_num,
-                candidates=candidates,
-                device=device,
-            )
-            sampling_fn(
-                predicts=predict,  # mutable
-                accept_index=accept_index,  # mutable
-                accept_token_num=num_correct_drafts,  # mutable
-                candidates=candidates,
-                # kwarg LHS retained as `retrive_*` to match sgl_kernel op schema.
-                retrive_index=verify_input.retrieve_index,
-                retrive_next_token=retrieve_next_token,
-                retrive_next_sibling=verify_input.retrieve_next_sibling,
-                uniform_samples=coins,
-                uniform_samples_for_final_sampling=coins_for_final_sampling,
-                target_probs=target_probs,
-                draft_probs=draft_probs,
-                threshold_single=get_spec().speculative_accept_threshold_single,
-                threshold_acc=get_spec().speculative_accept_threshold_acc,
-                deterministic=True,
-                **(
-                    {"vt_lens": vt_lens}
-                    if vt_lens is not None and use_rejection_sampling
-                    else {}
-                ),
-            )
-            del (
-                expanded_temperature,
-                target_probs,
-                draft_probs,
-                coins,
-                coins_for_final_sampling,
-            )
+                coins, coins_for_final_sampling = _verify_coins(
+                    sampling_info=sampling_info,
+                    seq_lens=batch.seq_lens,
+                    draft_token_num=verify_input.draft_token_num,
+                    candidates=candidates,
+                    device=device,
+                )
+                predict, accept_index, num_correct_drafts = verify_tree_sampling_strict_dense_gpu(
+                    candidates=candidates,
+                    retrieve_next_token=retrieve_next_token,
+                    retrieve_next_sibling=verify_input.retrieve_next_sibling,
+                    target_probs=target_probs,
+                    primary_q_probs=verify_input.tree_primary_q_probs,
+                    primary_q_tokens=verify_input.tree_primary_q_tokens,
+                    uniform_samples=coins,
+                    uniform_final=coins_for_final_sampling,
+                    max_tree_depth=verify_input.max_tree_depth,
+                )
+                del expanded_temperature, target_probs, coins, coins_for_final_sampling
+            else:
+                draft_probs = (
+                    verify_input.draft_probs
+                    if use_rejection_sampling
+                    else torch.zeros_like(target_probs)
+                )
+                if SPEC_SPARSE_RS:
+                    draft_probs = torch.zeros(
+                        (*verify_input.draft_support_probs.shape[:2], target_probs.shape[-1]),
+                        dtype=torch.float32, device=device,
+                    )
+                    vocab_n = target_probs.shape[-1]
+                    supp_toks = verify_input.draft_support_tokens
+                    valid_supp = (supp_toks >= 0) & (supp_toks < vocab_n)
+                    safe_supp_toks = supp_toks.clamp(0, vocab_n - 1)
+                    safe_supp_probs = torch.where(
+                        valid_supp, verify_input.draft_support_probs, 0.0
+                    )
+                    draft_probs.scatter_add_(
+                        dim=2, index=safe_supp_toks, src=safe_supp_probs
+                    )
+                # Defense-in-depth behind the spec_hook startup allowlist: validate
+                # the actual kernel inputs before the Triton kernel.
+                if use_rejection_sampling and (
+                    draft_probs is None or draft_probs.shape[-1] != target_probs.shape[-1]
+                ):
+                    raise ValueError(
+                        "Rejection sampling requires a target-vocab draft proposal "
+                        "distribution; the current speculative algorithm/draft worker "
+                        "does not produce one (draft_probs missing or vocab-mismatched)."
+                    )
+
+                coins, coins_for_final_sampling = _verify_coins(
+                    sampling_info=sampling_info,
+                    seq_lens=batch.seq_lens,
+                    draft_token_num=verify_input.draft_token_num,
+                    candidates=candidates,
+                    device=device,
+                )
+                sampling_fn(
+                    predicts=predict,  # mutable
+                    accept_index=accept_index,  # mutable
+                    accept_token_num=num_correct_drafts,  # mutable
+                    candidates=candidates,
+                    # kwarg LHS retained as `retrive_*` to match sgl_kernel op schema.
+                    retrive_index=verify_input.retrieve_index,
+                    retrive_next_token=retrieve_next_token,
+                    retrive_next_sibling=verify_input.retrieve_next_sibling,
+                    uniform_samples=coins,
+                    uniform_samples_for_final_sampling=coins_for_final_sampling,
+                    target_probs=target_probs,
+                    draft_probs=draft_probs,
+                    threshold_single=get_spec().speculative_accept_threshold_single,
+                    threshold_acc=get_spec().speculative_accept_threshold_acc,
+                    deterministic=True,
+                    **(
+                        {"vt_lens": vt_lens}
+                        if vt_lens is not None and use_rejection_sampling
+                        else {}
+                    ),
+                )
+                del (
+                    expanded_temperature,
+                    target_probs,
+                    draft_probs,
+                    coins,
+                    coins_for_final_sampling,
+                )
 
         # Sync sampling results across TP ranks: different GPUs may
         # produce slightly different target_probs due to floating-point
