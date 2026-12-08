@@ -288,3 +288,4 @@ internal-docs/
 bench/runs/
 *.orig
 *.rej
+python/sglang/srt/layers/attention/linear/csrc/sm120_replayssm_v2.so

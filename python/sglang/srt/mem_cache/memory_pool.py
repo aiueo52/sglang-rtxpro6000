@@ -971,6 +971,9 @@ class MambaPool:
         """Zero out mamba state at the given pool indices. Must run on forward stream."""
         if _PB_TRIM5:
             wait_for_pending_commit(self)
+        rsv2 = getattr(self, "_replayssm_v2", None)
+        if rsv2 is not None:
+            rsv2.wait_if_pending()
         for sibling in self._slot_siblings:
             sibling.reset_slots(indices)
         if self._should_fuse_slot_ops():
@@ -980,6 +983,8 @@ class MambaPool:
             temporal = self.mamba_cache.temporal
             if temporal.numel() > 0:
                 temporal[:, indices] = 0
+            if rsv2 is not None:
+                rsv2.sync_fp8_slots(indices, zero_only=True)
             return
         if not _is_npu:
             need_size = len(indices)
@@ -1000,6 +1005,8 @@ class MambaPool:
                 t[:, indices] = 0
             t = self.mamba_cache.temporal
             t[:, indices] = 0
+        if rsv2 is not None:
+            rsv2.sync_fp8_slots(indices, zero_only=True)
 
     def copy_from(self, src_indices: torch.Tensor, dst_indices: torch.Tensor):
         """Clone mamba state (conv + temporal) from src slots into dst slots.
@@ -1014,6 +1021,9 @@ class MambaPool:
         """
         if _PB_TRIM5:
             wait_for_pending_commit(self)
+        rsv2 = getattr(self, "_replayssm_v2", None)
+        if rsv2 is not None:
+            rsv2.flush_slots_eager(src_indices)
         if self.replayssm_write_pos is not None and self.debug_memory_pool:
             # Debug-only (syncs): catch any copy of an active, un-flushed slot.
             src_wp = self.replayssm_write_pos[src_indices]
@@ -1053,8 +1063,13 @@ class MambaPool:
             self.replayssm_is_flush[dst_indices] = 0
         for sibling in self._slot_siblings:
             sibling.copy_slots(src_indices, dst_indices)
+        if rsv2 is not None:
+            rsv2.sync_fp8_slots(dst_indices)
 
     def get_cpu_copy(self, indices):
+        rsv2 = getattr(self, "_replayssm_v2", None)
+        if rsv2 is not None:
+            rsv2.flush_slots_eager(indices)
         current_platform.synchronize()
         conv_cpu = [
             conv[:, indices].to("cpu", non_blocking=True)
@@ -1118,6 +1133,9 @@ class MambaPool:
         if siblings_cpu is not None:
             for sibling, data in zip(self._slot_siblings, siblings_cpu):
                 sibling.load_cpu_slots(data, indices)
+        rsv2 = getattr(self, "_replayssm_v2", None)
+        if rsv2 is not None:
+            rsv2.sync_fp8_slots(indices)
         current_platform.synchronize()
 
     _NON_TRANSFER_STATE_FIELDS = frozenset(
@@ -1481,6 +1499,12 @@ class HybridReqToTokenPool(ReqToTokenPool):
             ), "Not enough space for mamba ping pong idx, try to increase --mamba-full-memory-ratio."
         mamba_index_tensor = torch.stack(mamba_indices).to(dtype=torch.int32)
         self.req_index_to_mamba_index_mapping[select_index] = mamba_index_tensor
+        rsv2 = getattr(self, "_replayssm_v2", None)
+        if rsv2 is not None:
+            req_slots_t = torch.tensor(
+                select_index, dtype=torch.int32, device=mamba_index_tensor.device
+            )
+            rsv2.bind_slots(mamba_index_tensor, req_slots_t)
         if self.enable_mamba_extra_buffer:
             ping_pong_tensor = torch.stack(mamba_ping_pong_track_buffers)
             self.req_index_to_mamba_ping_pong_track_buffer_mapping[select_index] = (
@@ -1649,6 +1673,9 @@ class HybridReqToTokenPool(ReqToTokenPool):
     ):
         mamba_index = req.mamba_pool_idx
         assert mamba_index is not None, "double free? mamba_index is None"
+        rsv2 = getattr(self, "_replayssm_v2", None)
+        if rsv2 is not None:
+            rsv2.invalidate_slots(mamba_index.unsqueeze(0), unbind=True)
         self.mamba_allocator.free(mamba_index.unsqueeze(0))
         req.mamba_pool_idx = None
 
@@ -1704,6 +1731,9 @@ class HybridReqToTokenPool(ReqToTokenPool):
         logger.info("Reset HybridReqToTokenPool")
         super().clear()
         self.mamba_allocator.clear()
+        rsv2 = getattr(self, "_replayssm_v2", None)
+        if rsv2 is not None:
+            rsv2.clear()
         self.short_conv_pool.clear()
         self.ngram_pool.clear()
         # The int8 checkpoint pool holds radix-cached states in its own slots; a

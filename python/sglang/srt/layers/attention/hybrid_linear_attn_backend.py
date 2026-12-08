@@ -673,6 +673,10 @@ class MambaAttnBackendBase(AttentionBackend):
             mamba_indices = self._translate_mamba_indices(mamba_indices)
             mamba_indices[bs - num_padding :] = -1
             self.state_indices_list[bs - 1][: len(mamba_indices)].copy_(mamba_indices)
+        if not in_capture and not forward_mode.is_target_verify():
+            rsv2 = getattr(self.req_to_token_pool, "_replayssm_v2", None)
+            if rsv2 is not None:
+                rsv2.flush_slots_eager(self.state_indices_list[bs - 1][:bs])
         # Refresh the static track-dest buffer in-place (translated); the captured
         # track-save reads it, leaving the handed-in InputBuffer slot read-only.
         # Hand out only the refreshed [:bs] prefix — Mamba2's track-save slices
@@ -1361,6 +1365,9 @@ class HybridLinearAttnBackend(AttentionBackend):
             # building the Python Stream wrapper.
             self._recovery_event.wait()
             self._recovery_event_pending = False
+        rsv2 = getattr(self.linear_attn_backend, "_replayssm_v2", None)
+        if rsv2 is not None:
+            rsv2.wait_if_pending()
 
     def drain_pending_recovery(self) -> None:
         """Fence all recovery-stream work before this backend is replaced."""
@@ -1943,6 +1950,8 @@ class HybridLinearAttnBackend(AttentionBackend):
         """
         if not capture_bs:
             return
+        if getattr(self.linear_attn_backend, "_replayssm_v2", None) is not None:
+            return
         from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
             fi_recovery_kernel,
         )
@@ -2158,6 +2167,29 @@ class HybridLinearAttnBackend(AttentionBackend):
         recovery overwrites h_0 with h_K. Requests that cross no boundary carry
         step == -1 and are redirected to reserved slot 0 / step 0 (harmless).
         """
+        # ReplaySSM v2 (SGLANG_GDN_REPLAYSSM_V2=1): 2-kernel compact commit plan
+        # + periodic K=8 exact split-FP32 all-layers flush (<4 us on 7/8 steps).
+        rsv2 = getattr(self.linear_attn_backend, "_replayssm_v2", None)
+        if rsv2 is not None:
+            draft_token_num = self.linear_attn_backend._no_cache_draft_token_num
+            if draft_token_num is None:
+                return
+            if rsv2.async_commit and mamba_track_indices is None:
+                self._ensure_recovery_stream()
+            launched_async = rsv2.commit_after_verify(
+                state_indices=state_indices_tensor,
+                accepted_steps=accepted_steps,
+                t_max=draft_token_num,
+                track_indices=mamba_track_indices,
+                track_steps=mamba_steps_to_track,
+                recovery_stream=self._recovery_stream,
+                join_event=self._recovery_join_event,
+                done_event=self._recovery_event,
+            )
+            if launched_async:
+                self._recovery_event_pending = True
+            return
+
         # Local imports to avoid a circular dependency at module load time.
         from sglang.kernels.ops.attention.fla.fused_sigmoid_gating_recurrent import (
             fused_sigmoid_gating_delta_rule_recover_final_state,

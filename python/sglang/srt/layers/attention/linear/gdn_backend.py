@@ -455,6 +455,25 @@ class GDNAttnBackend(MambaAttnBackendBase):
         # and contiguous non-overlapping per-node conv state buffer [L, 1, max_w, D, 3].
         self._lumotree_ws = None
         self._tree_conv_states_pool: Optional[torch.Tensor] = None
+        # Hyperburst v6 ReplaySSM v2 (opt-in SGLANG_GDN_REPLAYSSM_V2=1, default OFF):
+        # Native SM120 Blackwell CUDA 1-pass FP8 H0 verify + exact split-FP32 K=8 flush.
+        self._replayssm_v2 = None
+        if self._recover_ssm and not is_cpu() and is_cuda():
+            from sglang.srt.layers.attention.linear.kernels.gdn_replayssm_v2 import (
+                get_or_create_replayssm_v2,
+                is_replayssm_v2_enabled,
+            )
+
+            if is_replayssm_v2_enabled():
+                gdn_cfg = hybrid_gdn_config(model_runner.model_config)
+                tp_size = getattr(model_runner, "tp_size", 1) or 1
+                self._replayssm_v2 = get_or_create_replayssm_v2(
+                    self.req_to_token_pool,
+                    num_k_heads=int(gdn_cfg.linear_num_key_heads) // tp_size,
+                    num_v_heads=int(gdn_cfg.linear_num_value_heads) // tp_size,
+                    head_k_dim=int(gdn_cfg.linear_key_head_dim),
+                    head_v_dim=int(gdn_cfg.linear_value_head_dim),
+                )
 
     def _fi_ab_stash(self, layer, draft_token_num: int, head_shape, dtype, device):
         """Allocate-or-return this layer's FlashInfer-recovery a/b stash.
@@ -518,6 +537,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
         """
         if not (_GDN_AB_STASH_DIRECT and self._recover_ssm):
             return None
+        if self._replayssm_v2 is not None:
+            return None
         if not forward_batch.forward_mode.is_target_verify():
             return None
         spec_info = forward_batch.spec_info
@@ -549,6 +570,14 @@ class GDNAttnBackend(MambaAttnBackendBase):
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         super().init_forward_metadata(forward_batch)
+        if (
+            self._replayssm_v2 is not None
+            and not forward_batch.forward_mode.is_target_verify()
+            and self.forward_metadata.mamba_cache_indices is not None
+        ):
+            self._replayssm_v2.flush_slots_eager(
+                self.forward_metadata.mamba_cache_indices
+            )
         if (
             forward_batch.extend_prefix_lens is not None
             and not forward_batch.forward_mode.is_target_verify()
@@ -696,6 +725,12 @@ class GDNAttnBackend(MambaAttnBackendBase):
             self._track_mamba_state_decode(
                 forward_batch, conv_states, ssm_states, cache_indices, layer.layer_id
             )
+            if (
+                self._replayssm_v2 is not None
+                and self.req_to_token_pool.mamba2_layer_index(layer.layer_id)
+                == self._replayssm_v2.num_layers - 1
+            ):
+                self._replayssm_v2.sync_fp8_slots(cache_indices)
             return core_attn_out
 
         query, key, value = torch.split(
@@ -725,6 +760,12 @@ class GDNAttnBackend(MambaAttnBackendBase):
         self._track_mamba_state_decode(
             forward_batch, conv_states, ssm_states, cache_indices, layer.layer_id
         )
+        if (
+            self._replayssm_v2 is not None
+            and self.req_to_token_pool.mamba2_layer_index(layer.layer_id)
+            == self._replayssm_v2.num_layers - 1
+        ):
+            self._replayssm_v2.sync_fp8_slots(cache_indices)
 
         return core_attn_out
 
@@ -835,6 +876,12 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 self._track_mamba_state_extend(
                     forward_batch, None, ssm_states, forward_metadata
                 )
+            if (
+                self._replayssm_v2 is not None
+                and self.req_to_token_pool.mamba2_layer_index(layer.layer_id)
+                == self._replayssm_v2.num_layers - 1
+            ):
+                self._replayssm_v2.sync_fp8_slots(cache_indices)
             return core_attn_out
         else:
             needs_ssm_gather = (
@@ -899,6 +946,12 @@ class GDNAttnBackend(MambaAttnBackendBase):
             self._track_mamba_state_extend(
                 forward_batch, h, ssm_states, forward_metadata
             )
+        if (
+            self._replayssm_v2 is not None
+            and self.req_to_token_pool.mamba2_layer_index(layer.layer_id)
+            == self._replayssm_v2.num_layers - 1
+        ):
+            self._replayssm_v2.sync_fp8_slots(cache_indices)
 
         return core_attn_out
 
@@ -983,17 +1036,6 @@ class GDNAttnBackend(MambaAttnBackendBase):
         if is_target_verify:
             batch_size = seq_len // forward_batch.spec_info.draft_token_num
             draft_token_num = forward_batch.spec_info.draft_token_num
-            # cache_mode=none accepted-state recovery uses the FlashInfer state
-            # kernel (k/v read as strided views of a persistent conv-out
-            # buffer) when the decode kernel is FlashInfer + bf16 state pool;
-            # otherwise the Triton recover kernel with a flat k/v stash. Decided
-            # here so the verify conv can write out= for the FI path (and the
-            # stash below matches the recovery kernel's layout).
-            from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
-                fi_recovery_kernel,
-            )
-
-            _use_fi_recovery = fi_recovery_kernel(self) is not None
             _lumotree_ws = getattr(self, "_lumotree_ws", None)
             if _lumotree_ws is not None and batch_size == 1 and self._recover_ssm:
                 from sglang.srt.speculative.lumotree_triton import (
@@ -1004,6 +1046,26 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 if gdn_tree_wy_enabled() and draft_token_num in dynamic_tree_widths():
                     _use_lumotree_gdn = True
 
+            use_replayssm_v2 = bool(
+                self._replayssm_v2 is not None
+                and not _use_lumotree_gdn
+                and retrieve_parent_token is None
+                and 1 <= draft_token_num <= 32
+            )
+            # cache_mode=none accepted-state recovery uses the FlashInfer state
+            # kernel (k/v read as strided views of a persistent conv-out
+            # buffer) when the decode kernel is FlashInfer + bf16 state pool;
+            # otherwise the Triton recover kernel with a flat k/v stash. Decided
+            # here so the verify conv can write out= for the FI path (and the
+            # stash below matches the recovery kernel's layout).
+            if use_replayssm_v2:
+                _use_fi_recovery = False
+            else:
+                from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
+                    fi_recovery_kernel,
+                )
+
+                _use_fi_recovery = fi_recovery_kernel(self) is not None
             mixed_qkv_reshaped = mixed_qkv.view(
                 batch_size, draft_token_num, -1
             ).transpose(1, 2)
@@ -1096,6 +1158,38 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     vt_lens=vt_lens,
                 )
                 mixed_qkv = mixed_qkv_processed.transpose(1, 2).view(seq_len, -1)
+                if use_replayssm_v2:
+                    if self._no_cache_draft_token_num is None:
+                        self._no_cache_draft_token_num = draft_token_num
+                    mixed_3d = mixed_qkv.unflatten(0, (batch_size, draft_token_num))
+                    q_v = mixed_3d[:, :, : layer.q_dim].unflatten(
+                        2, (layer.num_q_heads, layer.head_q_dim)
+                    )
+                    k_v = mixed_3d[
+                        :, :, layer.q_dim : layer.q_dim + layer.k_dim
+                    ].unflatten(2, (layer.num_k_heads, layer.head_k_dim))
+                    v_v = mixed_3d[
+                        :,
+                        :,
+                        layer.q_dim + layer.k_dim : layer.q_dim + layer.k_dim + layer.v_dim,
+                    ].unflatten(2, (layer.num_v_heads, layer.head_v_dim))
+                    a_v = a.unflatten(0, (batch_size, draft_token_num))
+                    b_v = b.unflatten(0, (batch_size, draft_token_num))
+                    core_attn_out = self._replayssm_v2.verify_layer(
+                        layer_id=layer.layer_id,
+                        q=q_v,
+                        k=k_v,
+                        v=v_v,
+                        a=a_v,
+                        b=b_v,
+                        A_log=layer.A_log,
+                        dt_bias=layer.dt_bias,
+                        cache_indices=cache_indices[:batch_size],
+                        scale=layer.head_k_dim**-0.5,
+                    )
+                    return core_attn_out.view(
+                        1, seq_len, layer.num_v_heads, layer.head_v_dim
+                    )
         else:
             mixed_qkv = mixed_qkv.transpose(0, 1)
             if forward_metadata.has_mamba_track_mask:
@@ -1353,6 +1447,12 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 self._track_mamba_state_extend(
                     forward_batch, h, ssm_states, forward_metadata
                 )
+            if (
+                self._replayssm_v2 is not None
+                and self.req_to_token_pool.mamba2_layer_index(layer.layer_id)
+                == self._replayssm_v2.num_layers - 1
+            ):
+                self._replayssm_v2.sync_fp8_slots(cache_indices)
 
         return core_attn_out
 

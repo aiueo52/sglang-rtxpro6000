@@ -250,6 +250,9 @@ class MambaCheckpointPool:
         (the radix donate / cache-store)."""
         if _PB_TRIM5:
             wait_for_pending_commit(active_mamba_pool)
+        rsv2 = getattr(active_mamba_pool, "_replayssm_v2", None)
+        if rsv2 is not None:
+            rsv2.flush_slots_eager(active_slots)
         cache = active_mamba_pool.mamba_cache
         self.temporal.store_from_pool(cache.temporal, active_slots, ckpt_slots)
         for i, c in enumerate(self.conv):
@@ -260,10 +263,15 @@ class MambaCheckpointPool:
         (the cache-hit copy-on-write)."""
         if _PB_TRIM5:
             wait_for_pending_commit(active_mamba_pool)
+        rsv2 = getattr(active_mamba_pool, "_replayssm_v2", None)
+        if rsv2 is not None:
+            rsv2.wait_if_pending()
         cache = active_mamba_pool.mamba_cache
         self.temporal.copy_to_pool(cache.temporal, ckpt_slots, active_slots)
         for i, c in enumerate(self.conv):
             cache.conv[i][:, active_slots] = c[:, ckpt_slots].to(cache.conv[i].dtype)
+        if rsv2 is not None:
+            rsv2.sync_fp8_slots(active_slots)
 
     @staticmethod
     def estimate_mem_usage_bytes(

@@ -625,6 +625,9 @@ class MambaRadixCache(BasePrefixCache):
                 else:
                     mamba_value = src_active.clone()
             else:
+                rsv2 = getattr(self.req_to_token_pool, "_replayssm_v2", None)
+                if rsv2 is not None:
+                    rsv2.flush_slots_eager(req.mamba_pool_idx.unsqueeze(0))
                 if self.int8_ckpt_pool is not None:
                     mamba_value = self._commit_int8_checkpoint(
                         req.mamba_pool_idx.unsqueeze(-1)
