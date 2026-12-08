@@ -191,12 +191,28 @@ __device__ __forceinline__ void e4m3x8_to_f32x8(
 __device__ __forceinline__ void e4m3x8_to_bf16x2x4(
     uint2 raw8,
     __nv_bfloat162& b0, __nv_bfloat162& b1, __nv_bfloat162& b2, __nv_bfloat162& b3) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+  uint32_t o0, o1, o2, o3;
+  uint16_t const h0 = static_cast<uint16_t>(raw8.x & 0xFFFFu);
+  uint16_t const h1 = static_cast<uint16_t>(raw8.x >> 16);
+  uint16_t const h2 = static_cast<uint16_t>(raw8.y & 0xFFFFu);
+  uint16_t const h3 = static_cast<uint16_t>(raw8.y >> 16);
+  asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(o0) : "h"(h0));
+  asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(o1) : "h"(h1));
+  asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(o2) : "h"(h2));
+  asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(o3) : "h"(h3));
+  b0 = *reinterpret_cast<__nv_bfloat162*>(&o0);
+  b1 = *reinterpret_cast<__nv_bfloat162*>(&o1);
+  b2 = *reinterpret_cast<__nv_bfloat162*>(&o2);
+  b3 = *reinterpret_cast<__nv_bfloat162*>(&o3);
+#else
   float2 f0, f1, f2, f3;
   e4m3x8_to_f32x8(raw8, f0, f1, f2, f3);
   b0 = __float22bfloat162_rn(f0);
   b1 = __float22bfloat162_rn(f1);
   b2 = __float22bfloat162_rn(f2);
   b3 = __float22bfloat162_rn(f3);
+#endif
 }
 
 __device__ __forceinline__ float dot8_bf16x2_u4(
@@ -1047,7 +1063,7 @@ __global__ void __launch_bounds__(128, (ROWS_PER_CTA >= 4 && W_IS_FP8 ? 2 : 3)) 
     if constexpr (W_IS_FP8) {
       uint4 const* w_u4 = reinterpret_cast<uint4 const*>(
           reinterpret_cast<uint8_t const*>(w_fc) + static_cast<size_t>(n) * H);
-      #pragma unroll 4
+      #pragma unroll 2
       for (int b = sub; b < H / 16; b += TPR) {
         uint4 w16 = load_u4_cached<2>(w_u4 + b, l2_pin);
         __nv_bfloat162 wb0, wb1, wb2, wb3;
@@ -2514,6 +2530,9 @@ __global__ void __launch_bounds__(256, 2) draft_finalize_while_m1_prod_kernel(
   __shared__ int64_t s_win_key;
   __shared__ int s_iter;
   __shared__ int s_top_k;
+  __shared__ float s_sample_vals[64];
+  __shared__ int s_sample_indices[64];
+  __shared__ float s_sample_probs[64];
 
   pdl_wait();
 
@@ -2536,26 +2555,33 @@ __global__ void __launch_bounds__(256, 2) draft_finalize_while_m1_prod_kernel(
   }
 
   // 2. Single-pass load of pmax_in, psum_in, pkeys into registers (splits <= 2048 -> <= 8/thread)
+  // Compile-time unrolled indices guarantee 0 bytes local stack frame (0 LDL / 0 STL)!
   float r_pm[8];
   float r_ps[8];
   int64_t r_pk[8];
-  int n_b = 0;
   float lmax = -INFINITY;
   int64_t my_bmax = INT64_MIN;
   int my_bpos = -1;
-  for (int i = tid; i < splits; i += 256) {
-    float pm = __ldg(pmax_in + i);
-    float ps = __ldg(psum_in + i);
-    int64_t kv = __ldg(pkeys + i);
-    r_pm[n_b] = pm;
-    r_ps[n_b] = ps;
-    r_pk[n_b] = kv;
-    lmax = fmaxf(lmax, pm);
-    if (kv > my_bmax) {
-      my_bmax = kv;
-      my_bpos = n_b;
+  #pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    int const i = tid + j * 256;
+    if (i < splits) {
+      float pm = __ldg(pmax_in + i);
+      float ps = __ldg(psum_in + i);
+      int64_t kv = __ldg(pkeys + i);
+      r_pm[j] = pm;
+      r_ps[j] = ps;
+      r_pk[j] = kv;
+      lmax = fmaxf(lmax, pm);
+      if (kv > my_bmax) {
+        my_bmax = kv;
+        my_bpos = j;
+      }
+    } else {
+      r_pm[j] = -INFINITY;
+      r_ps[j] = 0.0f;
+      r_pk[j] = INT64_MIN;
     }
-    ++n_b;
   }
 
   // Warp-reduce BOTH lmax and my_bmax before Barrier #1!
@@ -2587,7 +2613,8 @@ __global__ void __launch_bounds__(256, 2) draft_finalize_while_m1_prod_kernel(
 
   // Compute lsum directly from registers (ZERO second global pass!)
   float lsum = 0.0f;
-  for (int j = 0; j < n_b; ++j) {
+  #pragma unroll
+  for (int j = 0; j < 8; ++j) {
     float pm = r_pm[j];
     if (pm != -INFINITY) {
       lsum += r_ps[j] * __expf(pm - gmax);
@@ -2712,10 +2739,14 @@ __global__ void __launch_bounds__(256, 2) draft_finalize_while_m1_prod_kernel(
       s_top_blks[r] = (bk > INT64_MIN) ? (decode_logit_idx(bk) / cta_bn) : -1;
     }
     if (tid == s_win_tid && my_bpos >= 0) {
-      r_pk[my_bpos] = INT64_MIN;
+      #pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        if (j == my_bpos) r_pk[j] = INT64_MIN;
+      }
       my_bmax = INT64_MIN;
       my_bpos = -1;
-      for (int j = 0; j < n_b; ++j) {
+      #pragma unroll
+      for (int j = 0; j < 8; ++j) {
         if (r_pk[j] > my_bmax) {
           my_bmax = r_pk[j];
           my_bpos = j;
@@ -2785,8 +2816,8 @@ __global__ void __launch_bounds__(256, 2) draft_finalize_while_m1_prod_kernel(
 
   // Phase 3: Exact sparse-RS sampling (bit-exact with _draft_finalize_fused_m1_kernel)
   if (tid == 0) {
-    float vals[64];
-    int indices[64];
+    float* const vals = s_sample_vals;
+    int* const indices = s_sample_indices;
     float maximum = -INFINITY;
     for (int r = 0; r < KB; ++r) {
       int64_t bk = s_best_keys[r];
@@ -2803,7 +2834,7 @@ __global__ void __launch_bounds__(256, 2) draft_finalize_while_m1_prod_kernel(
       temp = 1.0f;
     }
 
-    float probs[64];
+    float* const probs = s_sample_probs;
     float w_sum = 0.0f;
     for (int r = 0; r < KB; ++r) {
       float w = 0.0f;

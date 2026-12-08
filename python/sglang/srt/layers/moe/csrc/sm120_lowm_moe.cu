@@ -327,10 +327,19 @@ __device__ __forceinline__ float2 e4m3x2_to_f32x2(uint16_t raw) {
 
 __device__ __forceinline__ void e4m3x2_to_bf16x2_bcast(
     uint16_t raw, __nv_bfloat162& s0, __nv_bfloat162& s1) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+  uint32_t pair;
+  asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(pair) : "h"(raw));
+  uint32_t const u0 = __byte_perm(pair, pair, 0x1010u);
+  uint32_t const u1 = __byte_perm(pair, pair, 0x3232u);
+  s0 = *reinterpret_cast<__nv_bfloat162 const*>(&u0);
+  s1 = *reinterpret_cast<__nv_bfloat162 const*>(&u1);
+#else
   float2 const f = e4m3x2_to_f32x2(raw);
   __nv_bfloat162 const bf = __float22bfloat162_rn(f);
   s0 = __low2bfloat162(bf);
   s1 = __high2bfloat162(bf);
+#endif
 }
 
 __device__ __forceinline__ uint32_t mul_bf16x2_u32(uint32_t a, __nv_bfloat162 s) {
@@ -1572,8 +1581,176 @@ __device__ __forceinline__ void fc2_zero_out_tile32(
   }
 }
 
-template <int H, int I, int OUT_MODE, int GEMV_MAX_C, bool FUSE_FINALIZE = false, bool COMPACT_1D = false>
-__global__ void __launch_bounds__(128, 4) fc2_unified_2d_kernel(
+// 0-SMEM, 0-barrier direct-register pipelined FC2 chunk (SM120):
+// Each lane directly loads its own uint4 weight (32B-sector coalesced across lane pairs)
+// and uint32 scale factor, overlapping next K-iter LDG.128.EF with current HMMA.16816.
+template <int H, int I, int OUT_MODE, int NTILES>
+__device__ __forceinline__ void fc2_regdirect_r64_compute_chunk(
+    uint4 const* __restrict__ w_lane_ptr,
+    uint32_t const* __restrict__ sf_lane_ptr,
+    uint32_t const* __restrict__ act_base_u32,
+    int const* __restrict__ packed_tok_id,
+    float const* __restrict__ packed_tok_w,
+    float g2_scale,
+    bool use_cs,
+    int c_cur,
+    int row_base,
+    int slot_base,
+    int lane,
+    void* __restrict__ final_output,
+    float* __restrict__ ws_slot_f32) {
+  constexpr int K_ITERS = I / 64;  // 10
+  int const groupID = lane >> 2;
+  int const tid = lane & 3;
+  int const shift_bits = tid << 3;
+
+  uint32_t const* act_p[NTILES];
+#pragma unroll
+  for (int nt = 0; nt < NTILES; ++nt) {
+    int const t_idx = nt * 8 + groupID;
+    act_p[nt] = (t_idx < c_cur) ? (act_base_u32 + static_cast<size_t>(t_idx) * (I / 2) + tid) : nullptr;
+  }
+
+  float acc[NTILES * 4];
+#pragma unroll
+  for (int i = 0; i < NTILES * 4; ++i) acc[i] = 0.f;
+
+  uint4 q_cur = use_cs ? __ldcs(w_lane_ptr) : __ldg(w_lane_ptr);
+  uint32_t sf_cur = __ldg(sf_lane_ptr);
+
+#pragma unroll 1
+  for (int it = 0; it < K_ITERS; ++it) {
+    uint4 q_nxt;
+    uint32_t sf_nxt;
+    if (it + 1 < K_ITERS) {
+      w_lane_ptr += 2;
+      sf_lane_ptr += 128;
+      q_nxt = use_cs ? __ldcs(w_lane_ptr) : __ldg(w_lane_ptr);
+      sf_nxt = __ldg(sf_lane_ptr);
+    }
+
+    uint32_t const sf_other = __shfl_xor_sync(0xffffffffu, sf_cur, 2);
+    uint32_t const sf_lo = (tid < 2) ? sf_cur : sf_other;
+    uint32_t const sf_hi = (tid < 2) ? sf_other : sf_cur;
+
+    __nv_bfloat162 s_lo0, s_lo1, s_hi0, s_hi1;
+    e4m3x2_to_bf16x2_bcast(static_cast<uint16_t>(sf_lo & 0xFFFFu), s_lo0, s_lo1);
+    e4m3x2_to_bf16x2_bcast(static_cast<uint16_t>(sf_hi & 0xFFFFu), s_hi0, s_hi1);
+
+    uint32_t b0[NTILES], b1[NTILES];
+
+#pragma unroll
+    for (int nt = 0; nt < NTILES; ++nt) {
+      b0[nt] = (act_p[nt] != nullptr) ? __ldg(act_p[nt] + 0) : 0u;
+      b1[nt] = (act_p[nt] != nullptr) ? __ldg(act_p[nt] + 4) : 0u;
+    }
+    tc_dequant_mma_k16_n<NTILES>(q_cur.x, q_cur.y, 0, 2, shift_bits, s_lo0, s_hi0, b0, b1, acc);
+
+#pragma unroll
+    for (int nt = 0; nt < NTILES; ++nt) {
+      b0[nt] = (act_p[nt] != nullptr) ? __ldg(act_p[nt] + 8) : 0u;
+      b1[nt] = (act_p[nt] != nullptr) ? __ldg(act_p[nt] + 12) : 0u;
+    }
+    tc_dequant_mma_k16_n<NTILES>(q_cur.z, q_cur.w, 0, 2, shift_bits, s_lo1, s_hi1, b0, b1, acc);
+
+    e4m3x2_to_bf16x2_bcast(static_cast<uint16_t>(sf_lo >> 16), s_lo0, s_lo1);
+    e4m3x2_to_bf16x2_bcast(static_cast<uint16_t>(sf_hi >> 16), s_hi0, s_hi1);
+
+#pragma unroll
+    for (int nt = 0; nt < NTILES; ++nt) {
+      b0[nt] = (act_p[nt] != nullptr) ? __ldg(act_p[nt] + 16) : 0u;
+      b1[nt] = (act_p[nt] != nullptr) ? __ldg(act_p[nt] + 20) : 0u;
+    }
+    tc_dequant_mma_k16_n<NTILES>(q_cur.x, q_cur.y, 1, 3, shift_bits, s_lo0, s_hi0, b0, b1, acc);
+
+#pragma unroll
+    for (int nt = 0; nt < NTILES; ++nt) {
+      b0[nt] = (act_p[nt] != nullptr) ? __ldg(act_p[nt] + 24) : 0u;
+      b1[nt] = (act_p[nt] != nullptr) ? __ldg(act_p[nt] + 28) : 0u;
+    }
+    tc_dequant_mma_k16_n<NTILES>(q_cur.z, q_cur.w, 1, 3, shift_bits, s_lo1, s_hi1, b0, b1, acc);
+
+    if (it + 1 < K_ITERS) {
+#pragma unroll
+      for (int nt = 0; nt < NTILES; ++nt) {
+        if (act_p[nt] != nullptr) act_p[nt] += 32;
+      }
+      q_cur = q_nxt;
+      sf_cur = sf_nxt;
+    }
+  }
+
+  int const r0 = row_base + groupID;
+  int const r1 = r0 + 8;
+  int const t_even = tid << 1;
+  int const t_odd = t_even + 1;
+
+#pragma unroll
+  for (int nt = 0; nt < NTILES; ++nt) {
+    int const ta = nt * 8 + t_even;
+    int const tb = nt * 8 + t_odd;
+    bool const va = (ta < c_cur);
+    bool const vb = (tb < c_cur);
+
+    float const wa = va ? (g2_scale * __ldg(packed_tok_w + slot_base + ta)) : 0.f;
+    float const wb = vb ? (g2_scale * __ldg(packed_tok_w + slot_base + tb)) : 0.f;
+
+    float const v00 = acc[nt * 4 + 0] * wa;
+    float const v01 = acc[nt * 4 + 1] * wb;
+    float const v10 = acc[nt * 4 + 2] * wa;
+    float const v11 = acc[nt * 4 + 3] * wb;
+
+    if constexpr (OUT_MODE == 0) {
+      float const p00 = __shfl_xor_sync(0xffffffffu, v00, 4);
+      float const p01 = __shfl_xor_sync(0xffffffffu, v01, 4);
+      float const p10 = __shfl_xor_sync(0xffffffffu, v10, 4);
+      float const p11 = __shfl_xor_sync(0xffffffffu, v11, 4);
+      if ((groupID & 1) == 0) {
+        __nv_bfloat16* out_bf16 = reinterpret_cast<__nv_bfloat16*>(final_output);
+        if (va) {
+          size_t const tok_off = static_cast<size_t>(__ldg(packed_tok_id + slot_base + ta)) * H;
+          red_add_bf16x2(reinterpret_cast<__nv_bfloat162*>(out_bf16 + tok_off + r0),
+                         __floats2bfloat162_rn(v00, p00));
+          red_add_bf16x2(reinterpret_cast<__nv_bfloat162*>(out_bf16 + tok_off + r1),
+                         __floats2bfloat162_rn(v10, p10));
+        }
+        if (vb) {
+          size_t const tok_off = static_cast<size_t>(__ldg(packed_tok_id + slot_base + tb)) * H;
+          red_add_bf16x2(reinterpret_cast<__nv_bfloat162*>(out_bf16 + tok_off + r0),
+                         __floats2bfloat162_rn(v01, p01));
+          red_add_bf16x2(reinterpret_cast<__nv_bfloat162*>(out_bf16 + tok_off + r1),
+                         __floats2bfloat162_rn(v11, p11));
+        }
+      }
+    } else if constexpr (OUT_MODE == 1) {
+      float* out_f32 = reinterpret_cast<float*>(final_output);
+      if (va) {
+        size_t const tok_off = static_cast<size_t>(__ldg(packed_tok_id + slot_base + ta)) * H;
+        red_add_f32(out_f32 + tok_off + r0, v00);
+        red_add_f32(out_f32 + tok_off + r1, v10);
+      }
+      if (vb) {
+        size_t const tok_off = static_cast<size_t>(__ldg(packed_tok_id + slot_base + tb)) * H;
+        red_add_f32(out_f32 + tok_off + r0, v01);
+        red_add_f32(out_f32 + tok_off + r1, v11);
+      }
+    } else {
+      if (va) {
+        size_t const sl_off = static_cast<size_t>(slot_base + ta) * H;
+        ws_slot_f32[sl_off + r0] = v00;
+        ws_slot_f32[sl_off + r1] = v10;
+      }
+      if (vb) {
+        size_t const sl_off = static_cast<size_t>(slot_base + tb) * H;
+        ws_slot_f32[sl_off + r0] = v01;
+        ws_slot_f32[sl_off + r1] = v11;
+      }
+    }
+  }
+}
+
+template <int H, int I, int OUT_MODE, int GEMV_MAX_C, bool FUSE_FINALIZE = false, bool COMPACT_1D = false, int MAX_NTILES = 4>
+__global__ void __launch_bounds__(128, (MAX_NTILES == 1 ? 6 : 4)) fc2_unified_2d_kernel(
     __nv_bfloat16 const* __restrict__ act_in,
     uint8_t const* __restrict__ w2_weight,
     uint8_t const* __restrict__ w2_sf_swizzled,
@@ -1606,11 +1783,6 @@ __global__ void __launch_bounds__(128, 4) fc2_unified_2d_kernel(
       return;
     }
   }
-
-  __shared__ uint4 s_w[64][21];       // 21.5 KB, bank-conflict-free
-  __shared__ uint32_t s_sf[10][64];   //  2.6 KB
-  __shared__ int s_tok[32];           //  0.125 KB (per-chunk, keeps total SMEM 24.3 KB <= 24 KiB -> 4 CTAs/SM!)
-  __shared__ float s_ws[32];          //  0.125 KB
 
   int const warp = threadIdx.x >> 5;
   int const lane = threadIdx.x & 31;
@@ -1674,79 +1846,55 @@ __global__ void __launch_bounds__(128, 4) fc2_unified_2d_kernel(
       }
 
       if (!ran_gemv) {
-        int const init_c = c_d < 32 ? c_d : 32;
-        if (static_cast<int>(threadIdx.x) < init_c) {
-          s_tok[threadIdx.x] = ws_int[OFF_PACK_TOK + row_start + threadIdx.x];
-          s_ws[threadIdx.x] = g2_scale * packed_tok_w[row_start + threadIdx.x];
-        }
-
         int const cta_row_base = n_tile * 64;
-        uint4 const* w_base_v4 = reinterpret_cast<uint4 const*>(
-            w2_weight + static_cast<size_t>(e) * W_EXP_STRIDE + static_cast<size_t>(cta_row_base) * (I / 2));
-#pragma unroll
-        for (int idx = threadIdx.x; idx < 64 * 20; idx += 128) {
-          int const r = idx / 20;
-          int const c = idx - r * 20;
-          s_w[r][c] = __ldcs(w_base_v4 + idx);
-        }
-
-        uint32_t const* sf_tile_u32 = reinterpret_cast<uint32_t const*>(
-            w2_sf_swizzled + static_cast<size_t>(e) * SF_EXP_STRIDE + static_cast<size_t>(tile128) * (128 * KP));
-#pragma unroll
-        for (int idx = threadIdx.x; idx < 640; idx += 128) {
-          int const k4 = idx >> 6;
-          int const r = idx & 63;
-          int const m1_loc = m1_pair + (r >> 5);
-          int const p_loc = r & 31;
-          s_sf[k4][r] = __ldg(sf_tile_u32 + k4 * 128 + p_loc * 4 + m1_loc);
-        }
-        __syncthreads();
-
         int const warp_row_off = warp * 16;
         int const row_base = cta_row_base + warp_row_off;
+        int const groupID = lane >> 2;
+        int const tid = lane & 3;
+        int const my_k_half = tid & 1;
+        int const my_local_r = warp_row_off + groupID + ((tid >= 2) ? 8 : 0);
+        uint4 const* w_lane_ptr = reinterpret_cast<uint4 const*>(
+            w2_weight + static_cast<size_t>(e) * W_EXP_STRIDE +
+            static_cast<size_t>(cta_row_base + my_local_r) * (I / 2)) + my_k_half;
+        int const m1_loc = m1_pair + (warp >> 1);
+        int const p_loc = ((warp & 1) << 4) + groupID + ((tid >= 2) ? 8 : 0);
+        uint32_t const* sf_lane_ptr = reinterpret_cast<uint32_t const*>(
+            w2_sf_swizzled + static_cast<size_t>(e) * SF_EXP_STRIDE +
+            static_cast<size_t>(tile128) * (128 * KP)) + p_loc * 4 + m1_loc;
         uint32_t const* act_base_u32 =
             reinterpret_cast<uint32_t const*>(act_in + static_cast<size_t>(row_start) * I);
+        int const* packed_tok_id = ws_int + OFF_PACK_TOK;
 
-        if (c_d <= 8) {
-          fc2_smem_r64_compute_chunk<H, I, OUT_MODE, 1>(
-              s_w, s_sf, act_base_u32, s_tok, s_ws, c_d, warp_row_off, row_base, row_start,
-              lane, final_output, ws_slot_f32);
-        } else if (c_d <= 16) {
-          fc2_smem_r64_compute_chunk<H, I, OUT_MODE, 2>(
-              s_w, s_sf, act_base_u32, s_tok, s_ws, c_d, warp_row_off, row_base, row_start,
-              lane, final_output, ws_slot_f32);
-        } else if (c_d <= 24) {
-          fc2_smem_r64_compute_chunk<H, I, OUT_MODE, 3>(
-              s_w, s_sf, act_base_u32, s_tok, s_ws, c_d, warp_row_off, row_base, row_start,
-              lane, final_output, ws_slot_f32);
+        if constexpr (MAX_NTILES == 1) {
+          bool const use_cs = (c_d <= 8);
+          for (int t0 = 0; t0 < c_d; t0 += 8) {
+            int const c_cur = (c_d - t0) < 8 ? (c_d - t0) : 8;
+            uint32_t const* ap = act_base_u32 + static_cast<size_t>(t0) * (I / 2);
+            fc2_regdirect_r64_compute_chunk<H, I, OUT_MODE, 1>(
+                w_lane_ptr, sf_lane_ptr, ap, packed_tok_id, packed_tok_w, g2_scale, use_cs,
+                c_cur, row_base, row_start + t0, lane, final_output, ws_slot_f32);
+          }
         } else {
+          bool const use_cs = (c_d <= 32);
           for (int t0 = 0; t0 < c_d; t0 += 32) {
             int const c_cur = (c_d - t0) < 32 ? (c_d - t0) : 32;
-            if (t0 > 0) {
-              __syncthreads();
-              if (static_cast<int>(threadIdx.x) < c_cur) {
-                s_tok[threadIdx.x] = ws_int[OFF_PACK_TOK + row_start + t0 + threadIdx.x];
-                s_ws[threadIdx.x] = g2_scale * packed_tok_w[row_start + t0 + threadIdx.x];
-              }
-              __syncthreads();
-            }
             uint32_t const* ap = act_base_u32 + static_cast<size_t>(t0) * (I / 2);
             if (c_cur <= 8) {
-              fc2_smem_r64_compute_chunk<H, I, OUT_MODE, 1>(
-                  s_w, s_sf, ap, s_tok, s_ws, c_cur, warp_row_off, row_base, row_start + t0,
-                  lane, final_output, ws_slot_f32);
+              fc2_regdirect_r64_compute_chunk<H, I, OUT_MODE, 1>(
+                  w_lane_ptr, sf_lane_ptr, ap, packed_tok_id, packed_tok_w, g2_scale, use_cs,
+                  c_cur, row_base, row_start + t0, lane, final_output, ws_slot_f32);
             } else if (c_cur <= 16) {
-              fc2_smem_r64_compute_chunk<H, I, OUT_MODE, 2>(
-                  s_w, s_sf, ap, s_tok, s_ws, c_cur, warp_row_off, row_base, row_start + t0,
-                  lane, final_output, ws_slot_f32);
+              fc2_regdirect_r64_compute_chunk<H, I, OUT_MODE, 2>(
+                  w_lane_ptr, sf_lane_ptr, ap, packed_tok_id, packed_tok_w, g2_scale, use_cs,
+                  c_cur, row_base, row_start + t0, lane, final_output, ws_slot_f32);
             } else if (c_cur <= 24) {
-              fc2_smem_r64_compute_chunk<H, I, OUT_MODE, 3>(
-                  s_w, s_sf, ap, s_tok, s_ws, c_cur, warp_row_off, row_base, row_start + t0,
-                  lane, final_output, ws_slot_f32);
+              fc2_regdirect_r64_compute_chunk<H, I, OUT_MODE, 3>(
+                  w_lane_ptr, sf_lane_ptr, ap, packed_tok_id, packed_tok_w, g2_scale, use_cs,
+                  c_cur, row_base, row_start + t0, lane, final_output, ws_slot_f32);
             } else {
-              fc2_smem_r64_compute_chunk<H, I, OUT_MODE, 4>(
-                  s_w, s_sf, ap, s_tok, s_ws, c_cur, warp_row_off, row_base, row_start + t0,
-                  lane, final_output, ws_slot_f32);
+              fc2_regdirect_r64_compute_chunk<H, I, OUT_MODE, 4>(
+                  w_lane_ptr, sf_lane_ptr, ap, packed_tok_id, packed_tok_w, g2_scale, use_cs,
+                  c_cur, row_base, row_start + t0, lane, final_output, ws_slot_f32);
             }
           }
         }
@@ -2217,6 +2365,15 @@ void dispatch_v2_impl(
           fc2_gemv_bf16_2d_kernel<H_FIXED, I_FIXED, OUT_MODE, false>,
           dim3(80, max_d), dim3(128), 0, stream, enable_pdl,
           ws_act_ptr, ids_ptr, w_ptr, w2_ptr, sf2_ptr, g2_ptr, a2_ptr, ws_int_ptr, ws_w_ptr, accum_ptr, ws_f32_ptr, M, num_experts);
+    } else if (M <= 8) {
+      launch_pdl(
+          fc1_unified_wk_2d_kernel<H_FIXED, I_FIXED, 8, OUT_MODE, 2>,
+          dim3(40, max_d), dim3(256), 0, stream, enable_pdl,
+          x_ptr, w13_ptr, sf13_ptr, g1_ptr, a1_ptr, ws_int_ptr, ws_act_ptr, accum_ptr, M);
+      launch_pdl(
+          fc2_unified_2d_kernel<H_FIXED, I_FIXED, OUT_MODE, 2, false, false, 1>,
+          dim3(40, max_d), dim3(128), 0, stream, enable_pdl,
+          ws_act_ptr, w2_ptr, sf2_ptr, g2_ptr, a2_ptr, ws_int_ptr, ws_w_ptr, accum_ptr, ws_f32_ptr, M);
     } else if (M <= 24) {
       launch_pdl(
           fc1_unified_wk_2d_kernel<H_FIXED, I_FIXED, 8, OUT_MODE, 2>,

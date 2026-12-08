@@ -157,15 +157,31 @@ __device__ __forceinline__ float2 e4m3x2_to_f32x2(uint16_t raw) {
 }
 
 __device__ __forceinline__ __nv_bfloat162 e4m3_to_bf16x2_bcast(uint8_t raw) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+  uint16_t const dup = static_cast<uint16_t>(raw) | (static_cast<uint16_t>(raw) << 8);
+  uint32_t out;
+  asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(out) : "h"(dup));
+  return *reinterpret_cast<__nv_bfloat162*>(&out);
+#else
   return __float2bfloat162_rn(e4m3_to_f32(raw));
+#endif
 }
 
 __device__ __forceinline__ void e4m3x2_to_bf16x2_bcast(
     uint16_t raw, __nv_bfloat162& s0, __nv_bfloat162& s1) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+  uint32_t pair;
+  asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(pair) : "h"(raw));
+  uint32_t const u0 = __byte_perm(pair, pair, 0x1010u);
+  uint32_t const u1 = __byte_perm(pair, pair, 0x3232u);
+  s0 = *reinterpret_cast<__nv_bfloat162 const*>(&u0);
+  s1 = *reinterpret_cast<__nv_bfloat162 const*>(&u1);
+#else
   float2 const f = e4m3x2_to_f32x2(raw);
   __nv_bfloat162 const bf = __float22bfloat162_rn(f);
   s0 = __low2bfloat162(bf);
   s1 = __high2bfloat162(bf);
+#endif
 }
 
 __device__ __forceinline__ uint32_t mul_bf16x2_u32(uint32_t a, __nv_bfloat162 s) {
@@ -2341,8 +2357,7 @@ __global__ void __launch_bounds__(128, 4) fc2_hybrid_2d_kernel(
         acc_e2m1odd_blk32_2row<2, USE_S2>(hia_c, loa_c, hib_c, lob_c, e4m3_to_f32(sfa_c), e4m3_to_f32(sfb_c), act_base, s2_v4, I, b * 4, 2, acc_a, acc_b);
       }
     }
-    for (int t = 0; t < c_d; ++t) {
-      float va = acc_a[t], vb = acc_b[t];
+    auto emit_gemv = [&](int t, float va, float vb) {
       va += __shfl_xor_sync(0xffffffffu, va, 2); vb += __shfl_xor_sync(0xffffffffu, vb, 2);
       va += __shfl_xor_sync(0xffffffffu, va, 1); vb += __shfl_xor_sync(0xffffffffu, vb, 1);
       if (sub_lane == 0) {
@@ -2351,7 +2366,9 @@ __global__ void __launch_bounds__(128, 4) fc2_hybrid_2d_kernel(
         dst[row_a] = va * wt;
         dst[row_b] = vb * wt;
       }
-    }
+    };
+    emit_gemv(0, acc_a[0], acc_b[0]);
+    if (c_d > 1) emit_gemv(1, acc_a[1], acc_b[1]);
     pdl_finish_cta();
     return;
   }
