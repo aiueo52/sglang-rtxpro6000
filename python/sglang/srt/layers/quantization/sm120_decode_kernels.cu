@@ -764,7 +764,7 @@ __global__ void __launch_bounds__(WARPS_K * 32, ((N_TILES >= 8 && MTILES >= 2) ?
                          __float2bfloat16_rn(sum * gs));
         }
     }
-    pdl_trigger_dev(USE_PDL);
+    pdl_finish_cta<USE_PDL>();
 }
 
 // ============================================================================
@@ -884,7 +884,7 @@ __global__ void __launch_bounds__(192, 2) nvfp4_outproj_v3_kernel(
         const float gs = PER_CHANNEL ? __ldg(gs_ptr + n) : g_scalar;
         y_ptr[static_cast<int64_t>(m) * stride_ym + n] = __float2bfloat16_rn(sum * gs);
     }
-    pdl_trigger_dev(USE_PDL);
+    pdl_finish_cta<USE_PDL>();
 }
 
 // ============================================================================
@@ -1038,7 +1038,7 @@ __global__ void __launch_bounds__(320, 4) hc_k0_stats_apply_2560_kernel(
     }
 
     if constexpr (!FUSE_GATE) {
-        pdl_trigger_dev(USE_PDL);
+        pdl_finish_cta<USE_PDL>();
         return;
     }
 
@@ -1075,7 +1075,7 @@ __global__ void __launch_bounds__(320, 4) hc_k0_stats_apply_2560_kernel(
         for (int w = 0; w < 10; ++w) gsum += s_gw[tid][w];
         gate_partials_ptr[pid * HC + tid] = gsum;
     }
-    pdl_trigger_dev(USE_PDL);
+    pdl_finish_cta<USE_PDL>();
 }
 
 // HC K1 Down NVFP4 V2: 160 CTAs = 40 N-tiles (8 rows) x 4 K-splits (2560 K = 5 x 512)
@@ -1207,7 +1207,7 @@ __global__ void __launch_bounds__(160, (MTILES >= 2 ? 2 : 4)) hc_k1_down_nvfp4_v
         __syncthreads();
         if (threadIdx.x == 0) cnt_ptr[pid_n] = 0;
     }
-    pdl_trigger_dev(USE_PDL);
+    pdl_finish_cta<USE_PDL>();
 }
 
 // HC K1 Down FP8 V2: 160 CTAs = 40 N-tiles (8 rows) x 4 K-splits (2560 K = 5 warps x 512 K)
@@ -1308,7 +1308,7 @@ __global__ void __launch_bounds__(160, (MTILES >= 2 ? 2 : 4)) hc_k1_down_fp8_v2_
         __syncthreads();
         if (threadIdx.x == 0) cnt_ptr[pid_n] = 0;
     }
-    pdl_trigger_dev(USE_PDL);
+    pdl_finish_cta<USE_PDL>();
 }
 
 // HC K2 Up FP8 Perm V2: 160 CTAs (WARPS_PER_CTA=4 -> 16 j-cols/CTA = 64 rows/CTA, 1 WAVE!)
@@ -1758,7 +1758,7 @@ __global__ void __launch_bounds__(128, (MTILES >= 2 ? 2 : 6)) fused_router_512x2
 
     __syncthreads();
     if (tid_all == 0) cnt_ptr[32] = 0;
-    pdl_trigger_dev(USE_PDL);
+    pdl_finish_cta<USE_PDL>();
 }
 
 // ============================================================================
@@ -2029,7 +2029,7 @@ __global__ void __launch_bounds__(WARPS_K * 32, (MTILES >= 2 ? 2 : 4)) fp8_gemv_
                          __float2bfloat16_rn(sum * sc));
         }
     }
-    pdl_trigger_dev(USE_PDL);
+    pdl_finish_cta<USE_PDL>();
 }
 
 // Fast Zero-Atomic BF16 GEMV V2 (for GDN in_proj_ba [96, 2560]: 12 CTAs x 5 K-warps -> ~1.5 us!)
@@ -2275,7 +2275,7 @@ __global__ void __launch_bounds__(128, (MTILES >= 2 ? 2 : 6)) router_gemv_512x25
         __syncthreads();
         if (tid_all == 0) cnt_ptr[pid_n] = 0;
     }
-    pdl_trigger_dev(USE_PDL);
+    pdl_finish_cta<USE_PDL>();
 }
 
 // Parallel M-CTA Softmax Top-10 + VT MaskTail (1 warp per row -> ALL M rows in parallel!)
@@ -2305,7 +2305,7 @@ __global__ void __launch_bounds__(32, 8) router_softmax_top10_vt_kernel(
                 out_ids_ptr[m * TOPK + lane] = -1;
                 out_weights_ptr[m * TOPK + lane] = 0.0f;
             }
-            pdl_trigger_dev(USE_PDL);
+            pdl_finish_cta<USE_PDL>();
             return;
         }
     }
@@ -2376,7 +2376,7 @@ __global__ void __launch_bounds__(32, 8) router_softmax_top10_vt_kernel(
         out_ids_ptr[m * TOPK + lane] = sel_i[lane];
         out_weights_ptr[m * TOPK + lane] = sel_w[lane] * inv_r;
     }
-    pdl_trigger_dev(USE_PDL);
+    pdl_finish_cta<USE_PDL>();
 }
 
 // ============================================================================
@@ -2755,7 +2755,7 @@ __global__ void __launch_bounds__(128, 4) gdn_wy_output_only_v2_kernel(
             }
         }
     }
-    pdl_trigger_dev(USE_PDL);
+    pdl_finish_cta<USE_PDL>();
 }
 
 // ============================================================================
@@ -5005,8 +5005,19 @@ int hb_sm120_nvfp4_gemv_bf16(
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_addr);
     const bool pdl = (use_pdl != 0);
 
+    if (M < 1 || M > 32 || N < 1 || K < 512 || (K & 511) != 0) {
+        return -1;
+    }
     if (variant == 0) {
         variant = (K >= 4096) ? 1 : 4;
+    }
+    // Host-side tile alignment guard prevents multi-tile OOB reads without adding
+    // pointer-array register pressure (keeps 0 spills across all 346 kernels).
+    const int req_align = (variant == 4) ? 64 : ((variant == 3 || variant == 5) ? 32 : 16);
+    if ((N % req_align) != 0) {
+        if ((N % 32) == 0)      variant = (K >= 4096) ? 5 : 3;
+        else if ((N % 16) == 0) variant = 1;
+        else                    return -1;
     }
 
     #define LNV(NT, WK, MT, MH, PC, P) \

@@ -3085,6 +3085,21 @@ class EAGLEWorkerV2(BaseSpecWorker):
         if asc is not None:
             asc.clear_finished_requests(reqs)
 
+    def release_requests(self, reqs) -> None:
+        if not reqs:
+            return
+        pld = getattr(self._draft_worker, "_pld_engine", None)
+        if pld is not None and hasattr(pld, "release_request"):
+            for req in reqs:
+                pld.release_request(req)
+        tg = getattr(self._draft_worker, "_think_guard", None)
+        if tg is not None and hasattr(tg, "release_request"):
+            for req in reqs:
+                tg.release_request(req)
+        asc = getattr(self._draft_worker, "_asc_think", None)
+        if asc is not None and hasattr(asc, "clear_finished_requests"):
+            asc.clear_finished_requests(reqs)
+
     def clear_cache_pool(self):
         super().clear_cache_pool()
         pld = getattr(self._draft_worker, "_pld_engine", None)
@@ -3093,6 +3108,12 @@ class EAGLEWorkerV2(BaseSpecWorker):
         tg = getattr(self._draft_worker, "_think_guard", None)
         if tg is not None:
             tg.clear()
+        asc = getattr(self._draft_worker, "_asc_think", None)
+        if asc is not None and hasattr(asc, "clear"):
+            asc.clear()
+        dcv = getattr(self._draft_worker, "_draft_ctx_vocab", None)
+        if dcv is not None and hasattr(dcv, "clear"):
+            dcv.clear()
 
     def activate_step_by_batch(self, batch_size: int) -> None:
         if self.adaptive_controller is None:

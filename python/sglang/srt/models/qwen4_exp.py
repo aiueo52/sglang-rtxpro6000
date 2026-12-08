@@ -1693,7 +1693,11 @@ class Qwen4ExpPLELayer(nn.Module):
             ),
             side,
         )
-        with torch.cuda.stream(side):
+        from sglang.srt.layers.quantization.w8a16_gemv import (
+            scratch_slot as _gemv_scratch_slot,
+        )
+
+        with torch.cuda.stream(side), _gemv_scratch_slot(2):
             batch = _prepare_ple_batch(
                 input_ids,
                 forward_batch,
@@ -2371,7 +2375,11 @@ class Qwen4ExpAttentionDecoderLayer(
                 if pending is not None:
                     pending[qsa_stream] = None
                     _rnd_record_stream((hidden_states, positions), qsa_stream)
-                with torch.cuda.stream(qsa_stream):
+                from sglang.srt.layers.quantization.w8a16_gemv import (
+                    scratch_slot as _gemv_scratch_slot,
+                )
+
+                with torch.cuda.stream(qsa_stream), _gemv_scratch_slot(1):
                     topk_indices = self._compute_qsa_topk_indices(
                         hidden_states, positions, forward_batch, pending
                     )
@@ -2822,29 +2830,37 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 )
             residual = None
             aux_hidden_states = []
-            for i in range(self.start_layer, self.end_layer):
-                layer = self.layers[i]
-                if i + 1 < self.end_layer:
-                    next_ple = getattr(self.layers[i + 1], "ple", None)
-                    if next_ple is not None and next_ple is not ple_side:
-                        next_ple.start_prefetch(ple_batch, forward_batch)
-                if _RND_PLE_TEST is not None and getattr(layer, "ple", None) is not None:
-                    _RND_PLE_TEST.pin(hidden_states, residual)
-                with get_global_expert_distribution_recorder().with_current_layer(i):
-                    hidden_states, residual = layer(
-                        positions=positions,
-                        hidden_states=hidden_states,
-                        residual=residual,
-                        forward_batch=forward_batch,
-                        ple_batch=ple_batch,
-                        captured_last_layer_outputs=(
-                            aux_hidden_states
-                            if getattr(layer, "_is_layer_to_capture", False)
-                            else None
-                        ),
-                    )
-                if _RND_PLE_TEST is not None and getattr(layer, "ple", None) is not None:
-                    _RND_PLE_TEST.keep("h1", hidden_states, residual)
+            try:
+                for i in range(self.start_layer, self.end_layer):
+                    layer = self.layers[i]
+                    if i + 1 < self.end_layer:
+                        next_ple = getattr(self.layers[i + 1], "ple", None)
+                        if next_ple is not None and next_ple is not ple_side:
+                            next_ple.start_prefetch(ple_batch, forward_batch)
+                    if _RND_PLE_TEST is not None and getattr(layer, "ple", None) is not None:
+                        _RND_PLE_TEST.pin(hidden_states, residual)
+                    with get_global_expert_distribution_recorder().with_current_layer(i):
+                        hidden_states, residual = layer(
+                            positions=positions,
+                            hidden_states=hidden_states,
+                            residual=residual,
+                            forward_batch=forward_batch,
+                            ple_batch=ple_batch,
+                            captured_last_layer_outputs=(
+                                aux_hidden_states
+                                if getattr(layer, "_is_layer_to_capture", False)
+                                else None
+                            ),
+                        )
+                    if _RND_PLE_TEST is not None and getattr(layer, "ple", None) is not None:
+                        _RND_PLE_TEST.keep("h1", hidden_states, residual)
+            except BaseException:
+                for _lyr in self.layers[self.start_layer : self.end_layer]:
+                    _ple = getattr(_lyr, "ple", None)
+                    if _ple is not None:
+                        _ple._prefetch_state = None
+                        _ple._rnd_side_state = None
+                raise
 
             if ple_side is not None and ple_side._rnd_side_state is not None:
                 raise RuntimeError("PLE side stream was forked but never joined")
@@ -2968,6 +2984,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 )
             output = super().forward(*args, **kwargs)
         hc_hidden_states = self.model.last_hc_hidden_states
+        self.model.last_hc_hidden_states = None
         if hc_hidden_states is not None and isinstance(output, LogitsProcessorOutput):
             output.hidden_states = hc_hidden_states
         return output
@@ -2976,6 +2993,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         # PLE verification test switch: the body of forward above, once.
         output = super().forward(*args, **kwargs)
         hc_hidden_states = self.model.last_hc_hidden_states
+        self.model.last_hc_hidden_states = None
         if hc_hidden_states is not None and isinstance(output, LogitsProcessorOutput):
             output.hidden_states = hc_hidden_states
         return output

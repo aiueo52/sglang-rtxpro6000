@@ -35,6 +35,15 @@ __device__ __forceinline__ void pdl_trigger_dev(bool use_pdl) {
 #endif
 }
 
+template <bool USE_PDL>
+__device__ __forceinline__ void pdl_finish_cta() {
+    if constexpr (USE_PDL) {
+        __threadfence();
+        __syncthreads();
+        pdl_trigger_dev(true);
+    }
+}
+
 __device__ __forceinline__ void load_bf16x8_to_f32(const __nv_bfloat16* ptr, float v[8]) {
     uint4 raw = *reinterpret_cast<const uint4*>(ptr);
     const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&raw);
@@ -113,36 +122,34 @@ __global__ void rht256_forward_bf16_kernel(
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int blk_id = blockIdx.x * WARPS_PER_CTA + warp_id;
-    if (blk_id >= total_blocks) return;
+    if (blk_id < total_blocks) {
+        const int64_t m = blk_id / blocks_per_row;
+        const int64_t b = blk_id - m * blocks_per_row;
+        const int64_t col = b * 256 + lane * 8;
 
-    const int64_t m = blk_id / blocks_per_row;
-    const int64_t b = blk_id - m * blocks_per_row;
-    const int64_t col = b * 256 + lane * 8;
+        const float4* s4 = reinterpret_cast<const float4*>(signs_ptr);
+        float4 s0 = s4[lane * 2];
+        float4 s1 = s4[lane * 2 + 1];
 
-    const float4* s4 = reinterpret_cast<const float4*>(signs_ptr);
-    float4 s0 = s4[lane * 2];
-    float4 s1 = s4[lane * 2 + 1];
-
-    pdl_wait_dev(USE_PDL);
-    float v[8];
-    load_bf16x8_to_f32(x_ptr + m * stride_xm + col, v);
-    v[0] *= s0.x; v[1] *= s0.y; v[2] *= s0.z; v[3] *= s0.w;
-    v[4] *= s1.x; v[5] *= s1.y; v[6] *= s1.z; v[7] *= s1.w;
-    // All input reads have landed; trigger dependent GEMV early so it prefetches
-    // NVFP4 weights on idle SMs while we finish FWHT butterflies + store.
-    pdl_trigger_dev(USE_PDL);
-    fwht256_warp_butterflies(v, lane);
-    store_f32_to_bf16x8(out_ptr + m * stride_om + col, v);
+        pdl_wait_dev(USE_PDL);
+        float v[8];
+        load_bf16x8_to_f32(x_ptr + m * stride_xm + col, v);
+        v[0] *= s0.x; v[1] *= s0.y; v[2] *= s0.z; v[3] *= s0.w;
+        v[4] *= s1.x; v[5] *= s1.y; v[6] *= s1.z; v[7] *= s1.w;
+        fwht256_warp_butterflies(v, lane);
+        store_f32_to_bf16x8(out_ptr + m * stride_om + col, v);
+    }
+    pdl_finish_cta<USE_PDL>();
 }
 
 template <int WARPS_PER_CTA, bool SIGMOID_GATE, bool NW_FP32, bool USE_PDL, bool HAS_Z_SCALE = false>
 __global__ void fused_gated_rmsnorm_rht256_bf16_kernel(
-    const __nv_bfloat16* __restrict__ x_ptr,
+    const __nv_bfloat16* x_ptr,
     const __nv_bfloat16* __restrict__ z_ptr,
     const void* __restrict__ nw_ptr,
     const float* __restrict__ signs_ptr,
     __nv_bfloat16* __restrict__ out_ptr,
-    __nv_bfloat16* __restrict__ normed_ptr,
+    __nv_bfloat16* normed_ptr,
     const float* __restrict__ z_scale_ptr,
     int total_blocks,
     int blocks_per_row,
@@ -155,75 +162,75 @@ __global__ void fused_gated_rmsnorm_rht256_bf16_kernel(
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int blk_id = blockIdx.x * WARPS_PER_CTA + warp_id;
-    if (blk_id >= total_blocks) return;
+    if (blk_id < total_blocks) {
+        const int64_t m = blk_id / blocks_per_row;
+        const int64_t b = blk_id - m * blocks_per_row;
+        const int64_t col = b * 256 + lane * 8;
 
-    const int64_t m = blk_id / blocks_per_row;
-    const int64_t b = blk_id - m * blocks_per_row;
-    const int64_t col = b * 256 + lane * 8;
+        // Independent weight & sign loads hoisted before pdl_wait
+        const float4* s4 = reinterpret_cast<const float4*>(signs_ptr);
+        float4 s0 = s4[lane * 2];
+        float4 s1 = s4[lane * 2 + 1];
+        float nw[8];
+        if constexpr (NW_FP32) {
+            const float4* nw4 = reinterpret_cast<const float4*>(nw_ptr);
+            const int hlane = lane & 15;
+            float4 a = nw4[hlane * 2];
+            float4 b4 = nw4[hlane * 2 + 1];
+            nw[0] = a.x; nw[1] = a.y; nw[2] = a.z; nw[3] = a.w;
+            nw[4] = b4.x; nw[5] = b4.y; nw[6] = b4.z; nw[7] = b4.w;
+        } else {
+            load_bf16x8_to_f32(reinterpret_cast<const __nv_bfloat16*>(nw_ptr) + ((lane & 15) * 8), nw);
+        }
 
-    // Independent weight & sign loads hoisted before pdl_wait
-    const float4* s4 = reinterpret_cast<const float4*>(signs_ptr);
-    float4 s0 = s4[lane * 2];
-    float4 s1 = s4[lane * 2 + 1];
-    float nw[8];
-    if constexpr (NW_FP32) {
-        const float4* nw4 = reinterpret_cast<const float4*>(nw_ptr);
-        const int hlane = lane & 15;
-        float4 a = nw4[hlane * 2];
-        float4 b4 = nw4[hlane * 2 + 1];
-        nw[0] = a.x; nw[1] = a.y; nw[2] = a.z; nw[3] = a.w;
-        nw[4] = b4.x; nw[5] = b4.y; nw[6] = b4.z; nw[7] = b4.w;
-    } else {
-        load_bf16x8_to_f32(reinterpret_cast<const __nv_bfloat16*>(nw_ptr) + ((lane & 15) * 8), nw);
-    }
+        pdl_wait_dev(USE_PDL);
+        float x[8], z[8];
+        load_bf16x8_to_f32(x_ptr + m * stride_xm + col, x);
+        load_bf16x8_to_f32(z_ptr + m * stride_zm + col, z);
+        if constexpr (HAS_Z_SCALE) {
+            const float zs = __bfloat162float(__float2bfloat16_rn(z_scale_ptr[m]));
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                z[k] = __bfloat162float(__float2bfloat16_rn(z[k] * zs));
+            }
+        }
 
-    pdl_wait_dev(USE_PDL);
-    float x[8], z[8];
-    load_bf16x8_to_f32(x_ptr + m * stride_xm + col, x);
-    load_bf16x8_to_f32(z_ptr + m * stride_zm + col, z);
-    if constexpr (HAS_Z_SCALE) {
-        const float zs = __bfloat162float(__float2bfloat16_rn(z_scale_ptr[m]));
+        // 2 independent 128-element heads: lanes 0..15 and lanes 16..31
+        float sum_sq = 0.0f;
         #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            z[k] = __bfloat162float(__float2bfloat16_rn(z[k] * zs));
+            sum_sq = fmaf(x[k], x[k], sum_sq);
         }
-    }
+        sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, 1);
+        sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, 2);
+        sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, 4);
+        sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, 8);
+        const float rstd = rsqrtf(sum_sq * (1.0f / 128.0f) + eps);
 
-    // 2 independent 128-element heads: lanes 0..15 and lanes 16..31
-    float sum_sq = 0.0f;
-    #pragma unroll
-    for (int k = 0; k < 8; ++k) {
-        sum_sq = fmaf(x[k], x[k], sum_sq);
-    }
-    sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, 1);
-    sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, 2);
-    sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, 4);
-    sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, 8);
-    const float rstd = rsqrtf(sum_sq * (1.0f / 128.0f) + eps);
+        float yn[8];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            float sig = 1.0f / (1.0f + expf(-z[k]));
+            float g = SIGMOID_GATE ? sig : (z[k] * sig);
+            float val = x[k] * rstd * nw[k] * g;
+            // Match baseline BF16 precision before rotation
+            yn[k] = __bfloat162float(__float2bfloat16_rn(val));
+        }
 
-    float yn[8];
-    #pragma unroll
-    for (int k = 0; k < 8; ++k) {
-        float sig = 1.0f / (1.0f + expf(-z[k]));
-        float g = SIGMOID_GATE ? sig : (z[k] * sig);
-        float val = x[k] * rstd * nw[k] * g;
-        // Match baseline BF16 precision before rotation
-        yn[k] = __bfloat162float(__float2bfloat16_rn(val));
+        if (normed_ptr != nullptr) {
+            store_f32_to_bf16x8(normed_ptr + m * stride_nm + col, yn);
+        }
+        fwht256_warp_presigned(yn, s0, s1, lane);
+        store_f32_to_bf16x8(out_ptr + m * stride_om + col, yn);
     }
-
-    if (normed_ptr != nullptr) {
-        store_f32_to_bf16x8(normed_ptr + m * stride_nm + col, yn);
-    }
-    pdl_trigger_dev(USE_PDL);
-    fwht256_warp_presigned(yn, s0, s1, lane);
-    store_f32_to_bf16x8(out_ptr + m * stride_om + col, yn);
+    pdl_finish_cta<USE_PDL>();
 }
 
 template <int WARPS_PER_CTA, bool USE_PDL>
 __global__ void fused_sigmoid_mul_rht256_bf16_kernel(
     __nv_bfloat16* __restrict__ out_ptr,
-    __nv_bfloat16* __restrict__ gated_ptr,
-    const __nv_bfloat16* __restrict__ attn_ptr,
+    __nv_bfloat16* gated_ptr,
+    const __nv_bfloat16* attn_ptr,
     const __nv_bfloat16* __restrict__ gate_ptr,
     const float* __restrict__ signs_ptr,
     int total_blocks,
@@ -237,34 +244,34 @@ __global__ void fused_sigmoid_mul_rht256_bf16_kernel(
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int blk_id = blockIdx.x * WARPS_PER_CTA + warp_id;
-    if (blk_id >= total_blocks) return;
+    if (blk_id < total_blocks) {
+        const int64_t row = blk_id / num_heads;
+        const int64_t head = blk_id - row * num_heads;
+        const int64_t lane_off = lane * 8;
 
-    const int64_t row = blk_id / num_heads;
-    const int64_t head = blk_id - row * num_heads;
-    const int64_t lane_off = lane * 8;
+        const float4* s4 = reinterpret_cast<const float4*>(signs_ptr);
+        float4 s0 = s4[lane * 2];
+        float4 s1 = s4[lane * 2 + 1];
 
-    const float4* s4 = reinterpret_cast<const float4*>(signs_ptr);
-    float4 s0 = s4[lane * 2];
-    float4 s1 = s4[lane * 2 + 1];
+        pdl_wait_dev(USE_PDL);
+        float a[8], g[8];
+        load_bf16x8_to_f32(attn_ptr + row * attn_stride_row + head * 256 + lane_off, a);
+        load_bf16x8_to_f32(gate_ptr + row * gate_stride_row + head * gate_stride_head + lane_off, g);
 
-    pdl_wait_dev(USE_PDL);
-    float a[8], g[8];
-    load_bf16x8_to_f32(attn_ptr + row * attn_stride_row + head * 256 + lane_off, a);
-    load_bf16x8_to_f32(gate_ptr + row * gate_stride_row + head * gate_stride_head + lane_off, g);
+        float yn[8];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            float val = a[k] / (1.0f + expf(-g[k]));
+            yn[k] = __bfloat162float(__float2bfloat16_rn(val));
+        }
 
-    float yn[8];
-    #pragma unroll
-    for (int k = 0; k < 8; ++k) {
-        float val = a[k] / (1.0f + expf(-g[k]));
-        yn[k] = __bfloat162float(__float2bfloat16_rn(val));
+        if (gated_ptr != nullptr) {
+            store_f32_to_bf16x8(gated_ptr + row * gated_stride_row + head * 256 + lane_off, yn);
+        }
+        fwht256_warp_presigned(yn, s0, s1, lane);
+        store_f32_to_bf16x8(out_ptr + row * out_stride_row + head * 256 + lane_off, yn);
     }
-
-    if (gated_ptr != nullptr) {
-        store_f32_to_bf16x8(gated_ptr + row * gated_stride_row + head * 256 + lane_off, yn);
-    }
-    pdl_trigger_dev(USE_PDL);
-    fwht256_warp_presigned(yn, s0, s1, lane);
-    store_f32_to_bf16x8(out_ptr + row * out_stride_row + head * 256 + lane_off, yn);
+    pdl_finish_cta<USE_PDL>();
 }
 
 template <typename KernelFn, typename... Args>

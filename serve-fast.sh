@@ -19,6 +19,12 @@ if [ ! -d "$REPO/flashinfer-vt/flashinfer" ] || [ ! -d "$REPO/flashinfer-vtoea/f
 fi
 PROFILE="${1:-wa}"; shift || true
 ORIG_PROFILE="$PROFILE"
+case "$PROFILE" in
+  w4|w8|w16|wa|minigun|minigun32|ngram) ;;
+  *) echo "usage: $0 {w4|w8|w16|wa|minigun|minigun32|ngram} [extra sglang args]" >&2; exit 2 ;;
+esac
+_CALLER_SHARED_GATEUP_FUSED="${SGLANG_SHARED_GATEUP_FUSED-}"
+_CALLER_ROUTER_GEMV="${SGLANG_ROUTER_GEMV-}"
 export FLASH_NEXT_PRINT_ONLY="$PRINT_ONLY"
 : "${TARGET_MODEL:?Set TARGET_MODEL to the model directory for the selected edition}"
 if [ "$PROFILE" = minigun ]; then
@@ -243,6 +249,26 @@ case "$FLASH_NEXT_EDITION" in
     ;;
   *) echo "[serve-fast] FLASH_NEXT_EDITION must be normal, super, hyper, hyperpro or hyperloop" >&2; exit 2 ;;
 esac
+# Strict normal isolation: prevent caller env vars or minigun/minigun32 presets from
+# leaking any lossy super/hyper/hyperpro quantization or pruning into normal.
+if [ "$FLASH_NEXT_EDITION" = normal ] && [ "${FLASH_NEXT_NORMAL_ALLOW_DIRTY:-0}" != 1 ]; then
+  unset FLASHINFER_MOE_PRUNE_SINGLETON_TAU SGLANG_MOE_PRUNE_SINGLETON_TAU PRUNE_TAU \
+        SGLANG_EXPERT_TIER_LOEA SGLANG_LOEA_PRESET SGLANG_LOEA_BATCH_PRESET \
+        SGLANG_LOEA_CONFIG SGLANG_LOEA_WIDTHS SGLANG_LOEA_MAX_BS OEA \
+        SGLANG_SM120_SUB4BIT_MOE SGLANG_SM120_MOE_V3 SGLANG_SM120_SE_LOWBIT \
+        HB_1K_HC_MODE HB_1K_MTP_FC_MODE HB_1K_RHT_CUDA HB_1K_H22_OPT \
+        HB_1K_DRAFT_MISC_FUSED HB_1K_QSA_OPT \
+        SGLANG_DENSE_NVFP4 SGLANG_DENSE_NVFP4_MSE SGLANG_DENSE_NVFP4_PREFILL \
+        SGLANG_DENSE_RHT SGLANG_DENSE_RHT_GDN_MODE SGLANG_GDN_QKVZ_NVFP4 \
+        SGLANG_LMHEAD_H22 SGLANG_QSA_PACKED_MXFP4 SGLANG_T21_SKIP SGLANG_PLE_Q4 \
+        SGLANG_ASC_THINK SGLANG_ASC_THINK_CALIB \
+        SGLANG_SM120_SHARED_EXPERT_CUDA SGLANG_SM120_ROUTER_SOFTMAX_CUDA \
+        SGLANG_SM120_FUSED_ROUTER SGLANG_SM120_HC_MIX2_CUDA SGLANG_SM120_HC_FUSED_K1K2 \
+        SGLANG_SM120_GDN_BA_CUDA SGLANG_SM120_GDN_QKVZ_BA_FUSED \
+        SGLANG_SM120_NVFP4_OUTPROJ_V3 SGLANG_SM120_NVFP4_OUTPROJ_V4 SGLANG_SM120_GREEN_CTX
+  export SGLANG_HC_PREFILL_FUSED="bf16"
+  export SGLANG_DENSE_NVFP4_PREFILL="off"
+fi
 TOKEN_MAP="${TOKEN_MAP:-$EDITION_TOKEN_MAP}"
 # Use the 32768-row public map for the recurrent head when configured and present.
 if [ "${FLASH_NEXT_RECUR_HEAD+x}" != x ]; then
@@ -309,7 +335,11 @@ if [ "$EDITION_LOOPED" = 1 ]; then
   fi
 fi
 _LOOP_PASSES="${SGLANG_LOOPED_NUM_PASSES:-}"
-if [ -z "$_LOOP_PASSES" ] && [ -n "${SGLANG_LOOPED_CKPT:-}" ] && [ "${SGLANG_LOOPED_CKPT:-}" != none ]; then
+_LOOP_CKPT_NORM="${SGLANG_LOOPED_CKPT:-}"
+case "${_LOOP_CKPT_NORM,,}" in
+  ""|none|off|0|false) _LOOP_CKPT_NORM="" ;;
+esac
+if [ -z "$_LOOP_PASSES" ] && [ -n "$_LOOP_CKPT_NORM" ]; then
   _LOOP_PASSES=3
 fi
 _LOOP_ACTIVE=0
@@ -330,11 +360,13 @@ if [ "$_LOOP_ACTIVE" = 1 ]; then
     EDITION_ADAPTIVE_STEP_A="6.8"
     EDITION_ADAPTIVE_STEP_B="0.33"
   fi
-  if [ "${CONC:-4}" -le 4 ] && (( _LOOP_PASSES <= 2 )); then
+  if [[ "${CONC:-4}" =~ ^[0-9]+$ ]] && (( ${CONC:-4} <= 4 )) && (( _LOOP_PASSES <= 2 )); then
     export SGLANG_QSA_PACKED_MXFP4="${SGLANG_QSA_PACKED_MXFP4:-0}"
   else
     export SGLANG_QSA_PACKED_MXFP4="${SGLANG_QSA_PACKED_MXFP4:-1}"
   fi
+  # Scale HiCache EK prepin unit from 48L (13 QSA+MTP = 425984B) to 64L/80L (13 + 4*(T-1) layers).
+  export SGLANG_HICACHE_PREPIN_REGISTER_UNIT="${SGLANG_HICACHE_PREPIN_REGISTER_UNIT:-$(( (13 + 4 * (_LOOP_PASSES - 1)) * 32768 ))}"
 elif [ "$EDITION_PACKED_MXFP4" = 1 ] || [ "${SGLANG_QSA_PACKED_MXFP4+x}" = x ]; then
   export SGLANG_QSA_PACKED_MXFP4="${SGLANG_QSA_PACKED_MXFP4:-$EDITION_PACKED_MXFP4}"
 fi
@@ -618,7 +650,7 @@ if [ "$CONC" != 1 ]; then
   done
 fi
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF-expandable_segments:True}"
-export SGLANG_FP8_W8A16_GEMV=1 SGLANG_GDN_BA_TRITON_GEMV=1
+export SGLANG_FP8_W8A16_GEMV="${SGLANG_FP8_W8A16_GEMV:-1}" SGLANG_GDN_BA_TRITON_GEMV="${SGLANG_GDN_BA_TRITON_GEMV:-1}"
 export SGLANG_KV_FP8_FUSED_STORE=${SGLANG_KV_FP8_FUSED_STORE:-1}
 export SGLANG_HC_MIX2=${SGLANG_HC_MIX2:-1}
 export FLASHINFER_GDN_WY_STRIDED_QKV=${FLASHINFER_GDN_WY_STRIDED_QKV:-1}
@@ -947,7 +979,12 @@ case "$PROFILE" in
   w4)    MEM_FRACTION="${MEM_FRACTION:-${W4_MEM_FRACTION:-0.935}}" exec "$REPO/serve-local.sh" "${COMMON[@]}" "$@" ;;
   w8)    MAMBA_SLOTS="${MAMBA_SLOTS:-10}" exec "$REPO/serve-local.sh" "${COMMON[@]}" --speculative-num-steps 7 --speculative-num-draft-tokens 8 "$@" ;;
   w16)   MAMBA_SLOTS="${MAMBA_SLOTS:-10}" SGLANG_SHARED_GATEUP_FUSED="${W16_GATEUP:-0}" SGLANG_ROUTER_GEMV="${W16_ROUTER:-1}" exec "$REPO/serve-local.sh" "${COMMON[@]}" --speculative-num-steps 15 --speculative-num-draft-tokens 16 --mem-fraction-static "${W16_MEM_FRACTION:-0.93}" "$@" ;;
-  wa)    SGLANG_ADAPTIVE_STEP_A="${SGLANG_ADAPTIVE_STEP_A:-$EDITION_ADAPTIVE_STEP_A}" SGLANG_ADAPTIVE_STEP_B="${SGLANG_ADAPTIVE_STEP_B:-$EDITION_ADAPTIVE_STEP_B}" SGLANG_ADAPTIVE_TARGET_AUTOTUNE="${SGLANG_ADAPTIVE_TARGET_AUTOTUNE:-1}" SGLANG_ADAPTIVE_POLICY="${SGLANG_ADAPTIVE_POLICY:-confidence}" MAMBA_SLOTS="${MAMBA_SLOTS:-$WA_SLOTS}" SGLANG_SHARED_GATEUP_FUSED="${W16_GATEUP:-0}" SGLANG_ROUTER_GEMV="${W16_ROUTER:-1}" exec "$REPO/serve-local.sh" "${COMMON[@]}" --speculative-num-steps 15 --speculative-num-draft-tokens 16 --mem-fraction-static "$WA_EFFECTIVE_MEM_FRACTION" --speculative-adaptive --speculative-adaptive-config "${ADAPTIVE_CONFIG:-$WA_DEFAULT_CONFIG}" "$@" ;;
+  wa)
+    if [ "${SGLANG_HYBRID_PLD_W32:-0}" = 1 ]; then
+      export SGLANG_FP8_W8A16_GEMV_MAX_M="${SGLANG_FP8_W8A16_GEMV_MAX_M:-32}"
+      export SGLANG_NVFP4_GEMV_MAX_M="${SGLANG_NVFP4_GEMV_MAX_M:-32}"
+    fi
+    SGLANG_ADAPTIVE_STEP_A="${SGLANG_ADAPTIVE_STEP_A:-$EDITION_ADAPTIVE_STEP_A}" SGLANG_ADAPTIVE_STEP_B="${SGLANG_ADAPTIVE_STEP_B:-$EDITION_ADAPTIVE_STEP_B}" SGLANG_ADAPTIVE_TARGET_AUTOTUNE="${SGLANG_ADAPTIVE_TARGET_AUTOTUNE:-1}" SGLANG_ADAPTIVE_POLICY="${SGLANG_ADAPTIVE_POLICY:-confidence}" MAMBA_SLOTS="${MAMBA_SLOTS:-$WA_SLOTS}" SGLANG_SHARED_GATEUP_FUSED="${W16_GATEUP:-${_CALLER_SHARED_GATEUP_FUSED:-0}}" SGLANG_ROUTER_GEMV="${W16_ROUTER:-${_CALLER_ROUTER_GEMV:-1}}" exec "$REPO/serve-local.sh" "${COMMON[@]}" --speculative-num-steps 15 --speculative-num-draft-tokens 16 --mem-fraction-static "$WA_EFFECTIVE_MEM_FRACTION" --speculative-adaptive --speculative-adaptive-config "${ADAPTIVE_CONFIG:-$WA_DEFAULT_CONFIG}" "$@" ;;
   ngram) MAMBA_SLOTS="${MAMBA_SLOTS:-10}" exec "$REPO/serve-local.sh" "${COMMON[@]}" --speculative-algorithm NGRAM_CHAIN --speculative-num-steps 15 --speculative-num-draft-tokens 16 "$@" ;;
-  *) echo "usage: $0 {w4|w8|w16|wa|ngram} [extra sglang args]" >&2; exit 2 ;;
+  *) echo "usage: $0 {w4|w8|w16|wa|minigun|minigun32|ngram} [extra sglang args]" >&2; exit 2 ;;
 esac

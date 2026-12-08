@@ -1,3 +1,4 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
 from __future__ import annotations
 
 import logging
@@ -6,6 +7,7 @@ from typing import TYPE_CHECKING, Tuple
 import torch
 import triton
 import triton.language as tl
+from sglang.kernels.triton_pdl import pdl_trigger
 
 from sglang.kernels.jit.utils import cache_once, is_arch_support_pdl, load_jit
 from sglang.kernels.kernel_api_logging import debug_kernel_api
@@ -231,9 +233,6 @@ def _router_triton_kernel(
         selected_vals = tl.where(is_shared, shared_weight, selected_vals)
         selected_idx = tl.where(is_shared, shared_idx, selected_idx)
 
-    if USE_PDL:
-        tl.extra.cuda.gdc_launch_dependents()
-
     if RENORMALIZE:
         norm = tl.where(routed_sum > 0.0, routed_sum, 1.0)  # [BLOCK_M, 1]
         selected_vals = selected_vals / norm
@@ -249,6 +248,7 @@ def _router_triton_kernel(
     store_mask = mask_m[:, None] & mask_k_total[None, :]
     tl.store(out_w_ptr, selected_vals, mask=store_mask)
     tl.store(out_i_ptr, selected_idx, mask=store_mask)
+    pdl_trigger(USE_PDL)
 
 
 @debug_kernel_api

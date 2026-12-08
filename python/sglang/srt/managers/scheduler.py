@@ -3843,7 +3843,12 @@ class Scheduler(
                 )
             logger.warning(msg_prefix + msg_details)
 
+            if (retracted_reqs or reqs_to_abort) and hasattr(
+                self.model_worker, "release_requests"
+            ):
+                self.model_worker.release_requests(list(retracted_reqs) + list(reqs_to_abort))
             for req in retracted_reqs:
+                req._penalty_cumulated_len = 0
                 self._add_request_to_queue(req, is_retracted=True)
         else:
             self.new_token_ratio_tracker.decay_step()
@@ -4864,6 +4869,8 @@ class Scheduler(
                 and self.disaggregation_mode != DisaggregationMode.DECODE
             ):
                 release_kv_cache(req, self.tree_cache, is_insert=False)
+            if hasattr(self.model_worker, "release_requests"):
+                self.model_worker.release_requests([req])
             logger.debug(f"Abort queued request. {req.rid=}")
 
         if self.dllm_config is not None:

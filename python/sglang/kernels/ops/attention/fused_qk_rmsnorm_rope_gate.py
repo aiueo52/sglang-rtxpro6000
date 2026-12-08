@@ -18,6 +18,7 @@ from typing import Optional, Sequence, Tuple
 import torch
 import triton
 import triton.language as tl
+from sglang.kernels.triton_pdl import pdl_trigger
 
 
 def _pdl_supported() -> bool:
@@ -193,8 +194,7 @@ def _fused_qk_rmsnorm_rope_gate_kernel(
 
     # PDL: signal dependent kernels (attention/allreduce) can start early.
     # Only available on NVIDIA Hopper+ (sm_90+); guarded for AMD/other backends.
-    if ENABLE_PDL:
-        tl.extra.cuda.gdc_launch_dependents()
+    pdl_trigger(ENABLE_PDL)
 
 
 def _check_positions_contract(

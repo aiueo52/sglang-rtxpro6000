@@ -36,6 +36,7 @@ from typing import Tuple
 import torch
 import triton
 import triton.language as tl
+from sglang.kernels.triton_pdl import pdl_trigger
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
 
@@ -116,9 +117,6 @@ def _router_softmax_fast32_kernel(
 
     routed_sum = tl.sum(tl.where(mask_k[None, :], selected_vals, 0.0), axis=1)[:, None]
 
-    if USE_PDL:
-        tl.extra.cuda.gdc_launch_dependents()
-
     if RENORMALIZE:
         norm = tl.where(routed_sum > 0.0, routed_sum, 1.0)
         selected_vals = selected_vals / norm
@@ -128,6 +126,7 @@ def _router_softmax_fast32_kernel(
     store_mask = mask_m[:, None] & mask_k[None, :]
     tl.store(out_w_ptr, selected_vals, mask=store_mask)
     tl.store(out_i_ptr, selected_idx, mask=store_mask)
+    pdl_trigger(USE_PDL)
 
 
 def covered(scores: torch.Tensor, bias: torch.Tensor, topk: int) -> bool:

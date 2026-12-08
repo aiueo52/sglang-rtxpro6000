@@ -33,7 +33,7 @@ HC_PREFILL_MIN_M = int(os.environ.get("SGLANG_HC_PREFILL_MIN_M", "33"))
 
 
 def _parse_hc_prefill_fused_mode() -> str:
-    raw = os.environ.get("SGLANG_HC_PREFILL_FUSED", "fp8").strip().lower()
+    raw = os.environ.get("SGLANG_HC_PREFILL_FUSED", "bf16").strip().lower()
     if raw in ("", "0", "off", "false", "none"):
         return "off"
     if raw == "bf16":

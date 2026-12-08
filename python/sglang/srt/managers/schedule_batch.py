@@ -3080,19 +3080,36 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.mamba_lazy_spec_track_positions_cpu = track_positions
 
     def cumulate_penalty_output_tokens(self):
-        # Under overlap batch.input_ids is just a placeholder here -- the
-        # real token is relayed via future_map and resolved at forward
-        # entry. So take the last output token from Req directly
-        # (origin_input_ids[-1] on the first decode, before any output).
-        last_tokens = [
-            req.output_ids[-1] if len(req.output_ids) else req.origin_input_ids[-1]
-            for req in self.reqs
-        ]
-        # Non-blocking H2D so this per-step copy doesn't sync behind the forward.
-        # pin_memory (matching the prefill-path tensors) keeps the copy async;
-        # is_pin_memory_available falls back to pageable on unsupported devices.
+        # Cumulate ALL newly committed tokens per request (under speculative
+        # decoding / Hybrid PLD, a single verify step can commit K=2..32 tokens;
+        # feeding only output_ids[-1] dropped (K-1)/K of tokens from penalties).
+        per_req_new = []
+        max_k = 0
+        all_single = True
+        for req in self.reqs:
+            out_len = len(req.output_ids)
+            if out_len == 0:
+                toks = [req.origin_input_ids[-1]]
+            else:
+                prev = getattr(req, "_penalty_cumulated_len", 0)
+                if prev > out_len:
+                    prev = 0
+                toks = list(req.output_ids[prev:out_len])
+                req._penalty_cumulated_len = out_len
+            per_req_new.append(toks)
+            k = len(toks)
+            if k != 1:
+                all_single = False
+            if k > max_k:
+                max_k = k
+        if max_k == 0:
+            return
+        if all_single:
+            data = [toks[0] for toks in per_req_new]
+        else:
+            data = [toks + [-1] * (max_k - len(toks)) for toks in per_req_new]
         latest_output_ids = torch.tensor(
-            last_tokens,
+            data,
             dtype=torch.int64,
             pin_memory=is_pin_memory_available(self.device),
         ).to(self.device, non_blocking=True)

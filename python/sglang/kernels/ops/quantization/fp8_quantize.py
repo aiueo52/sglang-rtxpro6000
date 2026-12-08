@@ -1,3 +1,4 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
 # Copyright (c) 2026 LightSeek Foundation
 #
 # Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -25,6 +26,7 @@ from typing import Optional
 import torch
 import triton
 import triton.language as tl
+from sglang.kernels.triton_pdl import pdl_trigger
 
 from sglang.kernels.ops.quantization.fp8_utils import fp8_dtype_to_triton
 
@@ -59,8 +61,7 @@ def _fp8_quantize_kernel(
     out_off = m_idx[:, None] * out_row_stride + n_idx[None, :]
     tl.store(out_ptr + out_off, x_fp8_bytes, mask=m_mask[:, None])
 
-    if ENABLE_PDL:
-        tl.extra.cuda.gdc_launch_dependents()
+    pdl_trigger(ENABLE_PDL)
 
 
 def _flatten_to_2d(x: torch.Tensor):

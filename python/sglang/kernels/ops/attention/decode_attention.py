@@ -1,3 +1,4 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
 # Copyright 2023-2024 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -25,6 +26,7 @@ from typing import NamedTuple, Optional, Tuple
 
 import triton
 import triton.language as tl
+from sglang.kernels.triton_pdl import pdl_trigger
 
 from sglang.kernels.ops.attention.score_mod import unpack_aux_tensors
 from sglang.srt.environ import envs
@@ -769,8 +771,7 @@ def _fwd_grouped_kernel_stage1(
             mask=mask_h,
         )
 
-    if USE_PDL:
-        tl.extra.cuda.gdc_launch_dependents()
+    pdl_trigger(USE_PDL)
 
 
 def _decode_grouped_att_m_fwd(

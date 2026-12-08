@@ -1,3 +1,4 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
 """Fused MoE gate: sigmoid + bias + top-k selection + logsigmoid renorm.
 
     sel  = sigmoid(logits)[:, :N] + bias        # selection score (bias optional)
@@ -11,6 +12,7 @@ key (sigmoid+bias) is not the renorm value -> we re-gather the raw logits.
 import torch
 import triton
 import triton.language as tl
+from sglang.kernels.triton_pdl import pdl_trigger
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.ops.moe.gate_topk import (
@@ -140,8 +142,7 @@ def _sigmoid_gate_topk_renorm_kernel(
     offs_ts = offs_m[:, None] * S + offs_s[None, :]
     tl.store(shared_w_ptr + offs_ts, weights, mask=mask_s)
 
-    if ENABLE_PDL:
-        tl.extra.cuda.gdc_launch_dependents()
+    pdl_trigger(ENABLE_PDL)
 
 
 def sigmoid_gate_topk_renorm(

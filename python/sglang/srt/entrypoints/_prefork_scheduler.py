@@ -113,7 +113,7 @@ def _install_compat_hooks(repo_dir: Path) -> None:
             else:
                 mod.install()
 
-    if os.environ.get("SGLANG_SM120_LOWM_MOE", "0").lower() in ("1", "true", "yes", "on"):
+    if os.environ.get("SGLANG_SM120_LOWM_MOE", "0").lower() in ("1", "true", "yes", "on") or os.environ.get("SGLANG_EXPERT_TIER_MOE_OPT", "0").lower() in ("1", "true", "yes", "on"):
         p = repo_dir / "lowm_moe_compat.py"
         if p.is_file():
             spec = importlib.util.spec_from_file_location("_flash_next_lowm_moe_compat", p)

@@ -78,9 +78,20 @@ def pdl_wait(USE_PDL: tl.constexpr):
 def pdl_trigger(USE_PDL: tl.constexpr):
     """Allow the next kernel in the stream to start scheduling its blocks.
 
-    Only correct after the last read of every buffer the next kernel may
-    overwrite; placing it at the very end of the body is always safe and still
-    hides the next kernel's scheduling ramp behind this kernel's drain.
+    On SM120 Blackwell, ``griddepcontrol.launch_dependents`` compiles to
+    ``PREEXIT``, which can release a same-SM dependent CTA's ``ACQBULK``
+    (``griddepcontrol.wait``) before sibling warps' global stores complete if
+    issued without a GPU-wide fence and CTA barrier. Emit ``membar.gl`` and
+    ``bar.sync 0`` before ``griddepcontrol.launch_dependents`` (matching CUDA
+    ``pdl_finish_cta``) so every warp's stores and Split-K counter resets are
+    globally visible first. All call sites must be CTA-uniform.
     """
     if USE_PDL:
-        gdc_launch_dependents()
+        tl.inline_asm_elementwise(
+            "membar.gl;\n\tbar.sync 0;\n\tgriddepcontrol.launch_dependents; // dummy $0",
+            "=r",
+            [],
+            dtype=tl.int32,
+            is_pure=False,
+            pack=1,
+        )

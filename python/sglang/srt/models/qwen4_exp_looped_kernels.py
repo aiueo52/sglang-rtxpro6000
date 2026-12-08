@@ -26,22 +26,47 @@ from sglang.kernels.triton_pdl import PDL, pdl_trigger, pdl_wait
 
 _LORA_WS_FLOATS = 65536
 _LORA_WS_COUNTERS = 16
-# Keyed by (device_index, cuda_stream_handle) so concurrent alt_stream / main_stream
-# LoRA launches (e.g., GDN in_proj_qkvz vs in_proj_ba) never alias scratch space.
+# Keyed by (device_index, scratch_slot) so concurrent alt_stream / main_stream
+# LoRA launches never alias scratch space and CUDA graph capture never caches
+# transient capture-stream pointers or graph-pool-allocated counters.
 _LORA_WS: Dict[Tuple[int, int], Tuple[torch.Tensor, torch.Tensor]] = {}
 
 
-def _lora_workspace(device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
-    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    stream_id = int(torch.cuda.current_stream(device).cuda_stream)
-    key = (dev_idx, stream_id)
+def _current_lora_slot() -> int:
+    try:
+        from sglang.srt.layers.quantization import w8a16_gemv as _w8
+
+        return int(getattr(_w8, "_SLOT", 0))
+    except Exception:
+        return 0
+
+
+def _lora_workspace_slot(device: torch.device, slot: int) -> Tuple[torch.Tensor, torch.Tensor]:
+    dev_idx = device.index if device.index is not None else (
+        torch.cuda.current_device() if device.type == "cuda" else 0
+    )
+    key = (int(dev_idx), int(slot))
     entry = _LORA_WS.get(key)
     if entry is None:
+        if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "LoRA split-K workspace missed during CUDA graph capture; call prealloc(device) first"
+            )
         ws = torch.empty(_LORA_WS_FLOATS, dtype=torch.float32, device=device)
         cnt = torch.zeros(_LORA_WS_COUNTERS, dtype=torch.int32, device=device)
         entry = (ws, cnt)
         _LORA_WS[key] = entry
     return entry
+
+
+def prealloc(device: torch.device) -> None:
+    """Preallocate LoRA split-K workspaces for all scratch slots before CUDA graph capture."""
+    for slot in (0, 1, 2):
+        _lora_workspace_slot(device, slot)
+
+
+def _lora_workspace(device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
+    return _lora_workspace_slot(device, _current_lora_slot())
 
 
 def _m_pad(m: int) -> int:
@@ -502,7 +527,8 @@ def _dual_shrink_kernel(
             tot.to(y_ptr.dtype.element_ty),
             mask=m_mask[:, None] & r_mask[None, :],
         )
-        tl.store(cnt_ptr + pid_r, 0)
+        tl.store(cnt_ptr + pid_r, 0, cache_modifier=".cg")
+    tl.debug_barrier()
     pdl_trigger(USE_PDL)
 
 
@@ -814,7 +840,8 @@ def _lora_shrink_kernel(
             tot.to(y_ptr.dtype.element_ty),
             mask=m_mask[:, None] & r_mask[None, :],
         )
-        tl.store(cnt_ptr, 0)
+        tl.store(cnt_ptr, 0, cache_modifier=".cg")
+    tl.debug_barrier()
     pdl_trigger(USE_PDL)
 
 

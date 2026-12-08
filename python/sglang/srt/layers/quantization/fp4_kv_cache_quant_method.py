@@ -367,7 +367,12 @@ class NVFP4KVCacheMethod(KVCacheQuantMethodBase):
         )
 
         attention_layers = []
-        for layer in language_model.layers:
+        all_layers = list(language_model.layers)
+        loop_mgr = getattr(language_model, "_looped_manager", None)
+        if loop_mgr is not None and hasattr(loop_mgr, "loop_pass_layers"):
+            for pass_group in loop_mgr.loop_pass_layers:
+                all_layers.extend(pass_group)
+        for layer in all_layers:
             if hasattr(layer, "self_attn"):
                 if hasattr(layer.self_attn, "attn"):
                     attention_layers.append(layer.self_attn.attn)

@@ -1,3 +1,4 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
 from __future__ import annotations
 
 """
@@ -777,7 +778,7 @@ class MambaRadixCache(BasePrefixCache):
             match_result.last_device_node,
         )
 
-        if not mamba_exist:
+        if _MAMBA_DEBUG_ASSERTS and not mamba_exist:
             assert torch.equal(new_last_node.mamba_value, mamba_value_donated)
 
         assert (

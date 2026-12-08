@@ -15,6 +15,7 @@ import torch
 import torch.nn.functional as F
 import triton
 import triton.language as tl
+from sglang.kernels.triton_pdl import pdl_trigger
 from einops import rearrange
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
@@ -181,8 +182,7 @@ def _layer_norm_fwd_1pass_kernel(
     # Write output
     tl.store(Y_base, y, mask=mask)
 
-    if USE_GDC:
-        tl.extra.cuda.gdc_launch_dependents()
+    pdl_trigger(USE_GDC)
 
 
 @lru_cache
@@ -434,8 +434,7 @@ def _rms_norm_gated_strided_z_kernel(
             y = y * tl.sigmoid(z)
 
     tl.store(y_ptr + rows[:, None] * stride_yt + head_off, y, mask=mask)
-    if USE_GDC:
-        tl.extra.cuda.gdc_launch_dependents()
+    pdl_trigger(USE_GDC)
 
 
 def rms_norm_gated_strided_z(

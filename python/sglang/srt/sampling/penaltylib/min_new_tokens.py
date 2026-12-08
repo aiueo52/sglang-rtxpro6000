@@ -1,3 +1,4 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
 import torch
 
 from sglang.srt.sampling.penaltylib.orchestrator import _BatchedPenalizer
@@ -71,7 +72,12 @@ class BatchedMinNewTokensPenalizer(_BatchedPenalizer):
         )
 
     def _cumulate_output_tokens(self, output_ids: torch.Tensor):
-        self.len_output_tokens += 1
+        if output_ids.dim() == 1:
+            self.len_output_tokens += 1
+        else:
+            self.len_output_tokens += (output_ids >= 0).sum(
+                dim=1, keepdim=True, dtype=self.len_output_tokens.dtype
+            )
 
     def _apply(self, logits: torch.Tensor):
         # Boolean-mask indexing (logits[mask]) is data-dependent and forces a

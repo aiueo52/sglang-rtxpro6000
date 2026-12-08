@@ -85,7 +85,7 @@ def get_config() -> dict:
         "0", "false", "no", "off",
     )
     sinq_imb_thresh = float(os.environ.get("SGLANG_SUB4BIT_SINQ_IMB_THRESH", "2.00") or "2.00")
-    enable_pdl = os.environ.get("SGLANG_SUB4BIT_PDL", "1").strip().lower() not in (
+    enable_pdl = os.environ.get("SGLANG_SUB4BIT_PDL", os.environ.get("SGLANG_TRITON_PDL", "1")).strip().lower() not in (
         "0", "false", "no", "off",
     )
     default_hot = str(

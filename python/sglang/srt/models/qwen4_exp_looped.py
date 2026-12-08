@@ -108,6 +108,8 @@ def _load_ckpt_metadata(ckpt_path: str) -> Dict[str, Any]:
 def resolve_looped_qwen4_config() -> LoopedQwen4Config:
     """Resolve Looped Qwen4-Exp config from `SGLANG_LOOPED_*` env vars + ckpt JSON."""
     ckpt = os.environ.get("SGLANG_LOOPED_CKPT", "").strip()
+    if ckpt.lower() in ("none", "off", "0", "false"):
+        ckpt = ""
     raw_t = os.environ.get("SGLANG_LOOPED_NUM_PASSES", "").strip()
     if raw_t:
         num_passes = int(raw_t)
@@ -497,7 +499,7 @@ class HCPreFoldedWorkspaceEntry(nn.Module):
             and au_2d.is_contiguous()
             and ar_2d.is_contiguous()
             and su_2d.is_contiguous()
-            and h_mix.is_contiguous()
+            and h_mix.stride(-1) == 1
         ):
             from sglang.srt.models.qwen4_exp_looped_kernels import (
                 triton_dual_shrink,
@@ -628,7 +630,7 @@ class HCPreFoldedCrossPassMixer(nn.Module):
                 and hyper_input.is_contiguous()
                 and x.block_output.is_contiguous()
                 and gate_partials.is_contiguous()
-                and h_2d.is_contiguous()
+                and h_2d.stride(-1) == 1
                 and (
                     x.shared_output is None
                     or (
@@ -669,7 +671,7 @@ class HCPreFoldedCrossPassMixer(nn.Module):
             and h_2d.dtype == torch.bfloat16
             and 0 < x_2d.shape[0] <= 64
             and x_2d.is_contiguous()
-            and h_2d.is_contiguous()
+            and h_2d.stride(-1) == 1
         ):
             from sglang.srt.models.qwen4_exp_looped_kernels import triton_crosspass_apply
 
@@ -1854,7 +1856,11 @@ class LoopedQwen4Runtime(nn.Module):
             anchor = _materialize(hidden_states)
 
             # 2. Core pass 0: physical layers cs..ce-1 (cache IDs cs..ce-1, stock weights)
-            hidden_states = anchor
+            # CRITICAL: SGLANG_HC_PREFILL_FUSED runs _hc_combine_apply_norm_prefill(..., inplace_r=True)
+            # on eager prefill (M >= HC_PREFILL_MIN_M), which would otherwise overwrite `anchor`
+            # 31 times in-place before Pass 1 reads it! Clone outside CUDA graph capture (0 us on decode).
+            _in_capture = anchor.is_cuda and torch.cuda.is_current_stream_capturing()
+            hidden_states = anchor.clone() if (T > 1 and not _in_capture) else anchor
             residual = None
             for i in range(cs, ce):
                 layer = model.layers[i]
@@ -2027,6 +2033,13 @@ class LoopedQwen4Runtime(nn.Module):
                 hidden_states = _materialize(hidden_states)
                 hc_hidden_states = hidden_states
                 hidden_states, _ = model.hyper_connection_mixer.mix(hidden_states)
+            from sglang.srt.speculative.asc_think import get_asc_think_manager
+
+            asc_mgr = get_asc_think_manager()
+            if asc_mgr is not None and not forward_batch.forward_mode.is_idle():
+                asc_mgr.maybe_steer_or_calib(
+                    "final", hidden_states, forward_batch
+                )
             if not forward_batch.forward_mode.is_idle():
                 return hidden_states, hc_hidden_states
             if len(aux_hidden_states) == 0:

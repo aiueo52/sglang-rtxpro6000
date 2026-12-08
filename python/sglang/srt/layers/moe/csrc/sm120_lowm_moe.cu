@@ -78,6 +78,18 @@ __device__ __forceinline__ void pdl_trigger() {
 #endif
 }
 
+__device__ __forceinline__ void pdl_finish_cta() {
+  __threadfence();
+  __syncthreads();
+  pdl_trigger();
+}
+
+__device__ __forceinline__ void pdl_finish_warp() {
+  __threadfence();
+  __syncwarp();
+  pdl_trigger();
+}
+
 // b12x (blackwell_sm12x) Resident Grid Barrier & Explicit L2 Prefetch Primitives
 __device__ __forceinline__ void prefetch_l2(void const* ptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
@@ -643,7 +655,7 @@ __global__ void __launch_bounds__(512, 1) route_compact_kernel(
       tok_slot_map_out[idx] = -1;
     }
   }
-  pdl_trigger();
+  pdl_finish_cta();
 }
 
 // ============================================================================
@@ -1203,7 +1215,6 @@ __global__ void __launch_bounds__(WARPS_K * 32, WARPS_K == 4 ? 4 : 2) fc1_unifie
     int const n_tile = COMPACT_1D ? (task - d * 40) : static_cast<int>(blockIdx.x);
     if constexpr (!COMPACT_1D) {
       if (d >= d_active) {
-        pdl_trigger();
         return;
       }
     }
@@ -1211,7 +1222,6 @@ __global__ void __launch_bounds__(WARPS_K * 32, WARPS_K == 4 ? 4 : 2) fc1_unifie
     int const e = ws_int[OFF_ACT_E + d];
     if (e < 0 || e >= MAX_E) {
       if constexpr (!COMPACT_1D) {
-        pdl_trigger();
         return;
       } else {
         continue;
@@ -1283,7 +1293,7 @@ __global__ void __launch_bounds__(WARPS_K * 32, WARPS_K == 4 ? 4 : 2) fc1_unifie
       if constexpr (COMPACT_1D) __syncthreads();
     }
   }
-  pdl_trigger();
+  pdl_finish_cta();
 }
 
 // ============================================================================
@@ -1592,7 +1602,7 @@ __global__ void __launch_bounds__(128, 4) fc2_unified_2d_kernel(
           fc2_zero_out_tile64(reinterpret_cast<__nv_bfloat16*>(final_output), static_cast<int>(blockIdx.x), M);
         }
       }
-      pdl_trigger();
+      pdl_finish_cta();
       return;
     }
   }
@@ -1614,7 +1624,6 @@ __global__ void __launch_bounds__(128, 4) fc2_unified_2d_kernel(
     int const n_tile = COMPACT_1D ? (task - d * 40) : static_cast<int>(blockIdx.x);
     if constexpr (!COMPACT_1D) {
       if (d >= d_active) {
-        pdl_trigger();
         return;
       }
     }
@@ -1750,7 +1759,7 @@ __global__ void __launch_bounds__(128, 4) fc2_unified_2d_kernel(
     }
     if constexpr (COMPACT_1D) __syncthreads();
   }
-  pdl_trigger();
+  pdl_finish_cta();
 }
 
 // ============================================================================
@@ -1797,14 +1806,13 @@ __global__ void __launch_bounds__(128, (OUT_MODE != 2 ? 5 : 6)) fc1_gemv_bf16_2d
     int const n_tile = COMPACT_1D ? (task - d * 80) : static_cast<int>(blockIdx.x);
     if constexpr (!COMPACT_1D) {
       if (d >= d_active) {
-        pdl_trigger();
         return;
       }
     }
 
     int const e = M1_DIRECT ? topk_ids_m1[d] : ws_int[OFF_ACT_E + d];
     if (e < 0 || e >= num_experts) {
-      if constexpr (!COMPACT_1D) { pdl_trigger(); return; }
+      if constexpr (!COMPACT_1D) { return; }
       else continue;
     }
     int const row_start = M1_DIRECT ? d : ws_int[OFF_ROW_START + d];
@@ -1842,7 +1850,7 @@ __global__ void __launch_bounds__(128, (OUT_MODE != 2 ? 5 : 6)) fc1_gemv_bf16_2d
       }
     }
   }
-  pdl_trigger();
+  pdl_finish_cta();
 }
 
 template <int H, int I, int OUT_MODE, bool M1_DIRECT, bool FUSE_FINALIZE = false, bool COMPACT_1D = false>
@@ -1878,7 +1886,7 @@ __global__ void __launch_bounds__(128, (OUT_MODE != 2 ? 4 : (COMPACT_1D ? 5 : 6)
           fc2_zero_out_tile32(reinterpret_cast<__nv_bfloat16*>(final_output), static_cast<int>(blockIdx.x), M);
         }
       }
-      pdl_trigger();
+      pdl_finish_cta();
       return;
     }
   }
@@ -1898,7 +1906,6 @@ __global__ void __launch_bounds__(128, (OUT_MODE != 2 ? 4 : (COMPACT_1D ? 5 : 6)
     int const n_tile = COMPACT_1D ? (task - d * 80) : static_cast<int>(blockIdx.x);
     if constexpr (!COMPACT_1D) {
       if (d >= d_active) {
-        pdl_trigger();
         return;
       }
     }
@@ -1961,7 +1968,7 @@ __global__ void __launch_bounds__(128, (OUT_MODE != 2 ? 4 : (COMPACT_1D ? 5 : 6)
           ws_int, ws_slot_f32, reinterpret_cast<__nv_bfloat16*>(final_output), n_tile, d_active, M);
     }
   }
-  pdl_trigger();
+  pdl_finish_cta();
 }
 
 // ============================================================================
@@ -1978,7 +1985,7 @@ __global__ void cast_f32_to_bf16_kernel(
     float2 v = reinterpret_cast<float2 const*>(in_f32)[idx];
     reinterpret_cast<__nv_bfloat162*>(out_bf16)[idx] = __float22bfloat162_rn(v);
   }
-  pdl_trigger();
+  pdl_finish_cta();
 }
 
 // Grid: dim3(20, M), Block: dim3(32) -> 20 warps/token, ZERO SMEM, ZERO barriers.
@@ -2022,7 +2029,7 @@ __global__ void __launch_bounds__(32, 16) finalize_det_f32_fast_kernel(
   reinterpret_cast<uint2*>(out_bf16 + static_cast<size_t>(tok) * H_FIXED)[col4] =
       make_uint2(*reinterpret_cast<uint32_t*>(&b01), *reinterpret_cast<uint32_t*>(&b23));
 
-  pdl_trigger();
+  pdl_finish_warp();
 }
 
 // ============================================================================
@@ -2044,7 +2051,8 @@ inline void launch_pdl(
     attrs[0].val.programmaticStreamSerializationAllowed = 1;
     cfg.numAttrs = 1;
     cfg.attrs = attrs;
-    cudaLaunchKernelEx(&cfg, kernel, args...);
+    cudaError_t err = cudaLaunchKernelEx(&cfg, kernel, args...);
+    TORCH_CHECK(err == cudaSuccess, "sm120_lowm_moe cudaLaunchKernelEx failed: ", cudaGetErrorString(err));
     return;
   }
 #endif
@@ -2601,7 +2609,7 @@ __global__ void __launch_bounds__(128, 6) moe_persistent_m1_direct_kernel(
     }
   }
 
-  pdl_trigger();
+  pdl_finish_cta();
 }
 
 // Fast 128-thread Phase 0 routing for M <= 8 (100% bit-identical to route_compact_kernel!)
@@ -2634,7 +2642,7 @@ __device__ __forceinline__ void route_compact_m8_128t(
   int const tid = static_cast<int>(threadIdx.x);  // 0..127
   int const active_rows = moe_vt_active_rows(num_tokens, vt_lens, vt_batch_size);
   int const total_routes = num_tokens * TOPK_FIXED;  // <= 80
-  bool const do_prune = (prune_tau > 0.f && active_rows >= prune_min_rows && active_rows <= prune_max_rows);
+  bool const do_prune = ((prune_tau > 0.f || oea_k0 != nullptr) && active_rows >= prune_min_rows && active_rows <= prune_max_rows);
 
   if (tid < total_routes) {
     int const row = tid / TOPK_FIXED;
@@ -3051,7 +3059,7 @@ __global__ void __launch_bounds__(128, 4) moe_persistent_m8_kernel(
     }
   }
 
-  pdl_trigger();
+  pdl_finish_cta();
 }
 
 // ============================================================================
@@ -3075,7 +3083,6 @@ __global__ void __launch_bounds__(160, 8) quant_x_nvfp4_v3_kernel(
   pdl_wait();
   // Zero-cost early exit when all experts have c_d <= 2 (no TC experts active!)
   if (ws_int != nullptr && ws_int[OFF_D_TC] == 0) {
-    pdl_trigger();
     return;
   }
 
@@ -3131,7 +3138,7 @@ __global__ void __launch_bounds__(160, 8) quant_x_nvfp4_v3_kernel(
   reinterpret_cast<uint2*>(x_fp4_u32 + static_cast<size_t>(tok) * (H / 8))[blk] = make_uint2(q_lo, q_hi);
   x_sf_u8[static_cast<size_t>(tok) * N_BLKS + blk] = sf_u8;
 
-  pdl_trigger();
+  pdl_finish_cta();
 }
 
 template <int H, int I, int NTILES>
@@ -3330,13 +3337,11 @@ __global__ void __launch_bounds__(128, 4) fc1_fp4tc_v3_2d_kernel(
   int const d_active = ws_int[OFF_CTRL];
   int const d = static_cast<int>(blockIdx.y);
   if (d >= d_active) {
-    pdl_trigger();
     return;
   }
 
   int const e = ws_int[OFF_ACT_E + d];
   if (e < 0 || e >= MAX_E) {
-    pdl_trigger();
     return;
   }
   int const row_start = ws_int[OFF_ROW_START + d];
@@ -3371,7 +3376,7 @@ __global__ void __launch_bounds__(128, 4) fc1_fp4tc_v3_2d_kernel(
         fc1_gemv_bf16_compute<H, I, 8, 2>(
             x_bf16, q_up_v4, sf_up, toks, 2, g1_scale_w, my_row, row_start, ld_c, ws_act_bf16);
       }
-      pdl_trigger();
+      pdl_finish_cta();
       return;
     }
   }
@@ -3426,7 +3431,7 @@ __global__ void __launch_bounds__(128, 4) fc1_fp4tc_v3_2d_kernel(
     }
     if (t0 + 32 < c_d) __syncthreads();
   }
-  pdl_trigger();
+  pdl_finish_cta();
 }
 
 template <int H, int I, int NTILES>
@@ -3564,12 +3569,11 @@ __global__ void __launch_bounds__(128, 4) fc2_fp4tc_v3_2d_kernel(
   if constexpr (FUSE_FINALIZE) {
     if (d_active == 0) {
       if (d == 0) fc2_zero_out_tile64(out_bf16, n_tile, M);
-      pdl_trigger();
+      pdl_finish_cta();
       return;
     }
   }
   if (d >= d_active) {
-    pdl_trigger();
     return;
   }
 
@@ -3681,7 +3685,7 @@ __global__ void __launch_bounds__(128, 4) fc2_fp4tc_v3_2d_kernel(
   if constexpr (FUSE_FINALIZE) {
     fc2_inline_finalize_tile64(ws_int, ws_slot_f32, out_bf16, n_tile, d_active, M);
   }
-  pdl_trigger();
+  pdl_finish_cta();
 }
 
 int64_t query_max_persistent_ctas(int64_t device_idx) {

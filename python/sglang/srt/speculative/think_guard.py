@@ -329,6 +329,8 @@ class ThinkGuardConfig:
     dry_min_occurrences: int = 2  # require >=2 prior matches (3rd repeat) or >=24-tok match
     dry_break_newline: bool = False  # False catches newline-delimited Japanese paragraph loops
     dry_window: int = DRY_WINDOW
+    dry_long_bypass: int = DRY_LONG_BYPASS
+    dry_seed_prompt: bool = False
     dry_breakers: Tuple[int, ...] = (198, 271)
     # Draft-side synchronization (default OFF so draft CUDA graph & hb_partials stay bit-exact)
     draft_mask_enabled: bool = False
@@ -390,7 +392,14 @@ def think_guard_config_from_env(
         ),
         dry_min_occurrences=max(1, int(env.get("SGLANG_THINK_GUARD_DRY_MIN_OCC", "2"))),
         dry_break_newline=_flag(env, "SGLANG_THINK_GUARD_DRY_BREAK_NL", "0"),
-        dry_window=DRY_WINDOW,
+        dry_window=(
+            lambda w: 1 << (max(512, min(4096, w)) - 1).bit_length()
+        )(int(env.get("SGLANG_THINK_GUARD_DRY_WINDOW", str(DRY_WINDOW)))),
+        dry_long_bypass=min(
+            DRY_MAX_EXT,
+            max(1, int(env.get("SGLANG_THINK_GUARD_DRY_LONG_BYPASS", str(DRY_LONG_BYPASS)))),
+        ),
+        dry_seed_prompt=_flag(env, "SGLANG_THINK_GUARD_DRY_SEED_PROMPT", "0"),
         dry_breakers=(nl_id, double_nl_id),
         draft_mask_enabled=draft_mask,
         trace_enabled=_flag(env, "SGLANG_THINK_GUARD_TRACE", "0"),
@@ -623,7 +632,7 @@ class ThinkGuardCPUController:
 
         penalties: Dict[int, float] = {}
         for tok, mlen in max_match_for_next.items():
-            if occ_for_next.get(tok, 0) < min_occ and mlen < DRY_LONG_BYPASS:
+            if occ_for_next.get(tok, 0) < min_occ and mlen < cfg.dry_long_bypass:
                 continue
             pen = cfg.dry_multiplier * (cfg.dry_base ** (mlen - dry_allow))
             penalties[tok] = min(pen, DRY_MAX_PENALTY)
@@ -663,7 +672,8 @@ class ThinkGuardCPUController:
 
             # 1. Hard budget forcing inside <think>
             if row_in_think and cfg.max_think_budget > 0 and row_think_toks >= cfg.max_think_budget:
-                forced = cfg.newline_id if row_last_tok != cfg.newline_id else cfg.think_end_id
+                is_nl_b = row_last_tok == cfg.newline_id or row_last_tok == cfg.double_newline_id
+                forced = cfg.think_end_id if is_nl_b else cfg.newline_id
                 if 0 <= forced < vocab and float(logits[j, forced]) > -1e20:
                     logits[j, forced] = HARD_FORCE_LOGIT
                 continue
@@ -1181,15 +1191,16 @@ def _ensure_kernels() -> None:
             for j in range(32):
                 if j < acc_len:
                     row_idx = tl.load(AcceptIndex + b.to(tl.int64) * accept_idx_stride + j).to(tl.int64)
-                    tok = tl.load(Predict + row_idx).to(tl.int32)
-                    last_tok = tok
-                    if tok == think_start_id:
-                        in_think = 1
-                        think_toks = 0
-                    elif tok == think_end_id:
-                        in_think = 0
-                    elif in_think != 0:
-                        think_toks = think_toks + 1
+                    if row_idx >= 0:
+                        tok = tl.load(Predict + row_idx).to(tl.int32)
+                        last_tok = tok
+                        if tok == think_start_id:
+                            in_think = 1
+                            think_toks = 0
+                        elif tok == think_end_id:
+                            in_think = 0
+                        elif in_think != 0:
+                            think_toks = think_toks + 1
             tl.store(SlotInThink + s64, in_think)
             tl.store(SlotThinkToks + s64, think_toks)
             tl.store(SlotLastTok + s64, last_tok)
@@ -1211,53 +1222,54 @@ def _ensure_kernels() -> None:
             for j in range(32):
                 if j < acc_len:
                     row_idx = tl.load(AcceptIndex + b.to(tl.int64) * accept_idx_stride + j).to(tl.int64)
-                    tok = tl.load(Predict + row_idx).to(tl.int32)
-                    last_tok = tok
+                    if row_idx >= 0:
+                        tok = tl.load(Predict + row_idx).to(tl.int32)
+                        last_tok = tok
 
-                    rpos = (dlen & RING_MASK).to(tl.int64)
-                    tl.store(DryRing + ring_base + rpos, tok)
-                    dlen = dlen + 1
+                        rpos = (dlen & RING_MASK).to(tl.int64)
+                        tl.store(DryRing + ring_base + rpos, tok)
+                        dlen = dlen + 1
 
-                    if tok == think_start_id:
-                        in_think = 1
-                        think_toks = 0
-                        cusum_s = 0.0
-                        in_conf = 0
-                    elif tok == think_end_id:
-                        in_think = 0
-                        in_conf = 0
-                    elif in_think != 0:
-                        think_toks = think_toks + 1
-                        tl.atomic_add(StatsPtr + 4, 1)
-                        need_h = had_entropy_pass & (
-                            (TRACE_CAP > 0) | ((in_conf == 0) & (think_toks >= min_think))
-                        )
-                        if need_h:
-                            e_base = (b.to(tl.int64) * max_w + j) * NUM_SPLITS
-                            ms = tl.load(InMax + e_base + soffs)
-                            ls = tl.load(InSum + e_base + soffs)
-                            es = tl.load(InEnt + e_base + soffs)
-                            valid_s = ls > 0.0
-                            m_glob = tl.max(tl.where(valid_s, ms, -1e30), axis=0)
-                            ws = tl.where(valid_s, tl.exp(ms - m_glob), 0.0)
-                            z_glob = tl.sum(ws * ls, axis=0)
-                            num = tl.sum(ws * (es + (ms - m_glob) * ls), axis=0)
-                            h_val = tl.where(z_glob > 1e-30, tl.log(tl.maximum(z_glob, 1e-30)) - num / tl.maximum(z_glob, 1e-30), 0.0)
-                            h_val = tl.maximum(h_val, 0.0)
-                            if (in_conf == 0) & (think_toks >= min_think):
-                                delta = (mu_ref - h_val) - drift_k
-                                cusum_s = tl.maximum(0.0, cusum_s + delta)
-                                if cusum_s >= cusum_h:
-                                    in_conf = 1
-                                    tl.atomic_add(StatsPtr + 0, 1)
-                            if TRACE_CAP > 0:
-                                tpos = tl.atomic_add(TraceIdx, 1)
-                                if tpos < TRACE_CAP:
-                                    tb = tpos.to(tl.int64) * 4
-                                    tl.store(TraceBuf + tb + 0, think_toks.to(tl.float32))
-                                    tl.store(TraceBuf + tb + 1, tok.to(tl.float32))
-                                    tl.store(TraceBuf + tb + 2, h_val)
-                                    tl.store(TraceBuf + tb + 3, cusum_s)
+                        if tok == think_start_id:
+                            in_think = 1
+                            think_toks = 0
+                            cusum_s = 0.0
+                            in_conf = 0
+                        elif tok == think_end_id:
+                            in_think = 0
+                            in_conf = 0
+                        elif in_think != 0:
+                            think_toks = think_toks + 1
+                            tl.atomic_add(StatsPtr + 4, 1)
+                            need_h = had_entropy_pass & (
+                                (TRACE_CAP > 0) | ((in_conf == 0) & (think_toks >= min_think))
+                            )
+                            if need_h:
+                                e_base = (b.to(tl.int64) * max_w + j) * NUM_SPLITS
+                                ms = tl.load(InMax + e_base + soffs)
+                                ls = tl.load(InSum + e_base + soffs)
+                                es = tl.load(InEnt + e_base + soffs)
+                                valid_s = ls > 0.0
+                                m_glob = tl.max(tl.where(valid_s, ms, -1e30), axis=0)
+                                ws = tl.where(valid_s, tl.exp(ms - m_glob), 0.0)
+                                z_glob = tl.sum(ws * ls, axis=0)
+                                num = tl.sum(ws * (es + (ms - m_glob) * ls), axis=0)
+                                h_val = tl.where(z_glob > 1e-30, tl.log(tl.maximum(z_glob, 1e-30)) - num / tl.maximum(z_glob, 1e-30), 0.0)
+                                h_val = tl.maximum(h_val, 0.0)
+                                if (in_conf == 0) & (think_toks >= min_think):
+                                    delta = (mu_ref - h_val) - drift_k
+                                    cusum_s = tl.maximum(0.0, cusum_s + delta)
+                                    if cusum_s >= cusum_h:
+                                        in_conf = 1
+                                        tl.atomic_add(StatsPtr + 0, 1)
+                                if TRACE_CAP > 0:
+                                    tpos = tl.atomic_add(TraceIdx, 1)
+                                    if tpos < TRACE_CAP:
+                                        tb = tpos.to(tl.int64) * 4
+                                        tl.store(TraceBuf + tb + 0, think_toks.to(tl.float32))
+                                        tl.store(TraceBuf + tb + 1, tok.to(tl.float32))
+                                        tl.store(TraceBuf + tb + 2, h_val)
+                                        tl.store(TraceBuf + tb + 3, cusum_s)
 
             tl.store(SlotInThink + s64, in_think)
             tl.store(SlotThinkToks + s64, think_toks)
@@ -1394,7 +1406,9 @@ class ThinkGuardGPUEngine:
                 (self.max_slots,), 1 if self.cfg.dry_break_newline else 0, dtype=torch.int32
             )
 
-            self.dry_ring = torch.full((self.max_slots, DRY_WINDOW), -1, dtype=torch.int32)
+            self.dry_window = 1 << (max(512, min(4096, int(self.cfg.dry_window))) - 1).bit_length()
+            self.dry_ring_mask = self.dry_window - 1
+            self.dry_ring = torch.full((self.max_slots, self.dry_window), -1, dtype=torch.int32)
             self.dry_len = torch.zeros((self.max_slots,), dtype=torch.int32)
 
             # Split-V entropy scratch (< 128 KB)
@@ -1480,7 +1494,10 @@ class ThinkGuardGPUEngine:
             hot_ids = [inv[t] for t in refl_list if t in inv]
         self.num_hot_refl = min(len(hot_ids), MAX_REFLECTION_IDS)
         padded = hot_ids[:MAX_REFLECTION_IDS] + [-1] * (MAX_REFLECTION_IDS - self.num_hot_refl)
-        self.hot_refl_ids.copy_(torch.tensor(padded, dtype=torch.int32), non_blocking=True)
+        _pin = str(self.device).startswith("cuda") and torch.cuda.is_available()
+        self.hot_refl_ids.copy_(
+            torch.tensor(padded, dtype=torch.int32, pin_memory=_pin), non_blocking=True
+        )
 
     def clear(self) -> None:
         if self.trace_out_path:
@@ -1541,8 +1558,15 @@ class ThinkGuardGPUEngine:
                 self.pool_to_slot[req_pool_idx : req_pool_idx + 1].fill_(existing)
             return existing
 
-        slot = self._next_slot
-        self._next_slot = (self._next_slot + 1) % self.max_slots
+        slot = None
+        for offset in range(self.max_slots):
+            cand = (self._next_slot + offset) % self.max_slots
+            if self._slot_to_rid[cand] is None:
+                slot = cand
+                break
+        if slot is None:
+            slot = self._next_slot
+        self._next_slot = (slot + 1) % self.max_slots
         evicted_rid = self._slot_to_rid[slot]
         if evicted_rid is not None:
             self._rid_to_slot.pop(evicted_rid, None)
@@ -1647,16 +1671,25 @@ class ThinkGuardGPUEngine:
                     1 if rcfg.dry_break_newline else 0
                 )
 
-                if req.output_ids:
-                    tail = req.output_ids[-DRY_WINDOW:]
+                seed_src = (
+                    combined
+                    if getattr(rcfg, "dry_seed_prompt", False)
+                    else req.output_ids
+                )
+                if seed_src:
+                    tail = seed_src[-self.dry_window :]
                     olen = len(tail)
-                    t_cpu = torch.tensor([int(t) for t in tail], dtype=torch.int32)
+                    _pin = str(self.device).startswith("cuda") and torch.cuda.is_available()
+                    t_cpu = torch.tensor(
+                        [int(t) for t in tail], dtype=torch.int32, pin_memory=_pin
+                    )
                     self.dry_ring[slot, :olen].copy_(t_cpu, non_blocking=True)
                     self.dry_len[slot : slot + 1].fill_(olen)
                 else:
                     self.dry_len[slot : slot + 1].fill_(0)
 
                 req._hb_tg_seeded_engine = self
+                req._hb_tg_scanned_len = len(req.output_ids)
 
             # Final prefill chunk: observe the first generated token (bonus_0) on GPU
             if req is not chunked_req and getattr(req, "inflight_middle_chunks", 0) == 0:
@@ -1677,8 +1710,8 @@ class ThinkGuardGPUEngine:
                         pidx,
                         self.cfg.think_start_id,
                         self.cfg.think_end_id,
-                        DRY_WIN=DRY_WINDOW,
-                        RING_MASK=DRY_RING_MASK,
+                        DRY_WIN=self.dry_window,
+                        RING_MASK=self.dry_ring_mask,
                         num_warps=1,
                     )
 
@@ -1743,12 +1776,12 @@ class ThinkGuardGPUEngine:
             self.cfg.think_end_id,
             self.cfg.newline_id,
             self.cfg.double_newline_id,
-            DRY_WIN=DRY_WINDOW,
-            RING_MASK=DRY_RING_MASK,
+            DRY_WIN=self.dry_window,
+            RING_MASK=self.dry_ring_mask,
             MAX_REFL=MAX_REFLECTION_IDS,
             DRY_MAX_ALLOW_C=DRY_MAX_ALLOW,
             DRY_MAX_EXT_C=DRY_MAX_EXT,
-            DRY_LONG_BYPASS_C=DRY_LONG_BYPASS,
+            DRY_LONG_BYPASS_C=self.cfg.dry_long_bypass,
             DRY_MAX_TGT_C=DRY_MAX_TARGETS,
             num_warps=4,
         )
@@ -1832,8 +1865,8 @@ class ThinkGuardGPUEngine:
             self._max_w,
             self.cfg.think_start_id,
             self.cfg.think_end_id,
-            DRY_WIN=DRY_WINDOW,
-            RING_MASK=DRY_RING_MASK,
+            DRY_WIN=self.dry_window,
+            RING_MASK=self.dry_ring_mask,
             NUM_SPLITS=ENTROPY_NUM_SPLITS,
             TRACE_CAP=self._trace_cap,
             num_warps=1,
@@ -1866,24 +1899,33 @@ class ThinkGuardGPUEngine:
             num_warps=1,
         )
 
+    def release_request(self, req: object) -> None:
+        """Release any GPU/host slot held by a finished, retracted, or aborted request."""
+        if getattr(req, "_hb_tg_seeded_engine", None) is self:
+            req._hb_tg_seeded_engine = None
+        req._hb_tg_scanned_len = 0
+        slot = self._rid_to_slot.pop(req.rid, None)
+        if slot is not None:
+            self._slot_to_rid[slot] = None
+            pidx = self._slot_to_pool_idx[slot]
+            self._slot_to_pool_idx[slot] = -1
+            self._slot_dry_mode_host[slot] = DRY_MODE_OFF
+            if self._slot_active_flag[slot]:
+                self._slot_active_flag[slot] = False
+                self._active_enabled_count = max(0, self._active_enabled_count - 1)
+            self.slot_enabled[slot : slot + 1].fill_(0)
+            if 0 <= pidx < self.req_pool_size:
+                self.pool_to_slot[pidx : pidx + 1].fill_(-1)
+                self.pool_in_think[pidx : pidx + 1].fill_(0)
+                self.pool_in_conf[pidx : pidx + 1].fill_(0)
+
     def on_tokens_committed_cpu(self, reqs: Sequence[object]) -> None:
         """Release finished/retracted request slots & deactivate closed non-DRY-all reqs."""
+        ts_id = self.cfg.think_start_id
+        te_id = self.cfg.think_end_id
         for req in reqs:
             if req.finished() or req.is_retracted:
-                slot = self._rid_to_slot.pop(req.rid, None)
-                if slot is not None:
-                    self._slot_to_rid[slot] = None
-                    pidx = self._slot_to_pool_idx[slot]
-                    self._slot_to_pool_idx[slot] = -1
-                    self._slot_dry_mode_host[slot] = DRY_MODE_OFF
-                    if self._slot_active_flag[slot]:
-                        self._slot_active_flag[slot] = False
-                        self._active_enabled_count = max(0, self._active_enabled_count - 1)
-                    self.slot_enabled[slot : slot + 1].fill_(0)
-                    if 0 <= pidx < self.req_pool_size:
-                        self.pool_to_slot[pidx : pidx + 1].fill_(-1)
-                        self.pool_in_think[pidx : pidx + 1].fill_(0)
-                        self.pool_in_conf[pidx : pidx + 1].fill_(0)
+                self.release_request(req)
             else:
                 slot = self._rid_to_slot.get(req.rid)
                 if (
@@ -1891,16 +1933,26 @@ class ThinkGuardGPUEngine:
                     and self._slot_active_flag[slot]
                     and self._slot_dry_mode_host[slot] != DRY_MODE_ALL
                     and req.output_ids
-                    and prompt_has_closed_thinking(
-                        req.output_ids,
-                        self.cfg.think_start_id,
-                        self.cfg.think_end_id,
-                    )
                 ):
-                    # Request finished </think> on CPU: zero-launch fast skip for answer tail
-                    self._slot_active_flag[slot] = False
-                    self._active_enabled_count = max(0, self._active_enabled_count - 1)
-                    self.slot_enabled[slot : slot + 1].fill_(0)
+                    # O(1) incremental scan over newly committed tokens only (eliminates O(L^2) stall)
+                    out = req.output_ids
+                    n_out = len(out)
+                    prev = getattr(req, "_hb_tg_scanned_len", 0)
+                    if prev > n_out:
+                        prev = 0
+                    closed_now = False
+                    for tok in reversed(out[prev:n_out]):
+                        if tok == ts_id:
+                            break
+                        if tok == te_id:
+                            closed_now = True
+                            break
+                    req._hb_tg_scanned_len = n_out
+                    if closed_now:
+                        # Request finished </think> on CPU: zero-launch fast skip for answer tail
+                        self._slot_active_flag[slot] = False
+                        self._active_enabled_count = max(0, self._active_enabled_count - 1)
+                        self.slot_enabled[slot : slot + 1].fill_(0)
 
     def get_stats_dict(self) -> Dict[str, int]:
         s = self.stats.detach().cpu().tolist()

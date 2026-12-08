@@ -416,7 +416,7 @@ def _w4a16_nvfp4_gemv_kernel(
             tot = tot * (gs if USE_PTX else gs * _FP4_TRICK)
         _nvfp4_store(tot, y_ptr, y2_ptr, offs_m, offs_n, stride_ym, stride_yn,
                      stride_y2m, m_mask, n_mask, SPLIT_N)
-        tl.store(cnt_ptr + pid_n, 0)
+        tl.store(cnt_ptr + pid_n, 0, cache_modifier=".cg")
     pdl_trigger(USE_PDL)
 
 

@@ -1,3 +1,4 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
 """Pack ``(topk_id, topk_weight)`` pairs into one int32 per entry.
 
 Migrated from ``sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe``
@@ -8,6 +9,7 @@ consumes routing ids and bf16 weights packed as ``(id << 16) | weight_bits``.
 import torch
 import triton
 import triton.language as tl
+from sglang.kernels.triton_pdl import pdl_trigger
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
 
@@ -86,9 +88,6 @@ def _pack_topk_ids_triton_kernel(
     ids = tl.load(topk_ids_ptr + offsets, mask=mask, other=0)
     w = tl.load(topk_weights_ptr + offsets, mask=mask, other=0.0)
 
-    if USE_PDL:
-        tl.extra.cuda.gdc_launch_dependents()
-
     w_bf16 = w.to(tl.bfloat16)
     w_i16 = w_bf16.to(tl.int16, bitcast=True)
     w_i32 = w_i16.to(tl.int32) & 0xFFFF
@@ -97,3 +96,4 @@ def _pack_topk_ids_triton_kernel(
     packed = (ids_i32 << 16) | w_i32
 
     tl.store(out_ptr + offsets, packed, mask=mask)
+    pdl_trigger(USE_PDL)

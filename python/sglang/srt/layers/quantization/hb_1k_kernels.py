@@ -506,7 +506,7 @@ def _mtp_fc_hidden_fused_nvfp4_kernel(
         if do_epilogue:
             for s_i in tl.static_range(SPLITS):
                 tot += tl.load(base + s_i * (M_PAD * BLOCK_N) + slot, cache_modifier=".cg")
-            tl.store(cnt_ptr + pid_n, 0)
+            tl.store(cnt_ptr + pid_n, 0, cache_modifier=".cg")
 
     if do_epilogue:
         gs = tl.load(g_ptr + offs_n, mask=n_mask, other=0.0)
@@ -597,7 +597,7 @@ def _mtp_fc_hidden_fused_fp8_kernel(
         if do_epilogue:
             for s_i in tl.static_range(SPLITS):
                 tot += tl.load(base + s_i * (M_PAD * BLOCK_N) + slot, cache_modifier=".cg")
-            tl.store(cnt_ptr + pid_n, 0)
+            tl.store(cnt_ptr + pid_n, 0, cache_modifier=".cg")
 
     if do_epilogue:
         sc = tl.load(s_ptr + offs_n, mask=n_mask, other=0.0)
@@ -831,7 +831,7 @@ def _w4a16_nvfp4_gemv_sigmoid_gated_kernel(
             tot.to(tl.bfloat16).to(y_ptr.dtype.element_ty),
             mask=m_mask[:, None] & n_mask[None, :],
         )
-        tl.store(cnt_ptr + pid_n, 0)
+        tl.store(cnt_ptr + pid_n, 0, cache_modifier=".cg")
     pdl_trigger(USE_PDL)
 
 

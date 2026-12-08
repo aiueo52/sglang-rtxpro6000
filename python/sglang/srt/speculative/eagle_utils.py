@@ -1030,8 +1030,16 @@ def eagle_sample(
                     (*verify_input.draft_support_probs.shape[:2], target_probs.shape[-1]),
                     dtype=torch.float32, device=device,
                 )
-                draft_probs.scatter_add_(dim=2, index=verify_input.draft_support_tokens,
-                                     src=verify_input.draft_support_probs)
+                vocab_n = target_probs.shape[-1]
+                supp_toks = verify_input.draft_support_tokens
+                valid_supp = (supp_toks >= 0) & (supp_toks < vocab_n)
+                safe_supp_toks = supp_toks.clamp(0, vocab_n - 1)
+                safe_supp_probs = torch.where(
+                    valid_supp, verify_input.draft_support_probs, 0.0
+                )
+                draft_probs.scatter_add_(
+                    dim=2, index=safe_supp_toks, src=safe_supp_probs
+                )
             # Defense-in-depth behind the spec_hook startup allowlist: validate
             # the actual kernel inputs before the Triton kernel.
             if use_rejection_sampling and (
@@ -1165,8 +1173,13 @@ def eagle_prepare_for_decode(batch: ScheduleBatch):
     for r in batch.reqs:
         r.decode_batch_idx += 1
 
-    cur_kv_lens_cpu = torch.tensor(cur_kv_lens, dtype=torch.int32, device="cpu")
-    nxt_kv_lens_cpu = torch.tensor(nxt_kv_lens, dtype=torch.int32, device="cpu")
+    _pin = (str(batch.device).startswith("cuda") and torch.cuda.is_available())
+    cur_kv_lens_cpu = torch.tensor(
+        cur_kv_lens, dtype=torch.int32, device="cpu", pin_memory=_pin
+    )
+    nxt_kv_lens_cpu = torch.tensor(
+        nxt_kv_lens, dtype=torch.int32, device="cpu", pin_memory=_pin
+    )
 
     # Fail fast if the page>1 + topk>1 draft over-allocation
     # (get_alloc_reserve_per_decode) outgrows the req_to_token row: the write below

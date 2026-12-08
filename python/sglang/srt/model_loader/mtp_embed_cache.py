@@ -243,11 +243,28 @@ def maybe_start_async_preload(model_dir: str) -> None:
 
 def _take_preloaded(path: str):
     global _PRELOAD_ENTRY
+    mismatched = None
     with _PRELOAD_LOCK:
-        if _PRELOAD_ENTRY is None or _PRELOAD_ENTRY.get("path") != path:
+        if _PRELOAD_ENTRY is None:
             return None
-        entry = _PRELOAD_ENTRY
-        _PRELOAD_ENTRY = None
+        if _PRELOAD_ENTRY.get("path") != path:
+            mismatched = _PRELOAD_ENTRY
+            _PRELOAD_ENTRY = None
+        else:
+            entry = _PRELOAD_ENTRY
+            _PRELOAD_ENTRY = None
+    if mismatched is not None:
+        mismatched["done"].wait(timeout=30.0)
+        res = mismatched.get("result")
+        if res is not None:
+            mm_old = res[0]
+            mismatched["result"] = None
+            del res
+            try:
+                mm_old.close()
+            except Exception:
+                pass
+        return None
     entry["done"].wait(timeout=30.0)
     if entry.get("error") is not None or entry.get("result") is None:
         return None
@@ -340,6 +357,8 @@ def try_load_cached(
         )
         return None
     finally:
+        cpu_view = None
+        preloaded = None
         if mm is not None:
             try:
                 mm.close()

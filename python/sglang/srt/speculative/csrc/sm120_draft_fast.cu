@@ -48,6 +48,18 @@ __device__ __forceinline__ void pdl_trigger() {
 #endif
 }
 
+__device__ __forceinline__ void pdl_finish_cta() {
+  __threadfence();
+  __syncthreads();
+  pdl_trigger();
+}
+
+__device__ __forceinline__ void pdl_finish_warp() {
+  __threadfence();
+  __syncwarp();
+  pdl_trigger();
+}
+
 __device__ __forceinline__ uint64_t make_l2_evict_first_policy() {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
   uint64_t p;
@@ -341,7 +353,7 @@ __global__ void __launch_bounds__(128, 6) draft_moe_fc1_m1_kernel(
   int const r = static_cast<int>(blockIdx.y);
   int const e = topk_ids[r];
   if (e < 0) {
-    pdl_trigger();
+    pdl_finish_cta();
     return;
   }
 
@@ -455,7 +467,7 @@ __global__ void __launch_bounds__(128, 6) draft_moe_fc1_m1_kernel(
     act_out[r * I + row] = __float2bfloat16(act);
   }
 
-  pdl_trigger();
+  pdl_finish_cta();
 }
 
 template <int H, int I, int R, int ROWS_PER_WARP, bool USE_BF16_DOT, bool STREAM_W>
@@ -564,7 +576,7 @@ __global__ void __launch_bounds__(128, 4) draft_moe_fc2_noatomic_m1_kernel(
     out[row] = __float2bfloat16(total);
   }
 
-  pdl_trigger();
+  pdl_finish_cta();
 }
 
 template <int H, int I, int R, int S2, bool USE_BF16_DOT, bool STREAM_W>
@@ -654,7 +666,7 @@ __global__ void __launch_bounds__(128, 6) draft_moe_fc2_red_m1_kernel(
     red_add_bf16x2(reinterpret_cast<__nv_bfloat162*>(out + row), val);
   }
 
-  pdl_trigger();
+  pdl_finish_cta();
 }
 
 void run_draft_moe_m1(
@@ -817,7 +829,7 @@ __global__ void __launch_bounds__(128, 8) router_gemv_m1_kernel(
     logits_out[row] = acc;
   }
 
-  pdl_trigger();
+  pdl_finish_cta();
 }
 
 template <int E, int TOPK>
@@ -908,7 +920,7 @@ __global__ void __launch_bounds__(32, 1) router_softmax_topk_m1_kernel(
     topk_ids[lane] = my_out_i;
   }
 
-  pdl_trigger();
+  pdl_finish_warp();
 }
 
 void run_router_topk_m1(
@@ -1103,7 +1115,7 @@ __global__ void __launch_bounds__(128, (ROWS_PER_CTA >= 4 && W_IS_FP8 ? 2 : 3)) 
     }
   }
 
-  pdl_trigger();
+  pdl_finish_cta();
 }
 
 void run_mtp_entry_norm_fc_m1(
@@ -1293,7 +1305,7 @@ __global__ void __launch_bounds__(320, 4) hc_k0_stats_m1_kernel(
     }
   }
 
-  pdl_trigger();
+  pdl_finish_cta();
 }
 
 template <int K, int LOWRANK, int ROWS_PER_CTA>
@@ -1364,7 +1376,7 @@ __global__ void __launch_bounds__(128, 4) hc_down_nvfp4_m1_kernel(
     }
   }
 
-  pdl_trigger();
+  pdl_finish_cta();
 }
 
 template <int K, int LOWRANK, int ROWS_PER_CTA>
@@ -1421,7 +1433,7 @@ __global__ void __launch_bounds__(128, 4) hc_down_fp8_m1_kernel(
     }
   }
 
-  pdl_trigger();
+  pdl_finish_cta();
 }
 
 template <int HS, int HC, int LOWRANK, int J_PER_CTA, bool W_UP_PERMUTED>
@@ -1485,7 +1497,7 @@ __global__ void __launch_bounds__(128, 4) hc_up_fp8_m1_kernel(
     out[jj] = __float2bfloat16(sum * inv_hc);
   }
 
-  pdl_trigger();
+  pdl_finish_cta();
 }
 
 void run_hc_k0_stats_m1(
@@ -1702,10 +1714,11 @@ __global__ void __launch_bounds__(128, 4) nvfp4_linear_gemv_m1_kernel(
 
   for (int tile = static_cast<int>(blockIdx.x); tile < total_tiles; tile += static_cast<int>(gridDim.x)) {
     int const n = tile * ROWS_PER_CTA + row_local;
-    if (n >= N) continue;
+    bool const valid = (n < N);
+    int const n_safe = valid ? n : (N - 1);
 
-    uint4 const* q_u4 = reinterpret_cast<uint4 const*>(wq + static_cast<size_t>(n) * (K / 2));
-    uint16_t const* s_u16 = reinterpret_cast<uint16_t const*>(bs + static_cast<size_t>(n) * KP);
+    uint4 const* q_u4 = reinterpret_cast<uint4 const*>(wq + static_cast<size_t>(n_safe) * (K / 2));
+    uint16_t const* s_u16 = reinterpret_cast<uint16_t const*>(bs + static_cast<size_t>(n_safe) * KP);
 
     float acc = 0.f;
     #pragma unroll 4
@@ -1735,13 +1748,13 @@ __global__ void __launch_bounds__(128, 4) nvfp4_linear_gemv_m1_kernel(
     if constexpr (TPR >= 4)  acc += __shfl_xor_sync(0xffffffffu, acc, 2);
     if constexpr (TPR >= 2)  acc += __shfl_xor_sync(0xffffffffu, acc, 1);
 
-    if (sub == 0) {
+    if (valid && sub == 0) {
       float g = PER_CHANNEL ? gscale[n] : gscale[0];
       out[n] = __float2bfloat16(acc * g);
     }
   }
 
-  pdl_trigger();
+  pdl_finish_cta();
 }
 
 void run_nvfp4_gemv_m1(
@@ -1967,7 +1980,7 @@ __global__ void __launch_bounds__(128, 4) draft_head_4in1_m1_kernel(
     pkeys_out[pid] = ckey;
   }
 
-  pdl_trigger();
+  pdl_finish_cta();
 }
 
 void run_draft_head_4in1_m1(
@@ -2007,7 +2020,7 @@ void run_draft_head_4in1_m1(
 
   auto go = [&](auto rpc_tag) {
     constexpr int RPC = decltype(rpc_tag)::value;
-    int total_ctas = (prefix_n + cap_n) / RPC;
+    int total_ctas = (prefix_n + cap_n + RPC - 1) / RPC;
     if (res_i64) {
       launch_pdl(draft_head_4in1_m1_kernel<2560, RPC, true>, dim3(total_ctas), dim3(128), 0, stream, use_pdl,
                  xp, qp, sp, gp, tw, ts, res, pmask, lo, pk, pm, ps, prefix_n, cap_n, full_vocab);
@@ -2410,7 +2423,7 @@ __global__ void __launch_bounds__(128, 4) partial_blockmax_m1_kernel(
     pkeys_out[pid] = ckey;
   }
 
-  pdl_trigger();
+  pdl_finish_cta();
 }
 
 void run_partial_blockmax_m1(
@@ -2653,7 +2666,7 @@ __global__ void __launch_bounds__(256, 2) draft_finalize_while_m1_prod_kernel(
         advance_while_state(target_token);
       }
     }
-    pdl_trigger();
+    pdl_finish_cta();
     return;
   }
 
@@ -2867,7 +2880,7 @@ __global__ void __launch_bounds__(256, 2) draft_finalize_while_m1_prod_kernel(
     advance_while_state(target_token);
   }
 
-  pdl_trigger();
+  pdl_finish_cta();
 }
 
 void run_draft_finalize_while_m1(
@@ -2911,8 +2924,8 @@ void run_draft_finalize_while_m1(
   int vocab = static_cast<int>(logits.size(-1));
   int splits = static_cast<int>(pmax_in.numel());
   int hidden_dim = static_cast<int>(new_hidden.numel());
-  TORCH_CHECK(KB <= 64 && KB * cta_bn <= 8192 && splits <= 2048,
-              "draft_finalize_while_m1 bounds exceeded: KB=", KB, " cta_bn=", cta_bn, " splits=", splits);
+  TORCH_CHECK(K >= 1 && K <= KB && KB <= 64 && KB * cta_bn <= 8192 && splits <= 2048,
+              "draft_finalize_while_m1 bounds exceeded: K=", K, " KB=", KB, " cta_bn=", cta_bn, " splits=", splits);
   TORCH_CHECK(hidden_dim % 8 == 0, "new_hidden numel must be multiple of 8");
 
   cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();

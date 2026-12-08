@@ -342,10 +342,18 @@ def _current_slot() -> int:
         return 0
 
 
+def _norm_dev(device: torch.device) -> Tuple[str, int]:
+    dev = torch.device(device)
+    idx = dev.index if dev.index is not None else (
+        torch.cuda.current_device() if dev.type == "cuda" else 0
+    )
+    return (dev.type, int(idx))
+
+
 def _get_ws(device: torch.device, slot: Optional[int] = None) -> Tuple[torch.Tensor, torch.Tensor]:
     if slot is None:
         slot = _current_slot()
-    key = (device, slot)
+    key = (_norm_dev(device), slot)
     ws = _WS_CACHE.get(key)
     if ws is None:
         ws = (
@@ -359,7 +367,7 @@ def _get_ws(device: torch.device, slot: Optional[int] = None) -> Tuple[torch.Ten
 def _get_router_ws(device: torch.device, slot: Optional[int] = None) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     if slot is None:
         slot = _current_slot()
-    key = (device, slot)
+    key = (_norm_dev(device), slot)
     ws = _ROUTER_WS_CACHE.get(key)
     if ws is None:
         ws = (
@@ -371,8 +379,10 @@ def _get_router_ws(device: torch.device, slot: Optional[int] = None) -> Tuple[to
     return ws
 
 
-def _get_hc_tact(device: torch.device, max_m: int = 64, lowrank: int = 320) -> torch.Tensor:
-    key = (device, lowrank)
+def _get_hc_tact(device: torch.device, max_m: int = 64, lowrank: int = 320, slot: Optional[int] = None) -> torch.Tensor:
+    if slot is None:
+        slot = _current_slot()
+    key = (_norm_dev(device), lowrank, slot)
     buf = _HC_TACT_CACHE.get(key)
     if buf is None or buf.shape[0] < max_m:
         buf = torch.empty((max(max_m, 64), lowrank), dtype=torch.bfloat16, device=device)
@@ -383,7 +393,7 @@ def _get_hc_tact(device: torch.device, max_m: int = 64, lowrank: int = 320) -> t
 def _get_hc_barrier(device: torch.device, slot: Optional[int] = None) -> torch.Tensor:
     if slot is None:
         slot = _current_slot()
-    key = (device, slot)
+    key = (_norm_dev(device), slot)
     buf = _HC_BARRIER_CACHE.get(key)
     if buf is None:
         buf = torch.zeros((16,), dtype=torch.int32, device=device)
@@ -394,7 +404,7 @@ def _get_hc_barrier(device: torch.device, slot: Optional[int] = None) -> torch.T
 def _get_hc_fused_ws(device: torch.device, slot: Optional[int] = None) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     if slot is None:
         slot = _current_slot()
-    key = (device, slot)
+    key = (_norm_dev(device), slot)
     ws = _HC_FUSED_WS_CACHE.get(key)
     if ws is None:
         ws = (
@@ -409,7 +419,7 @@ def _get_hc_fused_ws(device: torch.device, slot: Optional[int] = None) -> Tuple[
 def _get_se_ws(device: torch.device, slot: Optional[int] = None) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     if slot is None:
         slot = _current_slot()
-    key = (device, slot)
+    key = (_norm_dev(device), slot)
     ws = _SE_WS_CACHE.get(key)
     if ws is None:
         ws = (
@@ -423,13 +433,13 @@ def _get_se_ws(device: torch.device, slot: Optional[int] = None) -> Tuple[torch.
 
 
 def prealloc_all(device: torch.device) -> None:
-    for s in (0, 1):
+    for s in (0, 1, 2):
         _get_ws(device, s)
         _get_router_ws(device, s)
         _get_hc_barrier(device, s)
         _get_hc_fused_ws(device, s)
         _get_se_ws(device, s)
-    _get_hc_tact(device, 64, 320)
+        _get_hc_tact(device, 64, 320, slot=s)
 
 
 # ---------------------------------------------------------------------------
@@ -456,11 +466,13 @@ def sm120_nvfp4_gemv(
     if (
         M < 1 or M > 32
         or (N & 15) != 0
-        or (K % 256) != 0
+        or (K % 512) != 0
         or x.dtype != torch.bfloat16
         or x.stride(1) != 1
         or wq.stride(1) != 1
         or bs.stride(1) != 1
+        or (out is not None and (out.dtype != torch.bfloat16 or out.stride(1) != 1))
+        or (out2 is not None and (out2.dtype != torch.bfloat16 or out2.stride(1) != 1))
     ):
         return None
     if out2 is None:
@@ -951,7 +963,7 @@ def sm120_nvfp4_outproj_v3(
     ):
         return None
     y = out if out is not None else torch.empty((M, N), dtype=torch.bfloat16, device=x.device)
-    if y.stride(1) != 1:
+    if y.dtype != torch.bfloat16 or y.stride(1) != 1:
         return None
     g = gscale.reshape(-1)
     if g.dtype != torch.float32 or not g.is_contiguous():
@@ -1148,7 +1160,11 @@ def sm120_se_fused_nvfp4(
         return None
     M, K = x.shape
     I = gu_wq.shape[0] // 2
-    if M < 1 or M > 16 or I != 640 or K != 2560:
+    if (
+        M < 1 or M > 16 or I != 640 or K != 2560
+        or x.dtype != torch.bfloat16 or x.stride(1) != 1
+        or (out is not None and (out.dtype != torch.bfloat16 or out.stride(1) != 1))
+    ):
         return None
     if out is None:
         out = torch.empty((M, K), dtype=torch.bfloat16, device=x.device)
@@ -1204,7 +1220,7 @@ def sm120_nvfp4_outproj_v4(
     ):
         return None
     y = out if out is not None else torch.empty((M, N), dtype=torch.bfloat16, device=x.device)
-    if y.stride(1) != 1:
+    if y.dtype != torch.bfloat16 or y.stride(1) != 1:
         return None
     g = gscale.reshape(-1)
     if g.dtype != torch.float32 or not g.is_contiguous():

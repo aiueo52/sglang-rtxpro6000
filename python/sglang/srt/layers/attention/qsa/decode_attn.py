@@ -161,7 +161,7 @@ def _store_split(
                 D=D,
                 NUM_SPLITS=NUM_SPLITS,
             )
-            tl.store(arrivals_ptr + grp, 0)
+            tl.store(arrivals_ptr + grp, 0, cache_modifier=".cg")
 
 
 @triton.jit
@@ -294,6 +294,8 @@ def _qsa_decode_attn_kernel(
             D=D,
             NUM_SPLITS=NUM_SPLITS,
         )
+    if USE_PDL:
+        tl.debug_barrier()
     pdl_trigger(USE_PDL)
 
 

@@ -49,7 +49,7 @@ def _int_env(name: str, default: int) -> int:
 
 SM120_DRAFT_FAST = _flag("SGLANG_SM120_DRAFT_FAST", "0")
 DL_WHILE_ENABLED = _flag("SGLANG_DL_WHILE", "0")
-SM120_DRAFT_PDL = _flag("SGLANG_SM120_DRAFT_PDL", "1")
+SM120_DRAFT_PDL = _flag("SGLANG_SM120_DRAFT_PDL", os.environ.get("SGLANG_TRITON_PDL", "1"))
 
 # Sub-kernel switches (active only when SM120_DRAFT_FAST=1)
 # Defaults tuned from live SM120 CUPTI ablations:

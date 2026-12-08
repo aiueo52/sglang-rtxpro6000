@@ -285,7 +285,11 @@ def _release_preload_locked() -> None:
     if _PRELOAD_ENTRY is not None:
         res = _PRELOAD_ENTRY.get("result")
         if res is not None:
-            mm = res[0]
+            mm, views = res[0], res[1]
+            if isinstance(views, dict):
+                views.clear()
+            _PRELOAD_ENTRY["result"] = None
+            del res, views
             try:
                 mm.close()
             except Exception:
@@ -295,11 +299,30 @@ def _release_preload_locked() -> None:
 
 def _take_preloaded(path: str):
     global _PRELOAD_ENTRY
+    mismatched = None
     with _PRELOAD_LOCK:
-        if _PRELOAD_ENTRY is None or _PRELOAD_ENTRY.get("path") != path:
+        if _PRELOAD_ENTRY is None:
             return None
-        entry = _PRELOAD_ENTRY
-        _PRELOAD_ENTRY = None
+        if _PRELOAD_ENTRY.get("path") != path:
+            mismatched = _PRELOAD_ENTRY
+            _PRELOAD_ENTRY = None
+        else:
+            entry = _PRELOAD_ENTRY
+            _PRELOAD_ENTRY = None
+    if mismatched is not None:
+        mismatched["done"].wait(timeout=30.0)
+        res = mismatched.get("result")
+        if res is not None:
+            mm_old, views_old = res[0], res[1]
+            if isinstance(views_old, dict):
+                views_old.clear()
+            mismatched["result"] = None
+            del res, views_old
+            try:
+                mm_old.close()
+            except Exception:
+                pass
+        return None
     entry["done"].wait(timeout=30.0)
     if entry.get("error") is not None or entry.get("result") is None:
         return None
@@ -384,7 +407,9 @@ class MtpExpertCacheSession:
             logger.warning("MTP_EXPERT_CACHE apply failed (%s): %s", self.path, exc)
             return False
         finally:
+            src = None
             views.clear()
+            preloaded = None
             try:
                 mm.close()
             except Exception:

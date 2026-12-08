@@ -1,3 +1,4 @@
+// Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
 // Radix-select fast top-k, adapted from sgl-kernel's AOT topk.cu (itself
 // adapted from tilelang's topk_selector). Ported to the JIT layer so that
 // kTopK = 512 support ships with the sglang python package instead of
@@ -50,6 +51,9 @@ SGL_DEVICE void naive_topk(const float* __restrict__ score, int32_t* __restrict_
   for (int i = tid; i < kTopK; i += kThreadsPerBlock) {
     indice[i] = (i < length) ? i : -1;
   }
+  // Ensure all warps finish writing indices before PDLTriggerSecondary (PREEXIT)
+  // fires in fast_topk_kernel (idle warps >= kTopK/32 would otherwise PREEXIT early).
+  __syncthreads();
 }
 
 // Radix-select top-k. Assumes length > kTopK (checked by the caller).

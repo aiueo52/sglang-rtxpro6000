@@ -355,9 +355,9 @@ def _w8a16_gemv_kernel(
             SPLIT_N,
             SEG_NB0,
         )
-        # Every increment for this N block has happened, so a plain store is enough to
-        # leave the counter at 0 for the next launch / graph replay.
-        tl.store(cnt_ptr + pid_n, 0)
+        # Every increment for this N block has happened; write through L1 (.cg)
+        # so the reset is visible in L2 before pdl_trigger() signals PREEXIT.
+        tl.store(cnt_ptr + pid_n, 0, cache_modifier=".cg")
     pdl_trigger(USE_PDL)
 
 
@@ -379,7 +379,7 @@ _ONES = {}
 # counter array while running concurrently corrupt each other's partials (seen as
 # garbage generations with SGLANG_ROUTER_GEMV=1). Work issued inside
 # ``with scratch_slot(1):`` uses a second, independent scratch.
-_N_SLOTS = 2
+_N_SLOTS = 3
 _SLOT = 0
 
 
@@ -403,8 +403,16 @@ class scratch_slot:
         return False
 
 
+def _norm_device_key(device) -> tuple[str, int]:
+    dev = torch.device(device)
+    idx = dev.index if dev.index is not None else (
+        torch.cuda.current_device() if dev.type == "cuda" else 0
+    )
+    return (dev.type, int(idx))
+
+
 def _workspace_slot(device, slot: int):
-    key = (device, slot)
+    key = (_norm_device_key(device), slot)
     ws = _WS.get(key)
     if ws is None:
         ws = (
@@ -431,8 +439,9 @@ def prealloc(device) -> None:
         _workspace_slot(device, slot)
     if device not in _ONES:
         _ONES[device] = torch.ones(1, dtype=torch.float32, device=device)
+    _falsy = ("", "0", "false", "no", "off", "none")
     if any(
-        os.environ.get(k, "0") not in ("", "0", "false", "False")
+        os.environ.get(k, "0").strip().lower() not in _falsy
         for k in (
             "SGLANG_SM120_HC_MIX2_CUDA",
             "SGLANG_SM120_HC_FUSED_K1K2",
@@ -442,15 +451,23 @@ def prealloc(device) -> None:
             "SGLANG_SM120_SE_LOWBIT",
             "SGLANG_SM120_GDN_BA_CUDA",
             "SGLANG_SM120_GDN_QKVZ_BA_FUSED",
+            "SGLANG_SM120_NVFP4_GEMV_CUDA",
             "SGLANG_SM120_NVFP4_OUTPROJ_V3",
             "SGLANG_SM120_NVFP4_OUTPROJ_V4",
+            "SGLANG_SM120_GDN_WY_CUDA",
         )
-    ) or os.environ.get("HB_1K_HC_MODE", "") == "k1_nvfp4_k2_mxfp6":
+    ) or os.environ.get("HB_1K_HC_MODE", "").strip().lower() in (
+        "k1_nvfp4_k2_mxfp6",
+        "k1_nvfp4_k2_mxfp6_all",
+        "k1_nvfp4_k2_fp8",
+        "k1_nvfp4_k2_nvfp4",
+        "nvfp4_perm",
+    ):
         from sglang.srt.layers.quantization import sm120_decode_kernels as _dk
 
         _dk.prealloc_all(device)
         _dk._load_lib()
-    if os.environ.get("SGLANG_SM120_GREEN_CTX", "0") not in ("", "0", "false", "False"):
+    if os.environ.get("SGLANG_SM120_GREEN_CTX", "0").strip().lower() not in _falsy:
         from sglang.srt.layers.quantization import sm120_green_ctx as _gctx
 
         _gctx.preinit(device)
@@ -1385,7 +1402,7 @@ def _w8a16_gemv_silu_kernel(
         out = (g * tl.sigmoid(g)) * u
         y_ptrs = y_ptr + offs_m[:, None] * stride_ym + offs_n[None, :] * stride_yn
         tl.store(y_ptrs, out.to(tl.bfloat16), mask=m_mask[:, None] & n_mask[None, :])
-        tl.store(cnt_ptr + pid_n, 0)
+        tl.store(cnt_ptr + pid_n, 0, cache_modifier=".cg")
     pdl_trigger(USE_PDL)
 
 

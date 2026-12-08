@@ -721,7 +721,11 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             current_stream = torch.cuda.current_stream()
             self.alt_stream.wait_stream(current_stream)
             projected_states_qkvz, _ = self.in_proj_qkvz(hidden_states)
-            with torch.cuda.stream(self.alt_stream):
+            from sglang.srt.layers.quantization.w8a16_gemv import (
+                scratch_slot as _gemv_scratch_slot,
+            )
+
+            with torch.cuda.stream(self.alt_stream), _gemv_scratch_slot(1):
                 projected_states_ba = self._in_proj_ba_skinny(hidden_states)
             current_stream.wait_stream(self.alt_stream)
         elif self._fused_input_proj_cpu_enabled.value:
@@ -785,7 +789,11 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             current_stream = torch.cuda.current_stream()
             self.alt_stream.wait_stream(current_stream)
             projected_states_qkvz, _ = self.in_proj_qkvz(hs_qkvz)
-            with torch.cuda.stream(self.alt_stream):
+            from sglang.srt.layers.quantization.w8a16_gemv import (
+                scratch_slot as _gemv_scratch_slot,
+            )
+
+            with torch.cuda.stream(self.alt_stream), _gemv_scratch_slot(1):
                 projected_states_ba = self._in_proj_ba_skinny(hs_bf16)
             current_stream.wait_stream(self.alt_stream)
         else:
@@ -921,7 +929,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         if _gctx.is_enabled():
             gs = _gctx.get_green_ctx_streams()
             if gs is not None:
+                self._pending_front_gate_stream = gs[0]
                 return gs[0]  # 16-SM small partition for hc_combine_gate + in_proj_ba
+        self._pending_front_gate_stream = self.alt_stream
         return self.alt_stream
 
     def _forward_input_proj_direct(self, hidden_states: torch.Tensor, ab_out, forward_batch=None):
@@ -1076,6 +1086,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             if (_gctx.is_enabled() and self._direct_use_alt(num_tokens))
             else None
         )
+        from sglang.srt.layers.quantization.w8a16_gemv import (
+            scratch_slot as _gemv_scratch_slot,
+        )
+
         if gctx_streams is not None:
             s_small, s_main = gctx_streams
             current_stream = torch.cuda.current_stream()
@@ -1083,27 +1097,30 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             s_small.wait_stream(current_stream)
             with torch.cuda.stream(s_main):
                 written = _run_qkvz()
-            with torch.cuda.stream(s_small):
+            with torch.cuda.stream(s_small), _gemv_scratch_slot(1):
                 _run_ba()
             current_stream.wait_stream(s_main)
             current_stream.wait_stream(s_small)
+            self._pending_front_gate_stream = None
         elif self._direct_use_alt(num_tokens) and _GDN_FRONT_OVERLAP:
             # Measured: b/a's 3 CTAs on the alt stream start ~26 us late, behind the
             # qkvz wave; on the main stream their PDL launch goes first.
             current_stream = torch.cuda.current_stream()
             self.alt_stream.wait_stream(current_stream)
-            with torch.cuda.stream(self.alt_stream):
+            with torch.cuda.stream(self.alt_stream), _gemv_scratch_slot(1):
                 written = _run_qkvz()
             _run_ba()
             # Also joins the combine gate forked by `front_gate_stream`.
             current_stream.wait_stream(self.alt_stream)
+            self._pending_front_gate_stream = None
         elif self._direct_use_alt(num_tokens):
             current_stream = torch.cuda.current_stream()
             self.alt_stream.wait_stream(current_stream)
             written = _run_qkvz()
-            with torch.cuda.stream(self.alt_stream):
+            with torch.cuda.stream(self.alt_stream), _gemv_scratch_slot(1):
                 _run_ba()
             current_stream.wait_stream(self.alt_stream)
+            self._pending_front_gate_stream = None
         else:
             written = _run_qkvz()
             _run_ba()
@@ -1398,6 +1415,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 if direct is not None:
                     return self._forward_core(forward_batch, *direct)
 
+        pending_fg = getattr(self, "_pending_front_gate_stream", None)
+        if pending_fg is not None:
+            self._pending_front_gate_stream = None
+            torch.cuda.current_stream().wait_stream(pending_fg)
         projected_states_qkvz, projected_states_ba = self._forward_input_proj(
             hidden_states
         )

@@ -1,3 +1,4 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
 import torch
 
 from sglang.srt.sampling.penaltylib.orchestrator import _BatchedPenalizer
@@ -33,11 +34,23 @@ class BatchedPresencePenalizer(_BatchedPenalizer):
         ).unsqueeze_(1)
 
     def _cumulate_output_tokens(self, output_ids: torch.Tensor):
-        self.cumulated_presence_penalties.scatter_(
-            dim=1,
-            index=output_ids.unsqueeze(1),
-            src=self.presence_penalties,
-        )
+        if output_ids.dim() == 1:
+            self.cumulated_presence_penalties.scatter_(
+                dim=1,
+                index=output_ids.unsqueeze(1),
+                src=self.presence_penalties,
+            )
+            return
+        for c in range(output_ids.shape[1]):
+            col = output_ids[:, c]
+            valid = (col >= 0).unsqueeze(1)
+            safe_c = col.clamp_min(0).unsqueeze(1)
+            existing = self.cumulated_presence_penalties.gather(1, safe_c)
+            self.cumulated_presence_penalties.scatter_(
+                dim=1,
+                index=safe_c,
+                src=torch.where(valid, self.presence_penalties, existing),
+            )
 
     def _apply(self, logits: torch.Tensor) -> torch.Tensor:
         logits.sub_(self.cumulated_presence_penalties)

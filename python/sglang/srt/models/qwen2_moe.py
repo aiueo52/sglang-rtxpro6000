@@ -1136,7 +1136,17 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 shared_output = _dk.sm120_mxfp6_gemv(
                     mid, dn_q4, dn_q2, dn_sf, warps_k=5
                 )
-            elif se_pack is not None and se_pack[0] == "nvfp4_1k" and shared_in.shape[0] <= 16:
+            elif (
+                se_pack is not None
+                and se_pack[0] == "nvfp4_1k"
+                and shared_in.shape[0] <= 16
+                and not (
+                    os.environ.get("SGLANG_SM120_MOE_PERSISTENT", "0").lower()
+                    in ("1", "true", "yes", "on")
+                    or os.environ.get("SGLANG_SM120_GREEN_CTX", "0").lower()
+                    in ("1", "true", "yes", "on")
+                )
+            ):
                 _, gu_q, gu_bs, gu_gs, dn_q, dn_bs, dn_gs = se_pack
                 shared_output, sgo = _dk.sm120_se_fused_nvfp4(
                     shared_in, gu_q, gu_bs, gu_gs, dn_q, dn_bs, dn_gs, sgate_w=sgate_w_fused

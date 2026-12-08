@@ -57,7 +57,7 @@ _VARIANT = int(os.environ.get("SGLANG_SM120_LOWM_MOE_VARIANT", "0") or "0")
 _DET_OUT = os.environ.get("SGLANG_SM120_LOWM_MOE_DET", "1").lower() not in ("0", "false", "no", "off")
 _FP32_OUT = os.environ.get("SGLANG_SM120_LOWM_MOE_FP32_OUT", "0").lower() in ("1", "true", "yes", "on")
 _OUT_MODE = 2 if _DET_OUT else (1 if _FP32_OUT else 0)
-_ENABLE_PDL = os.environ.get("SGLANG_SM120_LOWM_MOE_PDL", "1").lower() not in ("0", "false", "no", "off")
+_ENABLE_PDL = os.environ.get("SGLANG_SM120_LOWM_MOE_PDL", os.environ.get("SGLANG_TRITON_PDL", "1")).lower() not in ("0", "false", "no", "off")
 
 _PERSISTENT_ENABLED = os.environ.get("SGLANG_SM120_MOE_PERSISTENT", "0").lower() in (
     "1", "true", "yes", "on"
@@ -213,7 +213,8 @@ def _get_persistent_ctas(device: torch.device, ext=None) -> int:
     if cached is not None:
         return cached
     if dev.type == "cuda" and torch.cuda.is_current_stream_capturing():
-        return 188
+        dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+        return max(1, int(torch.cuda.get_device_properties(dev_idx).multi_processor_count))
     with _LOCK:
         if dev not in _PERSISTENT_CTAS_BY_DEV:
             dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()

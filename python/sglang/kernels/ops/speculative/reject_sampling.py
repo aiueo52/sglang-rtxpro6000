@@ -100,6 +100,7 @@ def speculative_sampling_classic_kernel(
     all_drafts_accepted = continue_verifying
     coin_final = tl.load(UniformSamplesFinal + pid)
     norm_sum = 0.0
+    p_sum = 0.0
 
     tp_base_ptr = TargetProbs + (pid * stride_tp_b) + (cur_prob_row * stride_tp_s)
     # DraftProbs has only num_steps rows (TargetProbs has num_steps + 1). When
@@ -115,6 +116,7 @@ def speculative_sampling_classic_kernel(
 
         p_ptr = tp_base_ptr + v_offsets * stride_tp_v
         p_val = tl.load(p_ptr, mask=mask, other=0.0)
+        p_sum += tl.sum(p_val)
 
         if all_drafts_accepted:
             val = p_val
@@ -128,12 +130,18 @@ def speculative_sampling_classic_kernel(
 
         norm_sum += tl.sum(val)
 
-    # Pass 2: CDF. Degenerate residual (norm_sum == 0, i.e. p == q everywhere on
-    # rejection) leaves the cumsum at 0 <= target_u, so final_token falls back to
-    # VOCAB_SIZE - 1; acceptable since this case is numerically near-impossible.
+    # Pass 2: CDF. On a degenerate zero residual (norm_sum <= 0, e.g. one-hot q
+    # matching p up to FP32 rounding), fall back to pure target p (matching
+    # sparse_rs.py) rather than emitting OOV token VOCAB_SIZE - 1.
+    use_pure_p = all_drafts_accepted
+    if norm_sum <= 0.0:
+        use_pure_p = 1
+        norm_sum = p_sum
     target_u = coin_final * norm_sum
     cum_sum = 0.0
     final_token = VOCAB_SIZE - 1
+    last_valid_token = 0
+    has_valid_token = 0
     found = 0
 
     for v_start in range(0, VOCAB_SIZE, BLOCK_V):
@@ -144,7 +152,7 @@ def speculative_sampling_classic_kernel(
             p_ptr = tp_base_ptr + v_offsets * stride_tp_v
             p_val = tl.load(p_ptr, mask=mask, other=0.0)
 
-            if all_drafts_accepted:
+            if use_pure_p:
                 val = p_val
             else:
                 q_ptr = dp_base_ptr_safe + v_offsets * stride_dp_v
@@ -154,10 +162,15 @@ def speculative_sampling_classic_kernel(
                 diff = p_val - q_val
                 val = tl.where(diff > 0.0, diff, 0.0)
 
+            pos_mask = mask & (val > 0.0)
+            if tl.max(pos_mask, axis=0):
+                last_valid_token = tl.max(tl.where(pos_mask, v_offsets, -1), axis=0)
+                has_valid_token = 1
+
             block_cumsum = tl.cumsum(val, axis=0)
             total_cumsum = cum_sum + block_cumsum
 
-            candidates_mask = total_cumsum > target_u
+            candidates_mask = (total_cumsum > target_u) & pos_mask
             has_match = tl.max(candidates_mask, axis=0)
 
             if has_match:
@@ -166,6 +179,10 @@ def speculative_sampling_classic_kernel(
                 found = 1
 
             cum_sum += tl.sum(val)
+
+    if found == 0:
+        if has_valid_token:
+            final_token = last_valid_token
 
     tl.store(Predicts + last_accepted_global_idx, final_token)
 

@@ -1,3 +1,4 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
 # Adapted from: https://github.com/vllm-project/vllm/tree/main/vllm/model_executor/layers/mamba/ops/mamba_ssm.py
 
 # SPDX-License-Identifier: Apache-2.0
@@ -9,6 +10,7 @@
 import torch
 import triton
 import triton.language as tl
+from sglang.kernels.triton_pdl import pdl_trigger
 from packaging import version
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
@@ -344,8 +346,7 @@ def _selective_scan_update_kernel(
             state_to_store = state.to(state_ptrs.dtype.element_ty)
         tl.store(state_ptrs, state_to_store, mask=mask)
 
-    if USE_GDC:
-        tl.extra.cuda.gdc_launch_dependents()
+    pdl_trigger(USE_GDC)
 
 
 def selective_state_update(

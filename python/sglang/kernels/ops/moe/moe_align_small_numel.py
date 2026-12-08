@@ -1,3 +1,4 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
 """Single-launch moe_align for tiny batches with many experts.
 
 The CUDA small-batch align kernel is gated to ``num_experts <= 64`` (its shared
@@ -10,6 +11,7 @@ for ``numel <= SMALL_NUMEL_LIMIT``.
 import torch
 import triton
 import triton.language as tl
+from sglang.kernels.triton_pdl import pdl_trigger
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
 
@@ -107,8 +109,7 @@ def _moe_align_small_numel_kernel(
     pos = excl + rank
     tl.store(sorted_token_ids_ptr + pos, offs_p.to(tl.int32), mask=mask_p)
 
-    if USE_GDC:
-        tl.extra.cuda.gdc_launch_dependents()
+    pdl_trigger(USE_GDC)
 
 
 def moe_align_small_numel(

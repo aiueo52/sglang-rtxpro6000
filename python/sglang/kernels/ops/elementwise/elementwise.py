@@ -503,13 +503,11 @@ def _fused_gate_sigmoid_mul_add_kernel(
         final_hidden_states_ptr + row_offset + offsets, mask=mask, other=0.0
     ).to(tl.float32)
 
-    if USE_PDL:
-        tl.extra.cuda.gdc_launch_dependents()
-
     gate_val = tl.sigmoid(tl.sum(h * w, axis=0))
     result = f + gate_val * s
 
     tl.store(final_hidden_states_ptr + row_offset + offsets, result, mask=mask)
+    pdl_trigger(USE_PDL)
 
 
 def fused_gate_sigmoid_mul_add(

@@ -13,6 +13,7 @@ import os
 import torch
 import triton
 import triton.language as tl
+from sglang.kernels.triton_pdl import pdl_trigger
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
 
@@ -1039,8 +1040,7 @@ def _causal_conv1d_update_kernel(
                 mask=mask_retrieve,
             )
 
-    if USE_GDC:
-        tl.extra.cuda.gdc_launch_dependents()
+    pdl_trigger(USE_GDC)
 
 
 # ---------------------------------------------------------------------------
@@ -1352,8 +1352,7 @@ def _causal_conv1d_update_chain_kernel(
         )
         tl.store(o_ptrs, acc, mask_out)
 
-    if USE_GDC:
-        tl.extra.cuda.gdc_launch_dependents()
+    pdl_trigger(USE_GDC)
 
 def causal_conv1d_update(
     x: torch.Tensor,

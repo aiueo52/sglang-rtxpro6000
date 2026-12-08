@@ -740,66 +740,67 @@ def make_bulk_plan(model, resolved_source, device):
     identities = []
     skipped = set()
     scratch = _header_scratch()  # None (the default) keeps a fresh buffer per file
-    for shard, path in enumerate(files):
-        try:
-            identity, header, base = _read_header(path, scratch, direct=not use_page_cache)
-            identities.append(identity)
-            ranges = {
-                name: (dtype, shape, start, end)
-                for name, dtype, shape, start, end in _safetensors_tensor_ranges(
-                    header, base, identity[2]
+    try:
+        for shard, path in enumerate(files):
+            try:
+                identity, header, base = _read_header(path, scratch, direct=not use_page_cache)
+                identities.append(identity)
+                ranges = {
+                    name: (dtype, shape, start, end)
+                    for name, dtype, shape, start, end in _safetensors_tensor_ranges(
+                        header, base, identity[2]
+                    )
+                }
+            except BulkRefused:
+                raise
+            except (
+                OSError, EOFError, ValueError, TypeError, KeyError, AttributeError, struct.error
+            ) as error:
+                raise BulkRefused(
+                    f"unusable safetensors header ({_error_kind(error)})"
+                ) from None
+
+            wanted = resolved_source.keys_by_file
+            # The normal unfiltered and indexed iterators both yield sorted keys.
+            names = sorted(ranges) if wanted is None else wanted[path]
+            if wanted is not None and (
+                names != sorted(names) or set(names) - ranges.keys()
+            ):
+                raise BulkRefused("invalid indexed checkpoint key order or selection")
+            keys_by_file[path] = keep = []
+            for name in names:
+                match = route(name)
+                if match is None:
+                    keep.append(name)
+                    continue
+                mapped, expert_id, shard_id, fused = match
+                if fused:
+                    raise BulkRefused("fused checkpoint expert tensors are unsupported")
+                owner = modules.get(mapped.rpartition(".")[0])
+                param = params.get(mapped)
+                if type(owner) is not FusedMoE or param is None:
+                    raise BulkRefused("checkpoint expert route has an unsupported destination")
+                if owner not in layers:
+                    _validate_layer(owner, model.config.num_experts, metadata)
+                    layers.add(owner)
+                key = (mapped, shard_id)
+                destination = destinations.get(key)
+                if destination is None:
+                    if storage_counts[param.untyped_storage()._cdata] != 1:
+                        raise BulkRefused("expert parameter storage is shared")
+                    destination = _destination(owner, param, mapped, shard_id, device)
+                    destinations[key] = destination
+                if name in skipped:
+                    raise BulkRefused("duplicate checkpoint expert name")
+                skipped.add(name)
+                dtype, shape, start, _ = ranges[name]
+                placement = destination.place(shape, dtype, expert_id)
+                tensors.append(
+                    TensorLoad(shard, name, start, destination, placement, expert_id, shard_id)
                 )
-            }
-        except BulkRefused:
-            raise
-        except (
-            OSError, EOFError, ValueError, TypeError, KeyError, AttributeError, struct.error
-        ) as error:
-            raise BulkRefused(
-                f"unusable safetensors header ({_error_kind(error)})"
-            ) from None
-
-        wanted = resolved_source.keys_by_file
-        # The normal unfiltered and indexed iterators both yield sorted keys.
-        names = sorted(ranges) if wanted is None else wanted[path]
-        if wanted is not None and (
-            names != sorted(names) or set(names) - ranges.keys()
-        ):
-            raise BulkRefused("invalid indexed checkpoint key order or selection")
-        keys_by_file[path] = keep = []
-        for name in names:
-            match = route(name)
-            if match is None:
-                keep.append(name)
-                continue
-            mapped, expert_id, shard_id, fused = match
-            if fused:
-                raise BulkRefused("fused checkpoint expert tensors are unsupported")
-            owner = modules.get(mapped.rpartition(".")[0])
-            param = params.get(mapped)
-            if type(owner) is not FusedMoE or param is None:
-                raise BulkRefused("checkpoint expert route has an unsupported destination")
-            if owner not in layers:
-                _validate_layer(owner, model.config.num_experts, metadata)
-                layers.add(owner)
-            key = (mapped, shard_id)
-            destination = destinations.get(key)
-            if destination is None:
-                if storage_counts[param.untyped_storage()._cdata] != 1:
-                    raise BulkRefused("expert parameter storage is shared")
-                destination = _destination(owner, param, mapped, shard_id, device)
-                destinations[key] = destination
-            if name in skipped:
-                raise BulkRefused("duplicate checkpoint expert name")
-            skipped.add(name)
-            dtype, shape, start, _ = ranges[name]
-            placement = destination.place(shape, dtype, expert_id)
-            tensors.append(
-                TensorLoad(shard, name, start, destination, placement, expert_id, shard_id)
-            )
-
-    if scratch is not None:
-        scratch.close()
+    finally:
+        if scratch is not None:
+            scratch.close()
     if not tensors:
         raise BulkRefused("no supported expert tensors")
     _resolve_overwrites(tensors)

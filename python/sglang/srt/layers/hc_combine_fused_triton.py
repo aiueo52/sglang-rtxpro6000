@@ -156,8 +156,8 @@ def _hc_combine_fused_kernel(
     # ---- restore the counters for the next launch / graph replay ----
     ticket = tl.atomic_add(cnt_ptr + 1, 1, sem="acq_rel", scope="gpu")
     if ticket == n_ctas - 1:
-        tl.store(cnt_ptr, 0)
-        tl.store(cnt_ptr + 1, 0)
+        tl.store(cnt_ptr, 0, cache_modifier=".cg")
+        tl.store(cnt_ptr + 1, 0, cache_modifier=".cg")
 
 
 _STATE: dict = {}

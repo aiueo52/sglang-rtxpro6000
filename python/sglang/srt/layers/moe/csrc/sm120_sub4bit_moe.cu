@@ -63,6 +63,18 @@ __device__ __forceinline__ void pdl_trigger() {
 #endif
 }
 
+__device__ __forceinline__ void pdl_finish_cta() {
+  __threadfence();
+  __syncthreads();
+  pdl_trigger();
+}
+
+__device__ __forceinline__ void pdl_finish_warp() {
+  __threadfence();
+  __syncwarp();
+  pdl_trigger();
+}
+
 // 2-instruction SM120 E2M1-ODD reconstruct: builds 8 hardware E2M1 nibbles from
 //   hi_aligned: (s, m1) at bits [3:2], [7:6], ..., [31:30]
 //   lo_aligned: m0      at bits  1,     5,   ...,   29
@@ -311,7 +323,7 @@ __global__ void __launch_bounds__(512, 1) route_compact_kernel(
 
   int const active_rows = moe_vt_active_rows(num_tokens, vt_lens, vt_batch_size);
   int const total_routes = num_tokens * TOPK_FIXED;
-  bool const do_prune = (prune_tau > 0.f && active_rows >= prune_min_rows && active_rows <= prune_max_rows);
+  bool const do_prune = ((prune_tau > 0.f || oea_k0 != nullptr) && active_rows >= prune_min_rows && active_rows <= prune_max_rows);
 
   for (int idx = tid; idx < total_routes; idx += 512) {
     int const row = idx / TOPK_FIXED;
@@ -471,7 +483,7 @@ __global__ void __launch_bounds__(512, 1) route_compact_kernel(
       tok_slot_map_out[idx] = -1;
     }
   }
-  pdl_trigger();
+  pdl_finish_cta();
 }
 
 // ============================================================================
@@ -1752,9 +1764,9 @@ __global__ void __launch_bounds__(WARPS_K * 32, WARPS_K == 4 ? 4 : 2) fc1_hybrid
   pdl_wait();
   int const d_active = ws_int[OFF_CTRL];
   int const d = static_cast<int>(blockIdx.y);
-  if (d >= d_active) { pdl_trigger(); return; }
+  if (d >= d_active) { return; }
   int const e = ws_int[OFF_ACT_E + d];
-  if (e < 0 || e >= MAX_E) { pdl_trigger(); return; }
+  if (e < 0 || e >= MAX_E) { return; }
   int const row_start = ws_int[OFF_ROW_START + d];
   int const c_d = ws_int[OFF_ROW_CNT + d];
   int const slot = expert_slot[e];
@@ -1798,7 +1810,7 @@ __global__ void __launch_bounds__(WARPS_K * 32, WARPS_K == 4 ? 4 : 2) fc1_hybrid
         fc1_nvfp4_gemv_compute<H, I, WARPS_K * 2, 2>(
             x, q_up_v4, sf_up, toks, 2, g1_scale, my_row, row_start, ld_c, act_out);
       }
-      pdl_trigger();
+      pdl_finish_cta();
       return;
     }
 
@@ -1831,7 +1843,7 @@ __global__ void __launch_bounds__(WARPS_K * 32, WARPS_K == 4 ? 4 : 2) fc1_hybrid
       }
       if (t0 + 16 < c_d) __syncthreads();
     }
-    pdl_trigger();
+    pdl_finish_cta();
     return;
   }
 
@@ -1857,7 +1869,7 @@ __global__ void __launch_bounds__(WARPS_K * 32, WARPS_K == 4 ? 4 : 2) fc1_hybrid
       fc1_e2m1odd_gemv_compute<H, I, WARPS_K * 2, 2, GROUP_SIZE, USE_S2>(
           x, row_up_ptr, sf_up_ptr, s2_v4, toks, 2, alpha, my_row, row_start, ld_c, act_out);
     }
-    pdl_trigger();
+    pdl_finish_cta();
     return;
   }
 
@@ -1887,7 +1899,7 @@ __global__ void __launch_bounds__(WARPS_K * 32, WARPS_K == 4 ? 4 : 2) fc1_hybrid
     }
     if (t0 + 16 < c_d) __syncthreads();
   }
-  pdl_trigger();
+  pdl_finish_cta();
 }
 
 // ============================================================================
@@ -2171,9 +2183,9 @@ __global__ void __launch_bounds__(128, 4) fc2_hybrid_2d_kernel(
   pdl_wait();
   int const d_active = ws_int[OFF_CTRL];
   int const d = static_cast<int>(blockIdx.y);
-  if (d >= d_active) { pdl_trigger(); return; }
+  if (d >= d_active) { return; }
   int const e = ws_int[OFF_ACT_E + d];
-  if (e < 0 || e >= MAX_E) { pdl_trigger(); return; }
+  if (e < 0 || e >= MAX_E) { return; }
   int const row_start = ws_int[OFF_ROW_START + d];
   int const c_d = ws_int[OFF_ROW_CNT + d];
   int const slot = expert_slot[e];
@@ -2221,7 +2233,7 @@ __global__ void __launch_bounds__(128, 4) fc2_hybrid_2d_kernel(
         fc2_nvfp4_gemv_2row_compute<H, I, 2>(
             act_base, qa_v4, qb_v4, sfa_ptr, sfb_ptr, ws, 2, row_a, row_b, row_start, sub_lane, ws_slot_f32);
       }
-      pdl_trigger();
+      pdl_finish_cta();
       return;
     }
 
@@ -2260,7 +2272,7 @@ __global__ void __launch_bounds__(128, 4) fc2_hybrid_2d_kernel(
         fc2_nvfp4_tc_chunk<H, I, 4>(sh.fp4.s_w, sh.fp4.s_sf, ap, s_ws + t0, c_cur, warp_row_off, row_base, row_start + t0, lane, ws_slot_f32);
       }
     }
-    pdl_trigger();
+    pdl_finish_cta();
     return;
   }
 
@@ -2340,7 +2352,7 @@ __global__ void __launch_bounds__(128, 4) fc2_hybrid_2d_kernel(
         dst[row_b] = vb * wt;
       }
     }
-    pdl_trigger();
+    pdl_finish_cta();
     return;
   }
 
@@ -2382,7 +2394,7 @@ __global__ void __launch_bounds__(128, 4) fc2_hybrid_2d_kernel(
       fc2_e2m1odd_tc_chunk<H, I, 4, GROUP_SIZE, USE_S2>(sh.q3.s_w, sh.q3.s_sf, ap, s2_u32, s_ws + t0, c_cur, warp_row_off, row_base, row_start + t0, lane, ws_slot_f32);
     }
   }
-  pdl_trigger();
+  pdl_finish_cta();
 }
 
 // ============================================================================
@@ -2417,9 +2429,9 @@ __global__ void __launch_bounds__(128, 6) fc1_hybrid_gemv_2d_kernel(
   pdl_wait();
   int const d_active = M1_DIRECT ? TOPK_FIXED : ws_int[OFF_CTRL];
   int const d = static_cast<int>(blockIdx.y);
-  if (d >= d_active) { pdl_trigger(); return; }
+  if (d >= d_active) { return; }
   int const e = M1_DIRECT ? topk_ids_m1[d] : ws_int[OFF_ACT_E + d];
-  if (e < 0 || e >= MAX_E) { pdl_trigger(); return; }
+  if (e < 0 || e >= MAX_E) { return; }
   int const row_start = M1_DIRECT ? d : ws_int[OFF_ROW_START + d];
   int const c_d = M1_DIRECT ? 1 : ws_int[OFF_ROW_CNT + d];
   int const slot = expert_slot[e];
@@ -2485,7 +2497,7 @@ __global__ void __launch_bounds__(128, 6) fc1_hybrid_gemv_2d_kernel(
       }
     }
   }
-  pdl_trigger();
+  pdl_finish_cta();
 }
 
 // 1-row FC2 high-occupancy GEMV matching v2.6 dim3(80, max_d), 128t, 6 CTAs/SM!
@@ -2518,9 +2530,9 @@ __global__ void __launch_bounds__(128, M1_DIRECT ? 6 : (USE_S2 ? 4 : 5)) fc2_hyb
   pdl_wait();
   int const d_active = M1_DIRECT ? TOPK_FIXED : ws_int[OFF_CTRL];
   int const d = static_cast<int>(blockIdx.y);
-  if (d >= d_active) { pdl_trigger(); return; }
+  if (d >= d_active) { return; }
   int const e = M1_DIRECT ? topk_ids_m1[d] : ws_int[OFF_ACT_E + d];
-  if (e < 0 || e >= MAX_E) { pdl_trigger(); return; }
+  if (e < 0 || e >= MAX_E) { return; }
   int const row_start = M1_DIRECT ? d : ws_int[OFF_ROW_START + d];
   int const c_d = M1_DIRECT ? 1 : ws_int[OFF_ROW_CNT + d];
   int const slot = expert_slot[e];
@@ -2589,7 +2601,7 @@ __global__ void __launch_bounds__(128, M1_DIRECT ? 6 : (USE_S2 ? 4 : 5)) fc2_hyb
       }
     }
   }
-  pdl_trigger();
+  pdl_finish_cta();
 }
 
 // ============================================================================
@@ -2629,7 +2641,7 @@ __global__ void __launch_bounds__(32, 16) finalize_det_f32_fast_kernel(
   __nv_bfloat162 b23 = __floats2bfloat162_rn(sum.z, sum.w);
   reinterpret_cast<uint2*>(out_bf16 + static_cast<size_t>(tok) * H_FIXED)[col4] =
       make_uint2(*reinterpret_cast<uint32_t*>(&b01), *reinterpret_cast<uint32_t*>(&b23));
-  pdl_trigger();
+  pdl_finish_warp();
 }
 
 // ============================================================================
@@ -2783,7 +2795,8 @@ inline void launch_pdl(
     attrs[0].val.programmaticStreamSerializationAllowed = 1;
     cfg.numAttrs = 1;
     cfg.attrs = attrs;
-    cudaLaunchKernelEx(&cfg, kernel, args...);
+    cudaError_t err = cudaLaunchKernelEx(&cfg, kernel, args...);
+    TORCH_CHECK(err == cudaSuccess, "sm120_sub4bit_moe cudaLaunchKernelEx failed: ", cudaGetErrorString(err));
     return;
   }
 #endif
@@ -2830,7 +2843,7 @@ void dispatch_hybrid_impl(
   bool const has_vt = (vt_ptr != nullptr);
   bool const use_m1_direct =
       (M == 1) && !has_vt &&
-      !(prune_tau > 0.f && prune_min_rows <= 1 && prune_max_rows >= 1);
+      !((prune_tau > 0.f || oea_ptr != nullptr) && prune_min_rows <= 1 && prune_max_rows >= 1);
 
   if (use_m1_direct) {
     launch_pdl(
@@ -3065,7 +3078,7 @@ void pack_nf3_gpu(
   int const N = static_cast<int>(w_f32.size(1));
   int const K = static_cast<int>(w_f32.size(2));
   TORCH_CHECK(group_size == 64 || group_size == 32);
-  TORCH_CHECK(K % group_size == 0);
+  TORCH_CHECK(K % 64 == 0 && K % group_size == 0);
   int const total_groups = E * N * (K / static_cast<int>(group_size));
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   dim3 block(256);

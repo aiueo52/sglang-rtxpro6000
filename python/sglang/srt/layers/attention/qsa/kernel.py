@@ -9,6 +9,7 @@ from typing import Optional
 import torch
 import triton
 import triton.language as tl
+from sglang.kernels.triton_pdl import pdl_trigger
 
 
 def average_pool_qsa_keys(key_groups: torch.Tensor) -> torch.Tensor:
@@ -224,8 +225,7 @@ def _expand_qsa_block_indices_kernel(
         result,
         mask=cols < FINAL_TOPK,
     )
-    if USE_PDL:
-        tl.extra.cuda.gdc_launch_dependents()
+    pdl_trigger(USE_PDL)
 
 
 def triton_expand_qsa_block_indices(

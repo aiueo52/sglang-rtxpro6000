@@ -245,8 +245,8 @@ def _draft_moe_down_kernel(
             for s_i in tl.static_range(S2):
                 tot += tl.load(base + s_i * BN + offs, cache_modifier=".cg")
             tl.store(out_ptr + rows, tot.to(tl.bfloat16))
-            # Leave the counter at 0 for the next launch or graph replay.
-            tl.store(cnt_ptr + pid_n, 0)
+            # Leave the counter at 0 in L2 (.cg) for the next launch or graph replay.
+            tl.store(cnt_ptr + pid_n, 0, cache_modifier=".cg")
     pdl_trigger(USE_PDL)
 
 

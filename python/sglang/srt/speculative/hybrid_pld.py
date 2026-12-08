@@ -267,9 +267,11 @@ class HybridPLDHostLearner:
                                 just_edited_pm = pm
                                 sig = (P[pm], P[pm + 1])
                                 rule_val = (del_len, ins_toks)
-                                rc = self.rule_counts[sig]
-                                rc[rule_val] += 1
-                                self.rule_total[sig] += 1
+                                if sig in self.rule_counts or len(self.rule_counts) < 4096:
+                                    rc = self.rule_counts[sig]
+                                    if rule_val in rc or len(rc) < 16:
+                                        rc[rule_val] += 1
+                                    self.rule_total[sig] += 1
                                 self._recompute_rule(sig)
                                 if self.edit_rules.get(sig) == rule_val:
                                     rule_cov += len(ins_toks)
@@ -762,7 +764,7 @@ def _ensure_kernels():
                                     q_vals = tl.where(koffs == 0, 1.0, 0.0).to(
                                         tl.float32
                                     )
-                                    qi_vals = tl.where(koffs == 0, tok, -1).to(tl.int64)
+                                    qi_vals = tl.where(koffs == 0, tok, 0).to(tl.int64)
                                     tl.store(
                                         DraftSupportProbs + j * stride_sp_s + koffs,
                                         q_vals,
@@ -779,7 +781,7 @@ def _ensure_kernels():
                                     q_vals = tl.where(koffs == 0, 1.0, 0.0).to(
                                         tl.float32
                                     )
-                                    qi_vals = tl.where(koffs == 0, 0, -1).to(tl.int64)
+                                    qi_vals = tl.zeros((KB,), dtype=tl.int64)
                                     tl.store(
                                         DraftSupportProbs + j * stride_sp_s + koffs,
                                         q_vals,
@@ -869,8 +871,31 @@ def _ensure_kernels():
                                                             koffs == 0, 1.0, 0.0
                                                         ).to(tl.float32)
                                                         qi_vals = tl.where(
-                                                            koffs == 0, tok, -1
+                                                            koffs == 0, tok, 0
                                                         ).to(tl.int64)
+                                                        tl.store(
+                                                            DraftSupportProbs
+                                                            + j * stride_sp_s
+                                                            + koffs,
+                                                            q_vals,
+                                                            mask=koffs < K,
+                                                        )
+                                                        tl.store(
+                                                            DraftSupportTokens
+                                                            + j * stride_st_s
+                                                            + koffs,
+                                                            qi_vals,
+                                                            mask=koffs < K,
+                                                        )
+                                                else:
+                                                    tl.store(VTConf + j, 0.0)
+                                                    if HAS_SPARSE_RS:
+                                                        q_vals = tl.where(
+                                                            koffs == 0, 1.0, 0.0
+                                                        ).to(tl.float32)
+                                                        qi_vals = tl.zeros(
+                                                            (KB,), dtype=tl.int64
+                                                        )
                                                         tl.store(
                                                             DraftSupportProbs
                                                             + j * stride_sp_s
@@ -1263,8 +1288,15 @@ class HybridPLDEngine:
                 self.pool_to_slot[req_pool_idx : req_pool_idx + 1].fill_(existing)
             return existing
 
-        slot = self._next_slot
-        self._next_slot = (self._next_slot + 1) % self.max_slots
+        slot = None
+        for offset in range(self.max_slots):
+            cand = (self._next_slot + offset) % self.max_slots
+            if self._slot_to_rid[cand] is None:
+                slot = cand
+                break
+        if slot is None:
+            slot = self._next_slot
+        self._next_slot = (slot + 1) % self.max_slots
         evicted_rid = self._slot_to_rid[slot]
         if evicted_rid is not None:
             self._rid_to_slot.pop(evicted_rid, None)
@@ -1322,8 +1354,9 @@ class HybridPLDEngine:
                 self.out_ht[slot].fill_(-1)
                 self._pending_rule_uploads.pop(slot, None)
 
+                _pin = str(self.device).startswith("cuda") and torch.cuda.is_available()
                 if plen > 0:
-                    p_cpu = torch.tensor(p_list, dtype=torch.int32)
+                    p_cpu = torch.tensor(p_list, dtype=torch.int32, pin_memory=_pin)
                     self.prompt_buf[slot, :plen].copy_(p_cpu, non_blocking=True)
                     if plen >= 4:
                         grid = (triton.cdiv(plen - 3, 256),)
@@ -1347,6 +1380,7 @@ class HybridPLDEngine:
                             for t in o_tail
                         ],
                         dtype=torch.int32,
+                        pin_memory=_pin,
                     )
                     self.hist_buf[slot, :olen].copy_(o_cpu, non_blocking=True)
                     self.hist_len[slot : slot + 1].fill_(olen)
@@ -1376,21 +1410,22 @@ class HybridPLDEngine:
 
         pending = self._pending_rule_uploads
         self._pending_rule_uploads = {}
+        _pin = str(self.device).startswith("cuda") and torch.cuda.is_available()
         for slot, (count, sig0, sig1, dels, ilens, ins) in pending.items():
             self.rules_sig0[slot].copy_(
-                torch.tensor(sig0, dtype=torch.int32), non_blocking=True
+                torch.tensor(sig0, dtype=torch.int32, pin_memory=_pin), non_blocking=True
             )
             self.rules_sig1[slot].copy_(
-                torch.tensor(sig1, dtype=torch.int32), non_blocking=True
+                torch.tensor(sig1, dtype=torch.int32, pin_memory=_pin), non_blocking=True
             )
             self.rules_del[slot].copy_(
-                torch.tensor(dels, dtype=torch.int32), non_blocking=True
+                torch.tensor(dels, dtype=torch.int32, pin_memory=_pin), non_blocking=True
             )
             self.rules_ins_len[slot].copy_(
-                torch.tensor(ilens, dtype=torch.int32), non_blocking=True
+                torch.tensor(ilens, dtype=torch.int32, pin_memory=_pin), non_blocking=True
             )
             self.rules_ins[slot].copy_(
-                torch.tensor(ins, dtype=torch.int32), non_blocking=True
+                torch.tensor(ins, dtype=torch.int32, pin_memory=_pin), non_blocking=True
             )
             self.rules_count[slot : slot + 1].fill_(count)
 
@@ -1530,6 +1565,20 @@ class HybridPLDEngine:
             num_warps=1,
         )
 
+    def release_request(self, req: object) -> None:
+        """Release both host learner state and GPU slot mapping for a request."""
+        if getattr(req, "_hb_pld_seeded_engine", None) is self:
+            req._hb_pld_seeded_engine = None
+        self._learners.pop(req.rid, None)
+        slot = self._rid_to_slot.pop(req.rid, None)
+        if slot is not None:
+            self._slot_to_rid[slot] = None
+            pidx = self._slot_to_pool_idx[slot]
+            self._slot_to_pool_idx[slot] = -1
+            self._pending_rule_uploads.pop(slot, None)
+            if 0 <= pidx < self.req_pool_size:
+                self.pool_to_slot[pidx : pidx + 1].fill_(-1)
+
     def on_tokens_committed_cpu(self, reqs: Sequence[object]) -> None:
         """Async CPU diff learner called after copy_done in process_batch_result_decode."""
         surfing_tier = 0
@@ -1561,11 +1610,11 @@ class HybridPLDEngine:
                 surfing_rem = max(surfing_rem, len(learner.prompt) - learner.cursor_p)
             active_rules = max(active_rules, len(learner.edit_rules))
 
-        # Clean up finished requests from host learner map
+        # Release finished/retracted requests from both host learner map and GPU slot table
         req_finished = False
         for req in reqs:
             if req.finished() or req.is_retracted:
-                self._learners.pop(req.rid, None)
+                self.release_request(req)
                 req_finished = True
 
         if len(active_reqs) == 1 and surfing_tier > 0 and self.force_width > 0:

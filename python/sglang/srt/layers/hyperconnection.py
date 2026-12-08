@@ -963,13 +963,17 @@ class GatedResidual(HyperConnectionBase):
             )
 
             if self._mix_up_weight_padded is None:
-                self._mix_up_weight_padded = permute_pad_up_weight(
+                w_pad = permute_pad_up_weight(
                     self.input_mix_weight_up.weight, self.hc_count
                 )
+                if not torch.cuda.is_current_stream_capturing():
+                    self._mix_up_weight_padded = w_pad
+            else:
+                w_pad = self._mix_up_weight_padded
             mixed_input = hc_mix(
                 hyper_input_normed,
                 self.input_mix_weight_down.weight.data,
-                self._mix_up_weight_padded,
+                w_pad,
                 self.hc_count,
                 self.hidden_size,
             ).to(self.params_dtype)
@@ -989,7 +993,11 @@ class GatedResidual(HyperConnectionBase):
             self.input_mix_weight_down.weight,
             self.input_mix_weight_up.weight,
         ):
-            if _HC_MIX_FP8 and getattr(self, "_mix_fp8", None) is None:
+            if (
+                _HC_MIX_FP8
+                and getattr(self, "_mix_fp8", None) is None
+                and not torch.cuda.is_current_stream_capturing()
+            ):
                 # Lazily build the FP8 mix weights once (first eager forward)
                 # and route later decode-width calls through the FP8 kernel.
                 from sglang.srt.layers.hc_mix_triton import (

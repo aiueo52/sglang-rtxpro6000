@@ -69,11 +69,23 @@ class BatchedRepetitionPenalizer(_BatchedPenalizer):
         ).unsqueeze_(1)
 
     def _cumulate_output_tokens(self, output_ids: torch.Tensor):
-        self.cumulated_repetition_penalties.scatter_(
-            dim=1,
-            index=output_ids.unsqueeze(1),
-            src=self.repetition_penalties,
-        )
+        if output_ids.dim() == 1:
+            self.cumulated_repetition_penalties.scatter_(
+                dim=1,
+                index=output_ids.unsqueeze(1),
+                src=self.repetition_penalties,
+            )
+            return
+        for c in range(output_ids.shape[1]):
+            col = output_ids[:, c]
+            valid = (col >= 0).unsqueeze(1)
+            safe_c = col.clamp_min(0).unsqueeze(1)
+            existing = self.cumulated_repetition_penalties.gather(1, safe_c)
+            self.cumulated_repetition_penalties.scatter_(
+                dim=1,
+                index=safe_c,
+                src=torch.where(valid, self.repetition_penalties, existing),
+            )
 
     def _apply(self, logits: torch.Tensor) -> torch.Tensor:
         apply_scaling_penalties(logits, self.cumulated_repetition_penalties)
