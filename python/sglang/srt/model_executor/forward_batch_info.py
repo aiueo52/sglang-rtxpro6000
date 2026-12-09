@@ -480,6 +480,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
     # Pre-computed delimiter indices for multi-item scoring (CPU tensors, one per request)
     multi_item_delimiter_indices: Optional[List[torch.Tensor]] = None
+    sparse_ctx_boundaries: Optional[List[Optional[Tuple[int, ...]]]] = None
 
     # === Borrowed from ScheduleBatch: compound (carry their own device tensors) ===
     # Sampling info
@@ -914,6 +915,18 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             if ret.positions is None:
                 ret.positions = positions
             ret.extend_logprob_start_lens_cpu = extend_logprob_start_lens
+            if (
+                ret.forward_mode.is_extend_without_speculative()
+                and not ret.forward_mode.is_draft_extend_v2()
+                and batch.reqs
+                and any(
+                    getattr(r, "sparse_ctx_boundaries", None) is not None
+                    for r in batch.reqs
+                )
+            ):
+                ret.sparse_ctx_boundaries = [
+                    getattr(r, "sparse_ctx_boundaries", None) for r in batch.reqs
+                ]
 
         if model_runner.ngram_embedding_manager.enabled:
             ret._init_ngram_embedding_info(batch, device)

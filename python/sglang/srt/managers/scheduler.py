@@ -708,6 +708,16 @@ class Scheduler(
         # Init the grammar backend for constrained generation
         self.init_grammar_manager()
 
+        # Opt-in SparseCtx classical-IR pre-prefill filter (default OFF; 0% overhead when disabled)
+        self._sparse_ctx = None
+        if os.environ.get("SGLANG_SPARSE_CTX_ENABLE", "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        ):
+            self._init_sparse_ctx()
+
         self.maybe_init_scripted_scheduler_hook()
 
         self.init_request_receiver()
@@ -733,6 +743,58 @@ class Scheduler(
 
     def init_startup_timing_begin(self) -> None:
         self.scheduler_startup_begin = time.perf_counter()
+
+    def _init_sparse_ctx(self) -> None:
+        """Initialize opt-in SparseCtx classical-IR pre-prefill span selector."""
+        from pathlib import Path
+
+        from sglang.srt.managers.sparse_ctx import (
+            SparseCtxEngine,
+            sparse_ctx_config_from_env,
+        )
+
+        cfg = sparse_ctx_config_from_env()
+        if not cfg.enable:
+            return
+
+        tok_json = None
+        for base in (
+            getattr(self.server_args, "tokenizer_path", None),
+            getattr(self.server_args, "model_path", None),
+        ):
+            if not base:
+                continue
+            cand = Path(str(base)) / "tokenizer.json"
+            if cand.is_file():
+                tok_json = cand
+                break
+
+        model_obj = getattr(
+            getattr(self.tp_worker, "model_runner", None), "model", None
+        )
+        self._sparse_ctx = SparseCtxEngine.from_model(
+            cfg,
+            tokenizer=self.tokenizer,
+            tokenizer_json_path=tok_json,
+            model=model_obj,
+            vocab_size=int(self.model_config.vocab_size),
+        )
+        logger.info(
+            "[sparse_ctx] Enabled: mode=%s budget=%d auto=(%d/%d/%d) min_tokens=%d "
+            "sink=%d tail=%d win=%d hops=%d ple_hygiene=%s embed_dim=%d",
+            cfg.mode,
+            cfg.budget,
+            cfg.min_budget,
+            cfg.mid_budget,
+            cfg.max_budget,
+            cfg.min_tokens,
+            cfg.sink_tokens,
+            cfg.tail_tokens,
+            cfg.window_tokens,
+            cfg.max_hops,
+            cfg.ple_hygiene,
+            cfg.embed_dim if self._sparse_ctx.embed_index is not None else 0,
+        )
 
     def init_startup_timing_summary(self) -> None:
         self.startup_time = build_scheduler_startup_time(
@@ -2645,6 +2707,26 @@ class Scheduler(
                 # Use default bootstrap port
                 recv_req.bootstrap_port = get_disagg().disaggregation_bootstrap_port
 
+            sparse_ctx_boundaries = None
+            if (
+                self._sparse_ctx is not None
+                and recv_req.input_embeds is None
+                and recv_req.mm_inputs is None
+                and getattr(recv_req.sampling_params, "max_new_tokens", 1) != 0
+                and not (
+                    recv_req.return_logprob
+                    and recv_req.logprob_start_len != -1
+                    and recv_req.logprob_start_len < len(recv_req.input_ids)
+                )
+            ):
+                sc_res = self._sparse_ctx.maybe_filter_request(
+                    recv_req.input_ids, recv_req.sampling_params
+                )
+                if sc_res is not None and sc_res.compacted:
+                    recv_req.input_ids = sc_res.input_ids
+                    if sc_res.ple_hygiene and sc_res.span_boundaries:
+                        sparse_ctx_boundaries = sc_res.span_boundaries
+
             req = Req(
                 recv_req.rid,
                 recv_req.input_text,
@@ -2693,6 +2775,8 @@ class Scheduler(
                 multi_item_delimiter_indices=recv_req.multi_item_delimiter_indices,
             )
             req.tokenizer = self.tokenizer
+            if sparse_ctx_boundaries is not None:
+                req.sparse_ctx_boundaries = sparse_ctx_boundaries
 
             if radix_native_session:
                 req.session_generation = self.tree_cache.ensure_session_generation(

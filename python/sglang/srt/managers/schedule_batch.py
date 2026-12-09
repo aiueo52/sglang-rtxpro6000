@@ -899,6 +899,7 @@ class Req(ReqDllmMixin):
         self.input_embeds = input_embeds
         self.positional_embed_overrides = positional_embed_overrides
         self.multi_item_delimiter_indices = multi_item_delimiter_indices
+        self.sparse_ctx_boundaries: Optional[Tuple[int, ...]] = None
 
         # For req-level memory management
         self.kv_committed_len = 0

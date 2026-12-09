@@ -433,6 +433,9 @@ class _PLEBatch(msgspec.Struct, frozen=True):
     lumotree_ws: Optional[Any] = None
     tree_ngram_windows: Optional[torch.Tensor] = None
     tree_ngram_inter: Optional[torch.Tensor] = None
+    # Hyperburst v6 SparseCtx: per-request span discontinuity boundaries (EXTEND only; None when off).
+    sparse_ctx_boundaries: Optional[Tuple[Optional[Tuple[int, ...]], ...]] = None
+    sparse_ctx_prefix_lens: Optional[Tuple[int, ...]] = None
 
 
 def _prepare_ple_batch(
@@ -624,6 +627,25 @@ def _prepare_ple_batch(
             )
             tree_ngram_inter = tree_ngram_windows[:, 1:].unsqueeze(0).contiguous()
 
+    sc_boundaries = None
+    sc_prefix_lens = None
+    if (
+        not mode.is_decode()
+        and not mode.is_target_verify()
+        and getattr(forward_batch, "sparse_ctx_boundaries", None) is not None
+    ):
+        sc_boundaries = tuple(forward_batch.sparse_ctx_boundaries[:sequence_count])
+        if forward_batch.extend_prefix_lens_cpu is not None:
+            sc_prefix_lens = tuple(
+                int(x) for x in forward_batch.extend_prefix_lens_cpu[:sequence_count]
+            )
+        elif forward_batch.extend_prefix_lens is not None:
+            sc_prefix_lens = tuple(
+                int(x) for x in forward_batch.extend_prefix_lens[:sequence_count].tolist()
+            )
+        else:
+            sc_prefix_lens = (0,) * sequence_count
+
     return _PLEBatch(
         mode=mode,
         use_decode_fast_path=use_decode_fast_path,
@@ -641,6 +663,8 @@ def _prepare_ple_batch(
         lumotree_ws=lumotree_ws,
         tree_ngram_windows=tree_ngram_windows,
         tree_ngram_inter=tree_ngram_inter,
+        sparse_ctx_boundaries=sc_boundaries,
+        sparse_ctx_prefix_lens=sc_prefix_lens,
     )
 
 
@@ -713,15 +737,41 @@ def _commit_ple_batch(batch: Optional[_PLEBatch], forward_batch: ForwardBatch) -
     next_context = context.gather(
         1, batch.lengths.unsqueeze(1) + context_cols.unsqueeze(0)
     )
+    if batch.sparse_ctx_boundaries is not None:
+        from sglang.srt.managers.sparse_ctx import apply_ple_ngram_commit_mask
+
+        prefix_lens = batch.sparse_ctx_prefix_lens or (0,) * batch.lengths.shape[0]
+        end_positions = [
+            int(p) + int(l) for p, l in zip(prefix_lens, batch.lengths.tolist())
+        ]
+        next_context = apply_ple_ngram_commit_mask(
+            next_context,
+            end_positions,
+            batch.sparse_ctx_boundaries,
+            int(batch.ngram_eos_token_id),
+        )
     pool.set_ngram_context(batch.state_indices, next_context)
 
     track = _ple_track_targets(forward_batch, batch)
     if track is not None:
         track_indices, track_offsets = track
-        pool.set_ngram_context(
-            track_indices,
-            context.gather(1, track_offsets.unsqueeze(1) + context_cols.unsqueeze(0)),
+        track_ctx = context.gather(
+            1, track_offsets.unsqueeze(1) + context_cols.unsqueeze(0)
         )
+        if batch.sparse_ctx_boundaries is not None:
+            from sglang.srt.managers.sparse_ctx import apply_ple_ngram_commit_mask
+
+            prefix_lens = batch.sparse_ctx_prefix_lens or (0,) * batch.lengths.shape[0]
+            track_end_pos = [
+                int(p) + int(o) for p, o in zip(prefix_lens, track_offsets.tolist())
+            ]
+            track_ctx = apply_ple_ngram_commit_mask(
+                track_ctx,
+                track_end_pos,
+                batch.sparse_ctx_boundaries,
+                int(batch.ngram_eos_token_id),
+            )
+        pool.set_ngram_context(track_indices, track_ctx)
 
 
 def _ple_track_targets(
@@ -1116,6 +1166,17 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                     batch.req_indices, batch.token_offsets
                 ]
             contexts = contexts.to(torch.long)
+            if batch.sparse_ctx_boundaries is not None:
+                from sglang.srt.managers.sparse_ctx import apply_ple_ngram_boundary_mask
+
+                contexts = apply_ple_ngram_boundary_mask(
+                    contexts,
+                    batch.req_indices,
+                    batch.token_offsets,
+                    batch.sparse_ctx_prefix_lens or (),
+                    batch.sparse_ctx_boundaries,
+                    int(batch.ngram_eos_token_id),
+                )
             pool.ple_window_cache = (batch, contexts, None)
         return self._hash_contexts(
             contexts,
@@ -1654,15 +1715,52 @@ class Qwen4ExpPLELayer(nn.Module):
                 )
 
             next_state = _gather_at(batch.lengths)
+            if batch.sparse_ctx_boundaries is not None:
+                from sglang.srt.managers.sparse_ctx import (
+                    apply_ple_short_conv_boundary_reset,
+                )
+
+                conv_output, next_state = apply_ple_short_conv_boundary_reset(
+                    conv_output,
+                    conv_input,
+                    self.conv1d.weight,
+                    batch.lengths,
+                    batch.sparse_ctx_prefix_lens or (),
+                    batch.sparse_ctx_boundaries,
+                    dilation=self.short_conv_dilation,
+                    next_state=next_state,
+                )
             conv_state[batch.state_indices] = next_state.to(dtype=conv_state.dtype)
 
             # Same boundary mamba uses, into the slot the radix tree reads.
             track = _ple_track_targets(forward_batch, batch)
             if track is not None:
                 track_indices, track_offsets = track
-                conv_state[track_indices] = _gather_at(track_offsets).to(
-                    dtype=conv_state.dtype
-                )
+                track_state = _gather_at(track_offsets)
+                if batch.sparse_ctx_boundaries is not None:
+                    from sglang.srt.managers.sparse_ctx import (
+                        _segment_ids_for_positions,
+                    )
+
+                    prefix_lens = batch.sparse_ctx_prefix_lens or (0,) * batch.lengths.shape[0]
+                    for r_idx, b_list in enumerate(batch.sparse_ctx_boundaries):
+                        if not b_list or r_idx >= track_state.shape[0]:
+                            continue
+                        t_off = int(track_offsets[r_idx].item())
+                        if t_off <= 0:
+                            continue
+                        end_p = int(prefix_lens[r_idx]) + t_off
+                        t_pos = torch.arange(
+                            end_p - self.short_conv_state_len,
+                            end_p,
+                            device=track_state.device,
+                            dtype=torch.long,
+                        )
+                        t_seg = _segment_ids_for_positions(t_pos, b_list)
+                        bad = t_seg != t_seg[-1]
+                        if bool(bad.any()):
+                            track_state[r_idx, :, bad] = 0
+                conv_state[track_indices] = track_state.to(dtype=conv_state.dtype)
 
         if rnd_full:
             # PLE full-row verify: the row-major walk of (rows, row_width) is a reshape.

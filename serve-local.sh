@@ -93,6 +93,9 @@ _NONSECRET_ENV_KEYS = frozenset({
     "SGLANG_THINK_GUARD_DRY_LONG_BYPASS",
     "SGLANG_PREFILL_EARLY_FIRST_TOKEN",
     "SGLANG_PREFILL_FIRST_TOKEN_FLUSH",
+    "SGLANG_SPARSE_CTX_MIN_TOKENS",
+    "SGLANG_SPARSE_CTX_SINK_TOKENS",
+    "SGLANG_SPARSE_CTX_TAIL_TOKENS",
 })
 env = {key: "<redacted>" if (sensitive.search(key) and key not in _NONSECRET_ENV_KEYS) else value
        for key, value in os.environ.items()
