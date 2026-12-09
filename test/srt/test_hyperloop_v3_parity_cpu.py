@@ -551,42 +551,40 @@ def test_v5_serve_fast_and_loop_guards():
             "SGLANG_LOOPED_CKPT": str(CKPT_S2) if CKPT_S2 else "/tmp/dummy-adapter.safetensors",
         }
     )
-    out_off = json.loads(
+    out_def = json.loads(
         subprocess.check_output(
             ["bash", str(REPO / "serve-fast.sh"), "wa", "--print"],
             env=base_env,
             text=True,
         )
     )["env"]
-    assert out_off.get("SGLANG_SM120_SHARED_EXPERT_CUDA") == "0", out_off
-    assert out_off.get("SGLANG_SM120_SE_LOWBIT") == "", out_off
-    assert out_off.get("SGLANG_SM120_MOE_V3") == "0", out_off
-    assert out_off.get("SGLANG_SM120_NVFP4_OUTPROJ_V4") == "1", out_off
-    assert out_off.get("SGLANG_SM120_GDN_QKVZ_BA_FUSED") == "1", out_off
-    assert out_off.get("SGLANG_THINK_GUARD") == "0", out_off
-    assert out_off.get("SGLANG_LOOPED_NUM_PASSES") == "2", out_off
+    assert out_def.get("SGLANG_SM120_SHARED_EXPERT_CUDA") == "0", out_def
+    assert out_def.get("SGLANG_SM120_SE_LOWBIT") == "", out_def
+    assert out_def.get("SGLANG_SM120_MOE_V3") == "0", out_def
+    assert out_def.get("SGLANG_SM120_NVFP4_OUTPROJ_V4") == "1", out_def
+    assert out_def.get("SGLANG_SM120_GDN_QKVZ_BA_FUSED") == "1", out_def
+    assert out_def.get("SGLANG_THINK_GUARD") == "1", out_def
+    assert out_def.get("SGLANG_THINK_GUARD_DRY") == "1", out_def
+    assert out_def.get("SGLANG_THINK_GUARD_DRY_SCOPE") == "all", out_def
+    assert out_def.get("SGLANG_THINK_GUARD_DRY_WINDOW") == "4096", out_def
+    assert out_def.get("SGLANG_THINK_GUARD_DRY_LONG_BYPASS") == "24", out_def
+    assert out_def.get("SGLANG_THINK_GUARD_DRY_SEED_PROMPT") == "0", out_def
+    assert out_def.get("SGLANG_THINK_GUARD_DRY_RESET_ON_THINK_END") == "1", out_def
+    assert out_def.get("SGLANG_LOOPED_NUM_PASSES") == "2", out_def
 
-    on_env = dict(base_env)
-    on_env.update(
-        {
-            "SGLANG_THINK_GUARD": "1",
-            "SGLANG_THINK_GUARD_DRY": "1",
-            "SGLANG_THINK_GUARD_DRY_SCOPE": "all",
-        }
-    )
-    out_on = json.loads(
+    off_env = dict(base_env)
+    off_env["SGLANG_THINK_GUARD"] = "0"
+    out_off = json.loads(
         subprocess.check_output(
             ["bash", str(REPO / "serve-fast.sh"), "wa", "--print"],
-            env=on_env,
+            env=off_env,
             text=True,
         )
     )["env"]
-    assert out_on.get("SGLANG_THINK_GUARD") == "1", out_on
-    assert out_on.get("SGLANG_THINK_GUARD_DRY") == "1", out_on
-    assert out_on.get("SGLANG_THINK_GUARD_DRY_SCOPE") == "all", out_on
-    assert out_on.get("SGLANG_SM120_SHARED_EXPERT_CUDA") == "0", out_on
-    assert out_on.get("SGLANG_SM120_SE_LOWBIT") == "", out_on
-    print("  [PASS] v5 hyperloop guards (SE CUDA=0, SE_LOWBIT='', MoE_V3=0, ThinkGuard opt-in) verified")
+    assert out_off.get("SGLANG_THINK_GUARD") == "0", out_off
+    assert out_off.get("SGLANG_SM120_SHARED_EXPERT_CUDA") == "0", out_off
+    assert out_off.get("SGLANG_SM120_SE_LOWBIT") == "", out_off
+    print("  [PASS] v6 hyperloop guards (SE CUDA=0, SE_LOWBIT='', MoE_V3=0, ThinkGuard DRY-4096 default & kill switch) verified")
 
 
 def main():

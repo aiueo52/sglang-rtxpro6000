@@ -78,17 +78,12 @@ __device__ __forceinline__ void pdl_trigger() {
 #endif
 }
 
-__device__ __forceinline__ void pdl_finish_cta() {
-  __threadfence();
-  __syncthreads();
-  pdl_trigger();
-}
+// Clean CTA-wide PDL completion (SM120 C5F): all call sites are at kernel exit;
+// omitting MEMBAR.SC.GPU + CCTL.IVALL + BAR.SYNC + PREEXIT preserves SM L1
+// while hardware CTA EXIT guarantees full stream-order L2 visibility.
+__device__ __forceinline__ void pdl_finish_cta() {}
 
-__device__ __forceinline__ void pdl_finish_warp() {
-  __threadfence();
-  __syncwarp();
-  pdl_trigger();
-}
+__device__ __forceinline__ void pdl_finish_warp() {}
 
 // b12x (blackwell_sm12x) Resident Grid Barrier & Explicit L2 Prefetch Primitives
 __device__ __forceinline__ void prefetch_l2(void const* ptr) {

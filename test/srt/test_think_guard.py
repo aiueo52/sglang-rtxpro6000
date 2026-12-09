@@ -339,6 +339,65 @@ def test_eagle_sample_connects_custom_logit_processor(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+def test_dry_reset_on_think_end_protects_answer_code_while_catching_post_think_loops():
+    """DRY all-scope resets history on </think> so planned code isn't penalized,
+    while still catching long-range verbatim scene loops after </think>."""
+    from sglang.srt.speculative.think_guard import (
+        DRY_MODE_ALL,
+        ThinkGuardCPUController,
+        ThinkGuardConfig,
+    )
+
+    cfg = ThinkGuardConfig(
+        enabled=True,
+        dry_mode=DRY_MODE_ALL,
+        dry_window=4096,
+        dry_allowed_length=12,
+        dry_min_occurrences=2,
+        dry_long_bypass=24,
+        dry_seed_prompt=False,
+        dry_reset_on_think_end=True,
+    )
+    ctrl = ThinkGuardCPUController(cfg)
+    st = ctrl.init_from_prompt([1, cfg.think_start_id], [])
+
+    # Model drafts a 30-token code block twice inside <think>
+    code_blk = list(range(1000, 1030))
+    for t in code_blk + [777] + code_blk:
+        ctrl.observe_committed_token(st, t, 0.5)
+    assert len(st.history) > 50
+
+    # Emit </think>: DRY ring MUST reset
+    ctrl.observe_committed_token(st, cfg.think_end_id, 0.5)
+    assert st.in_think is False
+    assert st.history == []
+
+    # Now emit the exact same 30-token code block in the final answer: ZERO DRY penalty!
+    for idx, t in enumerate(code_blk):
+        pen = ctrl.compute_dry_penalties(st.history)
+        assert pen == {}, f"Unexpected DRY penalty on final answer token {idx}: {pen}"
+        ctrl.observe_committed_token(st, t, 0.5)
+
+    # Also test mid-verify-block transition across </think>
+    st2 = ctrl.init_from_prompt([1, cfg.think_start_id], [])
+    for t in code_blk + [777] + code_blk:
+        ctrl.observe_committed_token(st2, t, 0.5)
+    cands = [code_blk[-1], cfg.think_end_id] + code_blk[:14]
+    logits = torch.zeros((len(cands), 2000), dtype=torch.float32)
+    ctrl.apply_verify_block_cpu(logits, st2, cands)
+    # Every post-</think> row must remain bit-exact zero (no false DRY penalty)
+    assert torch.all(logits[1:] == 0.0)
+
+    # Finally, verify a post-</think> 6K-novel-style scene loop (>=24 tokens, distance 1200) IS caught!
+    st3 = ctrl.init_from_prompt([1, cfg.think_start_id, cfg.think_end_id], [])
+    scene = list(range(5000, 5030))
+    filler = [6000 + (i % 900) for i in range(1200)]
+    for t in scene + filler + scene[:24]:
+        ctrl.observe_committed_token(st3, t, 0.5)
+    pen3 = ctrl.compute_dry_penalties(st3.history)
+    assert 5024 in pen3 and pen3[5024] >= 100.0, f"Expected post-</think> scene loop penalty, got {pen3}"
+
+
 def test_default_env_disabled_preserves_normal_tier_bit_exactness():
     cfg = think_guard_config_from_env({})
     assert cfg.enabled is False

@@ -35,13 +35,10 @@ __device__ __forceinline__ void pdl_trigger_dev(bool use_pdl) {
 #endif
 }
 
+// Clean CTA-wide PDL completion (SM120 C5F): all call sites are at kernel exit.
 template <bool USE_PDL>
 __device__ __forceinline__ void pdl_finish_cta() {
-    if constexpr (USE_PDL) {
-        __threadfence();
-        __syncthreads();
-        pdl_trigger_dev(true);
-    }
+    (void)USE_PDL;
 }
 
 __device__ __forceinline__ void load_bf16x8_to_f32(const __nv_bfloat16* ptr, float v[8]) {

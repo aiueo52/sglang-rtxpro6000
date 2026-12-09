@@ -63,17 +63,10 @@ __device__ __forceinline__ void pdl_trigger() {
 #endif
 }
 
-__device__ __forceinline__ void pdl_finish_cta() {
-  __threadfence();
-  __syncthreads();
-  pdl_trigger();
-}
+// Clean CTA-wide PDL completion (SM120 C5F): all call sites are at kernel exit.
+__device__ __forceinline__ void pdl_finish_cta() {}
 
-__device__ __forceinline__ void pdl_finish_warp() {
-  __threadfence();
-  __syncwarp();
-  pdl_trigger();
-}
+__device__ __forceinline__ void pdl_finish_warp() {}
 
 // 2-instruction SM120 E2M1-ODD reconstruct: builds 8 hardware E2M1 nibbles from
 //   hi_aligned: (s, m1) at bits [3:2], [7:6], ..., [31:30]

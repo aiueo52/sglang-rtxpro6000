@@ -1637,6 +1637,7 @@ class HybridPLDEngine:
         self._hb_bench_disabled = not bool(enabled)
         if self._hb_bench_disabled:
             self.pool_to_slot.fill_(-1)
+            self.recommended_bs1_steps = None
 
     def _alloc_slot(self, rid: object, req_pool_idx: int) -> int:
         existing = self._rid_to_slot.get(rid)

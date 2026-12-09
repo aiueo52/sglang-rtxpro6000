@@ -970,7 +970,19 @@ async def hb_bench_logits(request: Request):
         lps = [float(row[0]) for row in top_rows]
         return {"token_ids": tids, "logprobs": lps}
 
-    items = await asyncio.gather(*(_one(j) for j in jobs))
+    # Default concurrency=1 eliminates batch-composition jitter under PRUNE_TAU>0 / L-OEA
+    # while keeping 1-shot HTTP overhead zero (~2.5s for 50 prompts).
+    concurrency = max(1, int(body.get("concurrency", 1)))
+    if concurrency == 1:
+        items = [await _one(j) for j in jobs]
+    else:
+        sem = asyncio.Semaphore(concurrency)
+
+        async def _bounded(job: GenerateReqInput):
+            async with sem:
+                return await _one(job)
+
+        items = await asyncio.gather(*(_bounded(j) for j in jobs))
     return ORJSONResponse(content={"count": len(items), "top_k": top_k, "items": items})
 
 

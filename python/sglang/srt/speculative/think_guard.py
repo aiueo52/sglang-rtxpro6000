@@ -331,6 +331,7 @@ class ThinkGuardConfig:
     dry_window: int = DRY_WINDOW
     dry_long_bypass: int = DRY_LONG_BYPASS
     dry_seed_prompt: bool = False
+    dry_reset_on_think_end: bool = True
     dry_breakers: Tuple[int, ...] = (198, 271)
     # Draft-side synchronization (default OFF so draft CUDA graph & hb_partials stay bit-exact)
     draft_mask_enabled: bool = False
@@ -400,6 +401,7 @@ def think_guard_config_from_env(
             max(1, int(env.get("SGLANG_THINK_GUARD_DRY_LONG_BYPASS", str(DRY_LONG_BYPASS)))),
         ),
         dry_seed_prompt=_flag(env, "SGLANG_THINK_GUARD_DRY_SEED_PROMPT", "0"),
+        dry_reset_on_think_end=_flag(env, "SGLANG_THINK_GUARD_DRY_RESET_ON_THINK_END", "1"),
         dry_breakers=(nl_id, double_nl_id),
         draft_mask_enabled=draft_mask,
         trace_enabled=_flag(env, "SGLANG_THINK_GUARD_TRACE", "0"),
@@ -442,6 +444,9 @@ def parse_req_think_guard_config(
             dry_min_occurrences=base_cfg.dry_min_occurrences,
             dry_break_newline=base_cfg.dry_break_newline,
             dry_window=base_cfg.dry_window,
+            dry_long_bypass=base_cfg.dry_long_bypass,
+            dry_seed_prompt=base_cfg.dry_seed_prompt,
+            dry_reset_on_think_end=base_cfg.dry_reset_on_think_end,
             dry_breakers=base_cfg.dry_breakers,
             draft_mask_enabled=base_cfg.draft_mask_enabled,
             trace_enabled=base_cfg.trace_enabled,
@@ -481,7 +486,15 @@ def parse_req_think_guard_config(
             1, int(raw.get("dry_min_occurrences", base_cfg.dry_min_occurrences))
         ),
         dry_break_newline=bool(raw.get("dry_break_newline", base_cfg.dry_break_newline)),
-        dry_window=DRY_WINDOW,
+        dry_window=base_cfg.dry_window,
+        dry_long_bypass=min(
+            DRY_MAX_EXT,
+            max(1, int(raw.get("dry_long_bypass", base_cfg.dry_long_bypass))),
+        ),
+        dry_seed_prompt=bool(raw.get("dry_seed_prompt", base_cfg.dry_seed_prompt)),
+        dry_reset_on_think_end=bool(
+            raw.get("dry_reset_on_think_end", base_cfg.dry_reset_on_think_end)
+        ),
         dry_breakers=(nl_id, dnl_id),
         draft_mask_enabled=base_cfg.draft_mask_enabled,
         trace_enabled=bool(raw.get("trace", base_cfg.trace_enabled)),
@@ -580,6 +593,8 @@ class ThinkGuardCPUController:
         if tid == self.cfg.think_end_id:
             st.in_think = False
             st.in_confidence_region = False
+            if self.cfg.dry_reset_on_think_end:
+                st.history.clear()
             return
 
         if st.in_think:
@@ -667,6 +682,8 @@ class ThinkGuardCPUController:
                     row_think_toks = 0
                 elif ctok == cfg.think_end_id:
                     row_in_think = False
+                    if cfg.dry_reset_on_think_end:
+                        row_hist.clear()
                 elif row_in_think:
                     row_think_toks += 1
 
@@ -744,6 +761,7 @@ def _ensure_kernels() -> None:
         think_end_id: tl.int32,
         DRY_WIN: tl.constexpr,
         RING_MASK: tl.constexpr,
+        DRY_RESET_ON_THINK_END: tl.constexpr,
     ):
         tok = tl.load(NextTokPtr).to(tl.int32)
         s64 = slot.to(tl.int64)
@@ -771,9 +789,12 @@ def _ensure_kernels() -> None:
         tl.store(PoolInConf + p64, in_conf)
 
         dlen = tl.load(DryLen + s64)
-        rpos = (dlen & RING_MASK).to(tl.int64)
-        tl.store(DryRing + s64 * DRY_WIN + rpos, tok)
-        tl.store(DryLen + s64, dlen + 1)
+        if (tok == think_end_id) & (DRY_RESET_ON_THINK_END != 0):
+            tl.store(DryLen + s64, 0)
+        else:
+            rpos = (dlen & RING_MASK).to(tl.int64)
+            tl.store(DryRing + s64 * DRY_WIN + rpos, tok)
+            tl.store(DryLen + s64, dlen + 1)
 
     @triton.jit
     def _load_seq_vec(
@@ -853,6 +874,7 @@ def _ensure_kernels() -> None:
         DRY_MAX_EXT_C: tl.constexpr,
         DRY_LONG_BYPASS_C: tl.constexpr,
         DRY_MAX_TGT_C: tl.constexpr,
+        DRY_RESET_ON_THINK_END: tl.constexpr,
     ):
         b = tl.program_id(0)
         j = tl.program_id(1)
@@ -872,6 +894,8 @@ def _ensure_kernels() -> None:
         in_conf = tl.load(SlotInConf + s64)
         cand_base = b.to(tl.int64) * W
         row_last_tok = tl.load(Candidates + cand_base).to(tl.int32)
+        saw_think_end = tl.full((), 0, tl.int32)
+        post_end_step = tl.full((), 0, tl.int32)
 
         # Advance per-row state across speculative prefix candidates[b, 1..j]
         for step in range(1, 32):
@@ -885,6 +909,8 @@ def _ensure_kernels() -> None:
                 elif ctok == think_end_id:
                     row_in_think = 0
                     in_conf = 0
+                    saw_think_end = tl.full((), 1, tl.int32)
+                    post_end_step = tl.full((), step, tl.int32)
                 elif row_in_think != 0:
                     row_think_toks = row_think_toks + 1
 
@@ -940,11 +966,17 @@ def _ensure_kernels() -> None:
         dry_min_occ = tl.maximum(tl.load(SlotDryMinOcc + s64), 1)
         win_n = tl.minimum(dry_len, DRY_WIN)
         total_n = win_n + j
-        if total_n < dry_allow + 1:
+        min_start = tl.where(
+            (DRY_RESET_ON_THINK_END != 0) & (saw_think_end != 0),
+            win_n + post_end_step,
+            0,
+        )
+        avail_n = total_n - min_start
+        if avail_n < dry_allow + 1:
             return
 
         ring_base = s64 * DRY_WIN
-        n_eff = tl.minimum(total_n, DRY_WIN)
+        n_eff = tl.minimum(avail_n, DRY_WIN)
         start = total_n - n_eff
         offs = tl.arange(0, DRY_WIN)
         pos_vec = start + offs
@@ -1168,6 +1200,7 @@ def _ensure_kernels() -> None:
         RING_MASK: tl.constexpr,
         NUM_SPLITS: tl.constexpr,
         TRACE_CAP: tl.constexpr,
+        DRY_RESET_ON_THINK_END: tl.constexpr,
     ):
         b = tl.program_id(0)
         pidx = tl.load(ReqPoolIndices + b).to(tl.int64)
@@ -1226,9 +1259,12 @@ def _ensure_kernels() -> None:
                         tok = tl.load(Predict + row_idx).to(tl.int32)
                         last_tok = tok
 
-                        rpos = (dlen & RING_MASK).to(tl.int64)
-                        tl.store(DryRing + ring_base + rpos, tok)
-                        dlen = dlen + 1
+                        if (tok == think_end_id) & (DRY_RESET_ON_THINK_END != 0):
+                            dlen = 0
+                        else:
+                            rpos = (dlen & RING_MASK).to(tl.int64)
+                            tl.store(DryRing + ring_base + rpos, tok)
+                            dlen = dlen + 1
 
                         if tok == think_start_id:
                             in_think = 1
@@ -1458,7 +1494,8 @@ class ThinkGuardGPUEngine:
         logger.info(
             "[hb-v5-think-guard] ThinkGuardGPUEngine active: env_enabled=%s slots=%d "
             "think=(%d,%d,nl=%d) cusum=(mu=%.3f,k=%.3f,h=%.2f,min=%d,budget=%d) "
-            "dry=(mode=%d,mult=%.2f,base=%.2f,allow=%d,min_occ=%d,break_nl=%s) refl=%d draft_mask=%s",
+            "dry=(mode=%d,win=%d,mult=%.2f,base=%.2f,allow=%d,min_occ=%d,long_bypass=%d,seed_prompt=%s,reset_te=%s,break_nl=%s) "
+            "refl=%d draft_mask=%s",
             self.cfg.enabled,
             self.max_slots,
             self.cfg.think_start_id,
@@ -1470,10 +1507,14 @@ class ThinkGuardGPUEngine:
             self.cfg.min_think_tokens,
             self.cfg.max_think_budget,
             self.cfg.dry_mode,
+            self.dry_window,
             self.cfg.dry_multiplier,
             self.cfg.dry_base,
             self.cfg.dry_allowed_length,
             self.cfg.dry_min_occurrences,
+            self.cfg.dry_long_bypass,
+            self.cfg.dry_seed_prompt,
+            self.cfg.dry_reset_on_think_end,
             self.cfg.dry_break_newline,
             self.num_refl,
             self.draft_mask_enabled,
@@ -1712,6 +1753,7 @@ class ThinkGuardGPUEngine:
                         self.cfg.think_end_id,
                         DRY_WIN=self.dry_window,
                         RING_MASK=self.dry_ring_mask,
+                        DRY_RESET_ON_THINK_END=1 if self.cfg.dry_reset_on_think_end else 0,
                         num_warps=1,
                     )
 
@@ -1783,6 +1825,7 @@ class ThinkGuardGPUEngine:
             DRY_MAX_EXT_C=DRY_MAX_EXT,
             DRY_LONG_BYPASS_C=self.cfg.dry_long_bypass,
             DRY_MAX_TGT_C=DRY_MAX_TARGETS,
+            DRY_RESET_ON_THINK_END=1 if self.cfg.dry_reset_on_think_end else 0,
             num_warps=4,
         )
 
@@ -1869,6 +1912,7 @@ class ThinkGuardGPUEngine:
             RING_MASK=self.dry_ring_mask,
             NUM_SPLITS=ENTROPY_NUM_SPLITS,
             TRACE_CAP=self._trace_cap,
+            DRY_RESET_ON_THINK_END=1 if self.cfg.dry_reset_on_think_end else 0,
             num_warps=1,
         )
 

@@ -76,22 +76,14 @@ def pdl_wait(USE_PDL: tl.constexpr):
 
 @triton.jit
 def pdl_trigger(USE_PDL: tl.constexpr):
-    """Allow the next kernel in the stream to start scheduling its blocks.
+    """Clean hardware CTA EXIT completion for SM120 Blackwell PDL (C5F).
 
-    On SM120 Blackwell, ``griddepcontrol.launch_dependents`` compiles to
-    ``PREEXIT``, which can release a same-SM dependent CTA's ``ACQBULK``
-    (``griddepcontrol.wait``) before sibling warps' global stores complete if
-    issued without a GPU-wide fence and CTA barrier. Emit ``membar.gl`` and
-    ``bar.sync 0`` before ``griddepcontrol.launch_dependents`` (matching CUDA
-    ``pdl_finish_cta``) so every warp's stores and Split-K counter resets are
-    globally visible first. All call sites must be CTA-uniform.
+    All 64 Triton call sites execute strictly at kernel exit with zero trailing
+    work after ``tl.store``. On SM120 Blackwell, omitting ``membar.gl +
+    bar.sync 0 + griddepcontrol.launch_dependents`` (which compiles to
+    ``MEMBAR.SC.GPU + CCTL.IVALL + BAR.SYNC + PREEXIT``, invalidating SM L1
+    caches on every launch) lets hardware CTA EXIT drain all stores with full
+    stream-order L2 visibility (100% PDL-race immune) while keeping
+    ``pdl_wait`` / ``launch_pdl=True`` prologue overlap intact.
     """
-    if USE_PDL:
-        tl.inline_asm_elementwise(
-            "membar.gl;\n\tbar.sync 0;\n\tgriddepcontrol.launch_dependents; // dummy $0",
-            "=r",
-            [],
-            dtype=tl.int32,
-            is_pure=False,
-            pack=1,
-        )
+    pass

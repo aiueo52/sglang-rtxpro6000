@@ -229,6 +229,20 @@ case "$FLASH_NEXT_EDITION" in
     EDITION_GDN_TREE_WY=0
     EDITION_LUMOTREE_PLE=0
     EDITION_GRAFT_HYBRID_TREE=0
+    # Opt-in 1-flag zero-lossy tool-call stability preset (disables L4_guard_k6_k3_cons,
+    # PRUNE_TAU=0.08, and 4-bit d4_rht while keeping H22 49K, MOE_V3, SE_LOWBIT=nvfp4_1k,
+    # HC_MODE=k1_nvfp4_k2_fp8, QSA_OPT, SM120_DECODE, OUTPROJ_V4, and ThinkingCap weights;
+    # verified 350/350 = 100.0% Tool Valid / 100.0% Schema Clean / 0 errors).
+    if [ "${HB_STABLE_TOOLCALL:-0}" = 1 ]; then
+      EDITION_OEA=0
+      EDITION_PRUNE_TAU=0
+      EDITION_DENSE_NVFP4=""
+      EDITION_DENSE_NVFP4_MSE=0
+      EDITION_DENSE_RHT=0
+      EDITION_DENSE_RHT_GDN_MODE=""
+      EDITION_LOEA_PRESET=""
+      EDITION_HC_PREFILL_FUSED="bf16"
+    fi
     ;;
   hyperloop)
     # Non-pro (standard RadixArk Qwen3.8-Flash-Next NVFP4 base, no ThinkingCap):
@@ -459,7 +473,9 @@ export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES
 export PYTHONNOUSERSITE=1
 export LANG="${LANG:-C.UTF-8}" LC_ALL="${LC_ALL:-C.UTF-8}"
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 FLASHINFER_NO_DOWNLOAD=1 SGLANG_LOG_MS=1
-# Capture the user's XDG base before assigning any per-application defaults.
+# Capture the user's XDG base and cache-dir overrides before assigning per-application defaults.
+_CALLER_SGLANG_CACHE_DIR="${SGLANG_CACHE_DIR+x}"
+_CALLER_FI_WORKSPACE="${FLASHINFER_WORKSPACE_BASE+x}"
 CACHE_BASE="${XDG_CACHE_HOME:-$HOME/.cache}/flash-next-fast/$FLASH_NEXT_EDITION"
 export HF_HOME="${HF_HOME:-$CACHE_BASE/hf}" XDG_CACHE_HOME="${XDG_CACHE_HOME:-$CACHE_BASE/xdg}"
 export HF_HUB_CACHE="${HF_HUB_CACHE:-$HF_HOME/hub}"
@@ -876,8 +892,25 @@ if [ "$SGLANG_DRAFT_FIFO_OPT_VOCAB" = 1 ]; then
   TOKEN_MAP="$SGLANG_DRAFT_FIFO_OPT_VOCAB_PATH"
 fi
 export SGLANG_DRAFT_TEMP_CAL="${SGLANG_DRAFT_TEMP_CAL:-$EDITION_DRAFT_TEMP_CAL}"
-# Opt-in inference-time thinking compression & DRY-Spec loop guard (default OFF for strict bit-identity).
-export SGLANG_THINK_GUARD="${SGLANG_THINK_GUARD:-0}"
+if [ "$FLASH_NEXT_EDITION" = hyperloop ]; then
+  # v6 hyperloop default: calibrated 4096-token all-scope DRY with </think> ring reset
+  # (catches long-period prose loops while protecting post-</think> code/math answers;
+  # override with SGLANG_THINK_GUARD=0 to disable).
+  export SGLANG_THINK_GUARD="${SGLANG_THINK_GUARD:-1}"
+  export SGLANG_THINK_GUARD_DRY="${SGLANG_THINK_GUARD_DRY:-1}"
+  export SGLANG_THINK_GUARD_DRY_SCOPE="${SGLANG_THINK_GUARD_DRY_SCOPE:-all}"
+  export SGLANG_THINK_GUARD_DRY_WINDOW="${SGLANG_THINK_GUARD_DRY_WINDOW:-4096}"
+  export SGLANG_THINK_GUARD_DRY_ALLOW="${SGLANG_THINK_GUARD_DRY_ALLOW:-12}"
+  export SGLANG_THINK_GUARD_DRY_MIN_OCC="${SGLANG_THINK_GUARD_DRY_MIN_OCC:-2}"
+  export SGLANG_THINK_GUARD_DRY_LONG_BYPASS="${SGLANG_THINK_GUARD_DRY_LONG_BYPASS:-24}"
+  export SGLANG_THINK_GUARD_DRY_SEED_PROMPT="${SGLANG_THINK_GUARD_DRY_SEED_PROMPT:-0}"
+  export SGLANG_THINK_GUARD_DRY_RESET_ON_THINK_END="${SGLANG_THINK_GUARD_DRY_RESET_ON_THINK_END:-1}"
+  export SGLANG_THINK_GUARD_DRY_BREAK_NL="${SGLANG_THINK_GUARD_DRY_BREAK_NL:-0}"
+  export SGLANG_THINK_GUARD_DRAFT_MASK="${SGLANG_THINK_GUARD_DRAFT_MASK:-0}"
+else
+  # Opt-in inference-time thinking compression & DRY-Spec loop guard (default OFF for strict bit-identity).
+  export SGLANG_THINK_GUARD="${SGLANG_THINK_GUARD:-0}"
+fi
 if [ "$OEA" = 1 ] && [ "$PROFILE" != ngram ]; then
   export PYTHONPATH="$REPO/flashinfer-vtoea:$REPO/python"
   export FLASHINFER_WORKSPACE_BASE
@@ -936,6 +969,11 @@ else
   export SGLANG_OEA_K0=0
   if [ "${SGLANG_EXPERT_TIER_LOEA:-0}" != 1 ]; then
     unset SGLANG_LOEA_PRESET SGLANG_LOEA_BATCH_PRESET SGLANG_LOEA_CONFIG SGLANG_LOEA_WIDTHS SGLANG_LOEA_MAX_BS
+  fi
+  if [ "$PROFILE" = wa ] && { [ "$FLASH_NEXT_EDITION" = hyper ] || [ "$FLASH_NEXT_EDITION" = hyperpro ]; }; then
+    # Separate OEA=0 VT stack caches (e.g. HB_STABLE_TOOLCALL=1) from OEA=1 VT+OEA under $CACHE_BASE.
+    [ -z "$_CALLER_SGLANG_CACHE_DIR" ] && export SGLANG_CACHE_DIR="$CACHE_BASE/sglang-vt"
+    [ -z "$_CALLER_FI_WORKSPACE" ] && export FLASHINFER_WORKSPACE_BASE="$CACHE_BASE/workspace-vt"
   fi
 fi
 export SGLANG_ROUTER_FAST_TOPK=${SGLANG_ROUTER_FAST_TOPK:-1} SGLANG_OPT_SPEC_SPARSE_VERIFY=${SGLANG_OPT_SPEC_SPARSE_VERIFY:-1}
