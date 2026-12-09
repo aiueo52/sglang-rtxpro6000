@@ -4765,6 +4765,7 @@ class Scheduler(
                 "speculative_accept_threshold_acc",
                 "dspark_force_budget_frac",
                 "dspark_clear_info_records",
+                "hb_bench_toggle",
             ]
         )
 
@@ -4830,6 +4831,13 @@ class Scheduler(
                 )
             if remaining.pop("dspark_clear_info_records", None):
                 self.draft_worker.clear_info_records()
+            hb_toggle = remaining.pop("hb_bench_toggle", None)
+            if hb_toggle is not None:
+                from sglang.srt.speculative.hb_bench_hooks import apply_runtime_toggle
+
+                ok_hb, _hb_state = apply_runtime_toggle(self, hb_toggle)
+                if not ok_hb:
+                    if_success = False
             if remaining:
                 get_context().override(source="update_server_args", **remaining)
             logger.info(f"Config updated via context override: {remaining}")

@@ -846,6 +846,15 @@ def eagle_sample(
     if sampling_info.is_all_greedy or _is_cpu or _is_npu or _is_hip or _is_xpu:
         target_predict = torch.argmax(next_token_logits, dim=-1)
         target_predict = target_predict.reshape(bs, verify_input.draft_token_num)
+        from sglang.srt.speculative.hb_bench_hooks import (
+            apply_forced_verify_targets,
+            hb_bench_hooks_enabled,
+        )
+
+        if hb_bench_hooks_enabled():
+            target_predict = apply_forced_verify_targets(
+                target_predict, batch, verify_input
+            )
         predict, accept_index, num_correct_drafts = verify_tree_greedy_func(
             predicts=predict,  # mutable
             accept_index=accept_index,  # mutable

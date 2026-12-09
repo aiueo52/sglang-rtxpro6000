@@ -1632,6 +1632,12 @@ class HybridPLDEngine:
         self._pending_tmpl_uploads.clear()
         self.recommended_bs1_steps = None
 
+    def set_hb_bench_enabled(self, enabled: bool) -> None:
+        """CUDA-graph-safe opt-in runtime toggle for hb-bench-v2."""
+        self._hb_bench_disabled = not bool(enabled)
+        if self._hb_bench_disabled:
+            self.pool_to_slot.fill_(-1)
+
     def _alloc_slot(self, rid: object, req_pool_idx: int) -> int:
         existing = self._rid_to_slot.get(rid)
         if existing is not None:
@@ -1674,7 +1680,7 @@ class HybridPLDEngine:
         import torch
         import triton
 
-        if batch.forward_mode.is_idle():
+        if batch.forward_mode.is_idle() or getattr(self, "_hb_bench_disabled", False):
             return
 
         chunked_req = getattr(batch, "chunked_req", None)

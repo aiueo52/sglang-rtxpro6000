@@ -1,3 +1,4 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
 # Copyright 2023-2024 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -2059,8 +2060,8 @@ class GetInternalStateReqOutput(BaseReq, kw_only=True):
 
 
 class SetInternalStateReq(BaseReq, kw_only=True):
-    # Only numeric scheduler knobs are accepted (see Scheduler.set_internal_state).
-    server_args: Dict[str, Union[int, float]]
+    # Numeric scheduler knobs + opt-in hb-bench-v2 toggle payload (see Scheduler.set_internal_state).
+    server_args: Dict[str, Union[int, float, bool, str, None, Dict[str, Any]]]
 
 
 class SetInternalStateReqOutput(BaseReq, kw_only=True):

@@ -893,6 +893,87 @@ async def set_internal_state(
     return res
 
 
+@app.get("/v1/hb_bench/status")
+async def hb_bench_status():
+    from sglang.srt.speculative.hb_bench_hooks import get_hook_status
+
+    st = get_hook_status()
+    if not st["enabled"]:
+        return ORJSONResponse(status_code=404, content=st)
+    return ORJSONResponse(content=st)
+
+
+@app.post("/v1/hb_bench/toggle")
+@auth_level(AuthLevel.ADMIN_OPTIONAL)
+async def hb_bench_toggle(request: Request):
+    from sglang.srt.speculative.hb_bench_hooks import hb_bench_hooks_enabled
+
+    if not hb_bench_hooks_enabled():
+        return ORJSONResponse(
+            status_code=403,
+            content={"error": "SGLANG_HB_BENCH_V2_HOOKS is disabled (opt-in only)."},
+        )
+    body = await request.json()
+    flags = body.get("flags") if isinstance(body, dict) and isinstance(body.get("flags"), dict) else body
+    if not isinstance(flags, dict):
+        return ORJSONResponse(status_code=400, content={"error": "flags must be a JSON object."})
+    req_obj = SetInternalStateReq(server_args={"hb_bench_toggle": flags})
+    updated = await _global_state.tokenizer_manager.set_internal_state(req_obj)
+    return ORJSONResponse(content={"updated": bool(updated), "flags": flags})
+
+
+@app.post("/v1/hb_bench/logits")
+async def hb_bench_logits(request: Request):
+    from sglang.srt.speculative.hb_bench_hooks import hb_bench_hooks_enabled
+
+    if not hb_bench_hooks_enabled():
+        return ORJSONResponse(
+            status_code=403,
+            content={"error": "SGLANG_HB_BENCH_V2_HOOKS is disabled (opt-in only)."},
+        )
+    body = await request.json()
+    top_k = max(1, min(128, int(body.get("top_k", 32))))
+    texts = body.get("texts")
+    input_ids_list = body.get("input_ids_list")
+    if input_ids_list is not None:
+        jobs = [
+            GenerateReqInput(
+                input_ids=[int(x) for x in ids],
+                sampling_params={"temperature": 0.0, "max_new_tokens": 1},
+                return_logprob=True,
+                top_logprobs_num=top_k,
+                logprob_start_len=-1,
+                stream=False,
+            )
+            for ids in input_ids_list
+        ]
+    elif texts is not None:
+        jobs = [
+            GenerateReqInput(
+                text=str(t),
+                sampling_params={"temperature": 0.0, "max_new_tokens": 1},
+                return_logprob=True,
+                top_logprobs_num=top_k,
+                logprob_start_len=-1,
+                stream=False,
+            )
+            for t in texts
+        ]
+    else:
+        return ORJSONResponse(status_code=400, content={"error": "Provide texts or input_ids_list."})
+
+    async def _one(job: GenerateReqInput):
+        ret = await _global_state.tokenizer_manager.generate_request(job, request).__anext__()
+        meta = ret.get("meta_info") or {}
+        top_rows = (meta.get("output_top_logprobs") or [[]])[0] or []
+        tids = [int(row[1]) for row in top_rows]
+        lps = [float(row[0]) for row in top_rows]
+        return {"token_ids": tids, "logprobs": lps}
+
+    items = await asyncio.gather(*(_one(j) for j in jobs))
+    return ORJSONResponse(content={"count": len(items), "top_k": top_k, "items": items})
+
+
 # Do not import `dumper.py` to avoid dependency
 if os.environ.get("DUMPER_SERVER_PORT") == "reuse":
 

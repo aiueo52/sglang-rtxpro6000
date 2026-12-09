@@ -1,3 +1,4 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
 from __future__ import annotations
 
 import dataclasses
@@ -176,7 +177,13 @@ class SamplingBatchInfo:
             custom_params = [r.sampling_params.custom_params for r in reqs]
         else:
             merged_custom_logit_processor = None
-            custom_params = None
+            from sglang.srt.speculative.hb_bench_hooks import batch_has_forced_replay
+
+            custom_params = (
+                [r.sampling_params.custom_params for r in reqs]
+                if batch_has_forced_replay(reqs)
+                else None
+            )
 
         # Each penalizers will do nothing if they evaluate themselves as not required by looking at
         # the sampling_params of the requests (See {_is_required()} of each penalizers). So this

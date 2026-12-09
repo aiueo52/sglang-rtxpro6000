@@ -245,6 +245,13 @@ class Sampler(nn.Module):
             )
             logprob_result.write_output_to(logits_output)
 
+        if sampling_info.custom_params is not None:
+            from sglang.srt.speculative.hb_bench_hooks import apply_forced_prefill_tokens
+
+            batch_next_token_ids = apply_forced_prefill_tokens(
+                batch_next_token_ids, sampling_info
+            )
+
         self._sync_token_ids_across_tp(batch_next_token_ids, sampling_info)
 
         return batch_next_token_ids

@@ -300,6 +300,7 @@ if [ "$FLASH_NEXT_EDITION" = normal ] && [ "${FLASH_NEXT_NORMAL_ALLOW_DIRTY:-0}"
   export SGLANG_DENSE_NVFP4_PREFILL="off"
 fi
 export SGLANG_GDN_REPLAYSSM_V2="${SGLANG_GDN_REPLAYSSM_V2:-0}"
+export SGLANG_HB_BENCH_V2_HOOKS="${SGLANG_HB_BENCH_V2_HOOKS:-0}"
 TOKEN_MAP="${TOKEN_MAP:-$EDITION_TOKEN_MAP}"
 # Use the 32768-row public map for the recurrent head when configured and present.
 if [ "${FLASH_NEXT_RECUR_HEAD+x}" != x ]; then
