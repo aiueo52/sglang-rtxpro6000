@@ -67,6 +67,8 @@ class TestArgvRedaction(unittest.TestCase):
                 "PYTHON": sys.executable,
                 "FLASH_NEXT_ADMIN_API_KEY": admin_api_key,
                 "SGLANG_TEST_TOKEN": "test-env-secret",
+                "MAX_TOTAL_TOKENS": "278528",
+                "SGLANG_THINK_GUARD_DRY_LONG_BYPASS": "24",
             }
             result = subprocess.run(
                 ["bash", str(LAUNCHER), "--print", *args],
@@ -84,6 +86,8 @@ class TestArgvRedaction(unittest.TestCase):
         self.assertFalse(any(arg.startswith("--admin-api-key") for arg in launcher_args))
         self.assertEqual(printed["env"]["FLASH_NEXT_ADMIN_API_KEY"], "<redacted>")
         self.assertEqual(printed["env"]["SGLANG_TEST_TOKEN"], "<redacted>")
+        self.assertEqual(printed["env"]["MAX_TOTAL_TOKENS"], "278528")
+        self.assertEqual(printed["env"]["SGLANG_THINK_GUARD_DRY_LONG_BYPASS"], "24")
         self.assertNotIn(admin_api_key, result.stdout + result.stderr)
         self.assertNotIn("test-env-secret", result.stdout + result.stderr)
         for arg, redacted in zip(args, expected):

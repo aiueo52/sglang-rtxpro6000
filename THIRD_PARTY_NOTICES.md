@@ -14,19 +14,22 @@ and modification inventory.
 
 The SGLang source base is jpezzulli/sglang-rtxpro6000 at 16e5682 (2026-08-27) plus the flash-next-fast changes by aiueo52 and contributors. Public base: [16e5682](https://github.com/jpezzulli/sglang-rtxpro6000/tree/16e5682aad6e3335f38ec8d5711176278f12a086). Build instructions: [BUILD.md](https://github.com/jpezzulli/sglang-rtxpro6000/blob/16e5682aad6e3335f38ec8d5711176278f12a086/BUILD.md).
 
-Compared with the public base `16e5682`, `python/` has **66 modified, 40 added and 5 deleted files**, all under `python/sglang/`. The five licensing removals are listed below. `test/` has **3 modified, 35 added, and 1 removed file**. Counts include all file types, exclude generated Python caches, and compare symlinks by type and target. Of the **2,065 upstream test files**, 2,061 are unchanged, 3 modified and 1 removed, for **2,099 files under `test/`** in this release. The removed fake-worker fast-path test is recorded in `MODIFICATIONS.md`; its removal is not a licensing removal.
+Compared with the public base `16e5682`, `python/` has **166 modified, 99 added and 5 deleted files**, all under `python/sglang/`. The five licensing removals are listed below. `test/` has **5 modified, 52 added, and 1 removed file**. Counts include all file types, exclude generated Python caches, and compare symlinks by type and target. Of the **2,065 upstream test files**, 2,059 are unchanged, 5 modified and 1 removed, for **2,116 files under `test/`** in this release. The removed fake-worker fast-path test is recorded in `MODIFICATIONS.md`; its removal is not a licensing removal.
 
 As recorded in the companion repository's `NOTICE`, the base fork's Flash-Next model code (QSA, hyper-connections, PLE, native MTP and memory pool) adapts the unmerged SGLang [PR #36497](https://github.com/sgl-project/sglang/pull/36497), by Qiaolin-Yu with co-authors ch-wan, ispobock, JustinTong0323, samuellees, YAMY1234, yhyang201, yizhang2077 and zijiexia. Its GDN MTP state adapts the unmerged [PR #30967 (RecoverSSM)](https://github.com/sgl-project/sglang/pull/30967). John Pezzulli contributed the SM120 integration, recovery graphs, HiCache/NIXL persistence and qualification; see the base fork's `CHANGES.md` and `PROVENANCE.md`. The base fork carries SGLang's Apache-2.0 `LICENSE` and has no `NOTICE` of its own.
 
 ## FlashInfer: shipped changes versus user-assembled dependencies
 
-This distribution does **not** include complete `flashinfer-vt/` or `flashinfer-vtoea/` trees. It contains only 15 locally modified/added source copies under `flashinfer-overlays/{vt,vtoea}/flashinfer/`, two byte-identical wheel license copies at `flashinfer-overlays/{vt,vtoea}/LICENSE`, and `flashinfer-overlays/MANIFEST.json`. Here `FI/` refers only to retained overlay sources in both variants, except the vt-only optional policy loader. No TR policy JSON is shipped; `fused_moe/tactic_rows_policy.py` is loader code, not a policy artifact. The wheel licenses include an upstream bundled-component list; retaining that list does not mean those components are shipped in this overlay archive.
+This distribution does **not** include complete `flashinfer-vt/` or `flashinfer-vtoea/` trees. It contains only 27 locally modified/added source copies under `flashinfer-overlays/{vt,vtoea}/flashinfer/` (12 in `vt`, 15 in `vtoea`), two byte-identical wheel license copies at `flashinfer-overlays/{vt,vtoea}/LICENSE`, and `flashinfer-overlays/MANIFEST.json`. Here `FI/` refers only to retained overlay sources in both variants (including the optional `fused_moe/tactic_rows_policy.py` loader; no TR policy JSON is shipped). The wheel licenses include an upstream bundled-component list; retaining that list does not mean those components are shipped in this overlay archive.
 
-These seven paths in each variant are modified from the public `flashinfer-python==0.6.17` wheel:
+These paths in each variant are modified from the public `flashinfer-python==0.6.17` wheel (plus `decode.py` and `prefill.py` modified in `vtoea` only):
 
+- `cute_dsl/__init__.py` (v6 lazy `__getattr__` re-exports to avoid eager CuTe-DSL submodule import overhead at start-up)
 - `data/csrc/fused_moe/cutlass_backend/flashinfer_cutlass_fused_moe_binding.cu`
 - `data/csrc/fused_moe/cutlass_backend/cutlass_fused_moe_kernels.cuh`
 - `data/csrc/nv_internal/tensorrt_llm/kernels/cutlass_kernels/include/moe_kernels.h`
+- `gdn_kernels/delta_rule_dsl/custom_compile_cache.py`
+- `gdn_kernels/gdn_decode_bf16_state.py`
 - `gdn_kernels/gdn_decode_bf16_wy_output_only.py`
 - `fused_moe/core.py`
 - `jit/fused_moe.py`
@@ -34,7 +37,9 @@ These seven paths in each variant are modified from the public `flashinfer-pytho
 
 ### Modified FlashInfer files (Apache-2.0 section 4(b))
 
-**aiueo52 and contributors changed the seven files above, in both variants, and added one file.** Each changed file keeps its original copyright and license header unchanged. The measured FlashInfer kernel/inference paths are unchanged; release maintenance updates notices/comments and the optional tactic-rows loader's approval label and error text. Tactic rows remain disabled and no policy is shipped. What we changed from the wheel:
+**aiueo52 and contributors changed the wheel files above and added helper modules (`fused_moe/tactic_rows_policy.py`, `gdn_kernels/gdn_aot_cache.py`, and `_pinned_workspace.py` in `vtoea`).** Each changed file keeps its original copyright and license header unchanged. Tactic rows remain disabled and no policy is shipped. What we changed from the wheel:
+
+- `cute_dsl/__init__.py`: defers eager CuTe-DSL kernel submodule imports behind module `__getattr__` (~125 ms start-up import savings). Identical in both variants.
 
 - `flashinfer_cutlass_fused_moe_binding.cu`: an optional per-request length input (`vt_lens`) for the CUTLASS fused-MoE entry point.
 - `cutlass_fused_moe_kernels.cuh` and `moe_kernels.h`: the MoE routing prologue fused into the grouped-GEMM setup, and a cheaper expert sort for small batches.
@@ -72,7 +77,7 @@ The **4,962 wheel-original package files per variant are not redistributed here*
 | TorchTune / xDiT-derived diffusion loading and distribution code | Apache-2.0 in the cited copied files | `M/runtime/loader/fsdp_load.py`; `M/runtime/distributed/parallel_state.py`. |
 | NVIDIA TensorRT Model Optimizer | Apache-2.0 in the copied file | `S/srt/layers/quantization/mxfp4_tensor.py`. |
 | NVIDIA Megatron-LM-derived distributed utilities | Apache-2.0 in the copied adaptation | `S/srt/distributed/utils.py`, with vLLM and Megatron source/author notices. |
-| LightSeek Foundation kernels and attention backend | MIT, full retained permission notices | `K/jit/csrc/moe/moe_finalize_fuse_shared.cu`; `K/ops/quantization/fp8_quantize.py`; `K/ops/quantization/nvfp4_gemm_swiglu_nvfp4_quant.py`; `S/srt/layers/attention/tokenspeed_mla_backend.py`. |
+| LightSeek Foundation kernels and attention backend | MIT, full retained permission notices | `K/jit/csrc/moe/moe_finalize_fuse_shared.cu`; `K/ops/quantization/fp8_quantize.py` (modified by aiueo52 and contributors in v6 to add Triton PDL barrier synchronization, retaining the full original LightSeek Foundation MIT notice); `K/ops/quantization/nvfp4_gemm_swiglu_nvfp4_quant.py`; `S/srt/layers/attention/tokenspeed_mla_backend.py`. |
 | Microsoft block-sparse attention utility | MIT statement | `K/aot/csrc/attention/vertical_slash_index.cu`. |
 | Kimi-VL / MoonViT model-code adaptation | Retained Apache-2.0 and MIT allocation statements and texts | `S/srt/models/kimi_vl.py`; `S/srt/models/kimi_vl_moonvit.py`. These files explicitly distinguish derived portions from other portions. |
 | DeepSeek-VL v2 processor | MIT, full retained permission notice | `S/srt/multimodal/processors/deepseek_vl_v2.py`. |
@@ -147,14 +152,15 @@ Model weights are not included. The normal stock checkpoint, hyperpro ThinkingCa
 
 The recurrent-depth adapter math and checkpoint layout in `S/srt/models/qwen4_exp_looped.py` are adapted from [jasontitus/loopedqwen](https://github.com/jasontitus/loopedqwen) (MIT License; `third_party_licenses/flash-next-fast/LICENSE.loopedqwen` retains `Copyright (c) 2026 Jason Titus`). The SGLang runtime implementation (`S/srt/models/qwen4_exp_looped.py`, `S/srt/models/qwen4_exp_looped_kernels.py`, and the real-packed RHT-256 + OCP MXFP4 KV kernels in `S/srt/layers/attention/qsa/packed_mxfp4.py`) is authored by aiueo52 and contributors under Apache-2.0.
 
-### Algorithmic & publication references for v4 / v5 original kernels (Apache-2.0)
+### Algorithmic & publication references for v4 / v5 / v6 original kernels (Apache-2.0)
 
-The v4 and v5 kernels and runtime controllers listed below are clean-room implementations authored by aiueo52 and contributors under Apache-2.0 (no third-party source code copied), implementing published algorithmic ideas:
+The v4, v5, and v6 kernels and runtime controllers listed below are clean-room implementations authored by aiueo52 and contributors under Apache-2.0 (no third-party source code copied), implementing published algorithmic ideas:
 
-- **ThinkGuard-CUSUM, NoWait, DRY-Spec, and ASC-Think** (`S/srt/speculative/think_guard.py`, `S/srt/speculative/asc_think.py`): two-phase CUSUM entropy change-point detection (`arXiv:2606.02020`), confidence-gated NoWait reflection suppression (`arXiv:2506.08343`), DRY-Spec suffix-extension loop breaking (`arXiv:2608.22761`), and ASC-Think activation steering (`arXiv:2507.04742`).
-- **CPU 4-bit N-gram PLE PTQ** (`S/srt/models/ple_q4.py`, `S/srt/models/csrc/ple_q4_cpu.cpp`): 16-level symmetric Gaussian N(0,1) Lloyd-Max quantization for Per-Layer Embeddings (`arXiv:2610.31646`, Chung & Du 2026).
-- **SM120 Hybrid Sub-4bit MoE & Blackwell PTX decode kernels** (`S/srt/layers/moe/csrc/sm120_sub4bit_moe.cu`, `S/srt/layers/moe/csrc/sm120_lowm_moe.cu`, `S/srt/layers/quantization/sm120_decode_kernels.cu`): Sinkhorn-Knopp column scaling (SINQ) + Super-Experts preservation with Blackwell hardware `cvt.rn.bf16x2.e2m1x2` / `OMMA.SF.16864` / `mxf8f6f4` PTX and resident grid-barrier patterns.
-- **Hybrid PLD & Schur-Doubling WY GDN** (`S/srt/speculative/hybrid_pld.py`, `S/srt/layers/attention/linear/kernels/gdn_wy_t32.py`): Prompt Lookup Decoding with streaming edit-aware cursor and parallel Schur-complement block doubling for `T=32` gated delta-rule verification/recovery.
+- **ThinkGuard-CUSUM, NoWait, DRY-Spec, and ASC-Think** (`S/srt/speculative/think_guard.py`, `S/srt/speculative/asc_think.py`): two-phase CUSUM entropy change-point detection (`arXiv:2606.02020`), confidence-gated NoWait reflection suppression (`arXiv:2506.08343`), DRY-Spec suffix-extension loop breaking (`arXiv:2608.22761`, extended to 4096-token O(1) rolling window with `dry_reset_on_think_end` ring reset in v6), and ASC-Think activation steering (`arXiv:2507.04742`).
+- **CPU 4-bit N-gram PLE PTQ** (`S/srt/models/ple_q4.py`, `S/srt/models/csrc/ple_q4_cpu.cpp`): 16-level symmetric Gaussian N(0,1) Lloyd-Max quantization for Per-Layer Embeddings (`arXiv:2610.31646`, Chung & Du 2026) with Zen 5 AVX-512 packing/gather.
+- **SM120 Hybrid Sub-4bit MoE & Blackwell PTX decode kernels** (`S/srt/layers/moe/csrc/sm120_sub4bit_moe.cu`, `S/srt/layers/moe/csrc/sm120_lowm_moe.cu`, `S/srt/layers/quantization/sm120_decode_kernels.cu`): Sinkhorn-Knopp column scaling (SINQ) + Super-Experts preservation with Blackwell hardware `cvt.rn.bf16x2.e2m1x2` / `cvt.rn.bf16x2.e4m3x2` / `OMMA.SF.16864` / `mxf8f6f4` PTX and zero-spill C5F clean hardware CTA EXIT patterns.
+- **Hybrid PLD v2, TreeWY, LumoTree & Graft** (`S/srt/speculative/{hybrid_pld.py,lumotree_ops.py,lumotree_triton.py,tree_rs.py}`, `S/srt/layers/attention/linear/kernels/{gdn_wy_t32.py,gdn_tree_wy_schur.py}`): Prompt Lookup Decoding with `ThinkTmpl` arithmetic/cyclic template extrapolation, parallel Schur-complement block doubling for `T=32` and tree-structured GDN verification/recovery, and SpecInfer / EAGLE-2 exact tree rejection sampling.
+- **SM120 ReplaySSM v2** (`S/srt/layers/attention/linear/csrc/sm120_replayssm_v2.cu`, `S/srt/layers/attention/linear/kernels/gdn_replayssm_v2.py`): FP8 E4M3 H0 read-copy + periodic K=8 split-FP32 (`BF16 hi + int16 lo`) checkpoint flush backend for high-concurrency GDN speculative verification.
 
 ### Public token-map data (CC BY-SA 4.0)
 
