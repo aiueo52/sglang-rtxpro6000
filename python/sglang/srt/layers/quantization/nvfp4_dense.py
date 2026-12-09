@@ -129,6 +129,27 @@ def read_bf16_rows(
         return torch.cat([sl[int(i) : int(i) + 1, :] for i in idx.tolist()], dim=0)
 
 
+def _torch_load_fast(path: str, device):
+    """Zero-copy mmap torch.load under SGLANG_FAST_FRONT=1 (kill switch: SGLANG_DENSE_CACHE_ZEROCOPY_MMAP=0)."""
+    use_mmap = (
+        os.environ.get("SGLANG_FAST_FRONT") == "1"
+        and os.environ.get("SGLANG_DENSE_CACHE_ZEROCOPY_MMAP", "1").strip().lower()
+        not in ("0", "false", "no", "off")
+    )
+    if use_mmap:
+        try:
+            blob = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+            if isinstance(blob, dict):
+                return {
+                    k: (v.to(device, non_blocking=True) if isinstance(v, torch.Tensor) else v)
+                    for k, v in blob.items()
+                }
+            return blob.to(device, non_blocking=True) if isinstance(blob, torch.Tensor) else blob
+        except Exception:
+            pass
+    return torch.load(path, map_location=device, weights_only=True)
+
+
 def build_or_load(
     model_dir: str,
     tensor_name: str,
@@ -148,7 +169,7 @@ def build_or_load(
     tag = label or tensor_name
     if os.path.exists(path):
         t0 = time.time()
-        blob = torch.load(path, map_location=device, weights_only=True)
+        blob = _torch_load_fast(path, device)
         logger.info(
             "NVFP4 %s: loaded packed weight from cache in %.2fs (%s)",
             tag, time.time() - t0, os.path.basename(path),
@@ -1083,7 +1104,7 @@ def build_or_load_h22_cold(
     path = os.path.join(H22_CACHE_DIR, f"h22_{mode}_{rht_dim}.{key}.pt")
     if os.path.exists(path):
         t0 = time.time()
-        blob = torch.load(path, map_location=device, weights_only=True)
+        blob = _torch_load_fast(path, device)
         logger.info(
             "H22 target lm_head (%s): loaded %d cold rows from cache in %.2fs (%s)",
             mode,
@@ -1524,7 +1545,7 @@ def dense_cache_key(
     return hashlib.sha256("|".join(parts).encode()).hexdigest()[:32]
 
 
-def _read_file_to_mmap(path: str) -> Tuple[mmap.mmap, int, bool]:
+def _read_file_to_mmap(path: str, *, allow_zerocopy: bool = True) -> Tuple[mmap.mmap, int, bool]:
     """Read `path` into one page-aligned anonymous mmap via buffered page-cache or 4-thread O_DIRECT."""
     from concurrent.futures import ThreadPoolExecutor
     from sglang.srt.model_loader.boot_fast_utils import should_use_page_cache_reads
@@ -1534,6 +1555,29 @@ def _read_file_to_mmap(path: str) -> Tuple[mmap.mmap, int, bool]:
         raise ValueError(f"dense cache file too small: {size}")
     aligned = (size + _DENSE_CACHE_ALIGN - 1) // _DENSE_CACHE_ALIGN * _DENSE_CACHE_ALIGN
     use_page_cache = should_use_page_cache_reads("SGLANG_DENSE_CACHE_PAGE_CACHE")
+    use_zerocopy = (
+        allow_zerocopy
+        and use_page_cache
+        and os.environ.get("SGLANG_FAST_FRONT") == "1"
+        and os.environ.get("SGLANG_DENSE_CACHE_ZEROCOPY_MMAP", "1").strip().lower()
+        not in ("0", "false", "no", "off")
+    )
+    if use_zerocopy:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            mm = mmap.mmap(
+                fd, size, flags=mmap.MAP_PRIVATE, prot=mmap.PROT_READ | mmap.PROT_WRITE
+            )
+            try:
+                mm.madvise(mmap.MADV_SEQUENTIAL)
+                if hasattr(mmap, "MADV_WILLNEED"):
+                    mm.madvise(mmap.MADV_WILLNEED)
+            except OSError:
+                pass
+            return mm, size, False
+        finally:
+            os.close(fd)
+
     direct = (
         not use_page_cache
         and hasattr(os, "O_DIRECT")

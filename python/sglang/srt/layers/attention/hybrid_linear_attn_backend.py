@@ -126,11 +126,19 @@ class MambaAttnBackendBase(AttentionBackend):
             forward_batch.mamba_track_indices = self._translate_mamba_indices(
                 forward_batch.mamba_track_indices
             )
-        # Resolve the tracked-row selection once per forward
-        has_mamba_track_mask = bool(
+        # Resolve the tracked-row selection once per forward (use CPU mirror to avoid GPU sync).
+        if (
             forward_batch.mamba_track_mask is not None
-            and forward_batch.mamba_track_mask.any()
-        )
+            and forward_batch.mamba_track_mask_cpu is not None
+            and len(forward_batch.mamba_track_mask_cpu)
+            == forward_batch.mamba_track_mask.shape[0]
+        ):
+            has_mamba_track_mask = any(forward_batch.mamba_track_mask_cpu)
+        else:
+            has_mamba_track_mask = bool(
+                forward_batch.mamba_track_mask is not None
+                and forward_batch.mamba_track_mask.any()
+            )
         _real_bs = forward_batch._original_batch_size
         if _real_bs is not None and _real_bs < mamba_cache_indices.shape[0]:
             mamba_cache_indices = mamba_cache_indices.clone()
@@ -345,13 +353,48 @@ class MambaAttnBackendBase(AttentionBackend):
         cache last_recurrent_state, unaligned cache intermediate `h` at the last
         chunk boundary."""
         chunk_size = mamba_cache_chunk_size()
-        # CPU to avoid kernel launches for the masking ops
-        mamba_track_mask = forward_batch.mamba_track_mask.cpu()
-        extend_seq_lens = forward_batch.extend_seq_lens.cpu()
-        mamba_track_indices = forward_batch.mamba_track_indices.cpu()
-        mamba_cache_indices = mamba_cache_indices.cpu()
-        mamba_track_seqlens = forward_batch.mamba_track_seqlens.cpu()
-        prefix_lens = forward_batch.extend_prefix_lens.cpu()
+        n = forward_batch.mamba_track_mask.shape[0]
+        # Prefer CPU mirrors already built during schedule prep so prefill metadata
+        # incurs zero GPU->CPU synchronization stalls.
+        if (
+            forward_batch.mamba_track_mask_cpu is not None
+            and len(forward_batch.mamba_track_mask_cpu) == n
+        ):
+            mamba_track_mask = torch.tensor(
+                forward_batch.mamba_track_mask_cpu, dtype=torch.bool
+            )
+        else:
+            mamba_track_mask = forward_batch.mamba_track_mask.cpu()
+
+        if (
+            forward_batch.extend_seq_lens_cpu is not None
+            and len(forward_batch.extend_seq_lens_cpu) == n
+        ):
+            extend_seq_lens = torch.tensor(
+                forward_batch.extend_seq_lens_cpu, dtype=torch.int64
+            )
+        else:
+            extend_seq_lens = forward_batch.extend_seq_lens.cpu()
+
+        if (
+            forward_batch.mamba_track_seqlens_cpu is not None
+            and len(forward_batch.mamba_track_seqlens_cpu) == n
+        ):
+            mamba_track_seqlens = torch.tensor(
+                forward_batch.mamba_track_seqlens_cpu, dtype=torch.int64
+            )
+        else:
+            mamba_track_seqlens = forward_batch.mamba_track_seqlens.cpu()
+
+        if (
+            forward_batch.extend_prefix_lens_cpu is not None
+            and len(forward_batch.extend_prefix_lens_cpu) == n
+        ):
+            prefix_lens = torch.tensor(
+                forward_batch.extend_prefix_lens_cpu, dtype=torch.int64
+            )
+        else:
+            prefix_lens = forward_batch.extend_prefix_lens.cpu()
 
         if isinstance(self, Mamba2AttnBackend):
             num_h_states = extend_seq_lens // chunk_size
@@ -361,30 +404,53 @@ class MambaAttnBackendBase(AttentionBackend):
         track_ssm_src_offset = torch.zeros_like(num_h_states)
         track_ssm_src_offset[1:] = torch.cumsum(num_h_states[:-1], dim=0)
 
+        tracked_pos = mamba_track_mask.nonzero(as_tuple=False).squeeze(-1)
         lens_to_track = mamba_track_seqlens - prefix_lens
-        lens_masked = lens_to_track[mamba_track_mask]
-        offset_masked = track_ssm_src_offset[mamba_track_mask]
-        dst_masked = mamba_track_indices[mamba_track_mask]
+        lens_masked = lens_to_track[tracked_pos]
+        offset_masked = track_ssm_src_offset[tracked_pos]
 
         is_aligned = (lens_masked % chunk_size) == 0
+        final_pos = tracked_pos[is_aligned]
+        unaligned_pos = tracked_pos[~is_aligned]
 
-        # Aligned: last_recurrent_state from ssm_states.
-        track_ssm_final_src = mamba_cache_indices[mamba_track_mask][is_aligned]
-        track_ssm_final_dst = dst_masked[is_aligned]
+        # Gather directly from device mamba_cache_indices / mamba_track_indices
+        # without syncing them back to CPU (also preserves translated physical ids).
+        if final_pos.numel() > 0:
+            final_pos_dev = final_pos.to(self.device, non_blocking=True)
+            track_ssm_final_src = mamba_cache_indices.index_select(0, final_pos_dev)
+            track_ssm_final_dst = forward_batch.mamba_track_indices.index_select(
+                0, final_pos_dev
+            )
+        else:
+            track_ssm_final_src = torch.empty(
+                0, dtype=mamba_cache_indices.dtype, device=self.device
+            )
+            track_ssm_final_dst = torch.empty(
+                0, dtype=forward_batch.mamba_track_indices.dtype, device=self.device
+            )
 
-        # Unaligned: intermediate state from h.
-        # TODO: handle chunk_size % page size != 0
         not_aligned = ~is_aligned
-        track_ssm_h_src = offset_masked[not_aligned] + (
-            lens_masked[not_aligned] // chunk_size
-        )
-        track_ssm_h_dst = dst_masked[not_aligned]
+        if unaligned_pos.numel() > 0:
+            track_ssm_h_src = (
+                offset_masked[not_aligned] + (lens_masked[not_aligned] // chunk_size)
+            ).to(self.device, non_blocking=True)
+            unaligned_pos_dev = unaligned_pos.to(self.device, non_blocking=True)
+            track_ssm_h_dst = forward_batch.mamba_track_indices.index_select(
+                0, unaligned_pos_dev
+            )
+        else:
+            track_ssm_h_src = torch.empty(
+                0, dtype=offset_masked.dtype, device=self.device
+            )
+            track_ssm_h_dst = torch.empty(
+                0, dtype=forward_batch.mamba_track_indices.dtype, device=self.device
+            )
 
         return (
-            track_ssm_h_src.to(self.device, non_blocking=True),
-            track_ssm_h_dst.to(self.device, non_blocking=True),
-            track_ssm_final_src.to(self.device, non_blocking=True),
-            track_ssm_final_dst.to(self.device, non_blocking=True),
+            track_ssm_h_src,
+            track_ssm_h_dst,
+            track_ssm_final_src,
+            track_ssm_final_dst,
         )
 
     def init_forward_metadata_capture_cpu_graph(

@@ -458,6 +458,23 @@ class Scheduler(
         self.enable_overlap_mlx = (
             not get_schedule().disable_overlap_schedule and use_mlx()
         )
+        _fast_front_on = os.environ.get("SGLANG_FAST_FRONT") == "1"
+        self._prefill_early_first_token = (
+            os.environ.get(
+                "SGLANG_PREFILL_EARLY_FIRST_TOKEN", "1" if _fast_front_on else "0"
+            )
+            .strip()
+            .lower()
+            not in ("0", "false", "no", "off", "")
+        )
+        self._prefill_first_token_flush = (
+            os.environ.get(
+                "SGLANG_PREFILL_FIRST_TOKEN_FLUSH", "1" if _fast_front_on else "0"
+            )
+            .strip()
+            .lower()
+            not in ("0", "false", "no", "off", "")
+        )
         self.enable_pdmux = get_disagg().enable_pdmux
         self.skip_tokenizer_init = get_serving().skip_tokenizer_init
         self.stream_interval = get_serving().stream_interval
@@ -2064,11 +2081,24 @@ class Scheduler(
             and len(self.result_queue) > 0
         )
 
+        # Flush Token 0 of a just-completed prefill immediately before launching the
+        # first speculative decode batch so TTFT does not wait behind draft+verify
+        # launch and _draft_extend_for_prefill (with SGLANG_PREFILL_EARLY_FIRST_TOKEN=1,
+        # CPU wakes at target-end while GPU runs _draft_extend_for_prefill -> zero bubble).
+        prefill_first_token_flush = (
+            self._prefill_first_token_flush
+            and last_batch_is_extend
+            and batch is not None
+            and not batch_is_extend
+            and not self.require_mlp_sync
+            and len(self.result_queue) > 0
+        )
+
         # Algorithms that support grammar overlap advance the FSM inside verify()
         # via the grammar barrier (overlapping the target forward), which resolves
         # whatever result is still pending in the queue — including the
         # extend->decode boundary — so no grammar-specific overlap disable is needed.
-        return disable_overlap_for_batch or need_grammar_sync
+        return disable_overlap_for_batch or need_grammar_sync or prefill_first_token_flush
 
     def _advance_pending_grammar(self):
         """Grammar barrier (spec-v2 overlap): advance the FSM over any not-yet
@@ -3989,6 +4019,41 @@ class Scheduler(
                                 fwd_kwargs["grammar_barrier"] = (
                                     self._advance_pending_grammar
                                 )
+                            # Early prefill Token 0 D2H at target-end (before draft_extend).
+                            if (
+                                self._prefill_early_first_token
+                                and not _is_hip
+                                and not self.enable_unified_memory
+                                and batch.forward_mode.is_extend()
+                                and not batch.return_logprob
+                                and not batch.return_hidden_states
+                            ):
+                                from sglang.srt.speculative.eagle_worker_v2 import (
+                                    EAGLEWorkerV2,
+                                )
+
+                                if (
+                                    type(self.model_worker).forward_batch_generation
+                                    is EAGLEWorkerV2.forward_batch_generation
+                                ):
+
+                                    def _early_copy_prefill(
+                                        bo,
+                                        _ret_lp=batch.return_logprob,
+                                        _ret_hs=batch.return_hidden_states,
+                                    ):
+                                        if bo.can_early_copy_next_token_ids(
+                                            _ret_lp, _ret_hs
+                                        ):
+                                            self.copy_stream.wait_stream(
+                                                self.forward_stream
+                                            )
+                                            with self.copy_stream_ctx:
+                                                bo.copy_next_token_ids_early(
+                                                    self.device_module.Event()
+                                                )
+
+                                    fwd_kwargs["on_early_copy"] = _early_copy_prefill
 
                         # FIXME: pp is not compatible with overlap
                         batch_result = self.model_worker.forward_batch_generation(
@@ -4018,28 +4083,43 @@ class Scheduler(
                                 batch.out_cache_loc,
                             )
                         # FIXME(lsyin): maybe move this to forward_batch_generation
-                        batch_result.copy_done = self.device_module.Event()
-                        if batch_result.delay_sample_func is None:
+                        if (
+                            batch_result._early_copy_done is not None
+                            and batch_result.delay_sample_func is None
+                        ):
+                            full_done = self.device_module.Event()
+                            full_done.record(stream=self.forward_stream)
+                            batch_result._full_forward_done = full_done
                             self._relay_forward_payload(future_indices, batch_result)
-                            if _is_hip:
-                                # Cross-stream sync costs more than the tiny D2H it
-                                # overlaps.
-                                batch_result.copy_to_cpu(
-                                    return_logprob=batch.return_logprob,
-                                    return_hidden_states=batch.return_hidden_states,
-                                )
-                            else:
-                                # Result D2H on copy_stream overlaps the next forward
-                                # instead of serializing on forward_stream; it's a leaf
-                                # gated by copy_done, so nothing on forward_stream waits.
-                                self.copy_stream.wait_stream(self.forward_stream)
-                                with self.copy_stream_ctx:
+                            batch_result.next_token_ids = (
+                                batch_result._early_next_token_ids_cpu
+                            )
+                            batch_result._early_next_token_ids_cpu = None
+                            batch_result.copy_done = batch_result._early_copy_done
+                            batch_result._early_copy_done = None
+                        else:
+                            batch_result.copy_done = self.device_module.Event()
+                            if batch_result.delay_sample_func is None:
+                                self._relay_forward_payload(future_indices, batch_result)
+                                if _is_hip:
+                                    # Cross-stream sync costs more than the tiny D2H it
+                                    # overlaps.
                                     batch_result.copy_to_cpu(
                                         return_logprob=batch.return_logprob,
                                         return_hidden_states=batch.return_hidden_states,
                                     )
-                        else:
-                            batch_result.future_indices = future_indices
+                                else:
+                                    # Result D2H on copy_stream overlaps the next forward
+                                    # instead of serializing on forward_stream; it's a leaf
+                                    # gated by copy_done, so nothing on forward_stream waits.
+                                    self.copy_stream.wait_stream(self.forward_stream)
+                                    with self.copy_stream_ctx:
+                                        batch_result.copy_to_cpu(
+                                            return_logprob=batch.return_logprob,
+                                            return_hidden_states=batch.return_hidden_states,
+                                        )
+                            else:
+                                batch_result.future_indices = future_indices
 
                 # Next-iter input_ids relayed via future_map.
                 batch.input_ids = None

@@ -125,24 +125,35 @@ class ContextTokenSlots:
         )
         self._hot_set = frozenset(self.hot_ids)
         self.resident_tokens = [-1] * self.capacity
+        self._resident_set = set()
         self.hot_token_id = list(self.hot_ids) + [self.hot_ids[0]] * self.capacity
         self.cursor = 0
         self.dirty = [False] * self.capacity
 
     def _update(self, tokens):
         self.dirty[:] = [False] * self.capacity
+        if not self.capacity:
+            return
+        hot_set = self._hot_set
+        resident_set = self._resident_set
+        resident_tokens = self.resident_tokens
+        hot_token_id = self.hot_token_id
+        dirty = self.dirty
+        hot_len = len(self.hot_ids)
+        cap = self.capacity
+        cursor = self.cursor
         for token in tokens:
-            if (
-                not self.capacity
-                or token in self._hot_set
-                or token in self.resident_tokens
-            ):
+            if token in hot_set or token in resident_set:
                 continue
-            slot = self.cursor
-            self.resident_tokens[slot] = token
-            self.hot_token_id[len(self.hot_ids) + slot] = token
-            self.dirty[slot] = True
-            self.cursor = (slot + 1) % self.capacity
+            old = resident_tokens[cursor]
+            if old >= 0:
+                resident_set.discard(old)
+            resident_tokens[cursor] = token
+            resident_set.add(token)
+            hot_token_id[hot_len + cursor] = token
+            dirty[cursor] = True
+            cursor = (cursor + 1) % cap
+        self.cursor = cursor
 
     def update_prefill(self, token_ids):
         self._update(_prompt_tokens(token_ids, self.vocab_size))

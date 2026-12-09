@@ -15,18 +15,22 @@
 # ==============================================================================
 """DetokenizerManager is a process that detokenizes the token ids."""
 
+from __future__ import annotations
+
 import dataclasses
 import logging
 import os
 import signal
 from collections import OrderedDict, defaultdict
-from typing import Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union
 
 import psutil
 import pybase64
 import setproctitle
-import torch
 import zmq
+
+if TYPE_CHECKING:
+    import torch
 
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.environ import envs

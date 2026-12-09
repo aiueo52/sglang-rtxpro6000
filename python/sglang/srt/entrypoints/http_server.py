@@ -109,9 +109,6 @@ from sglang.srt.entrypoints.openai.serving_tokenize import (
     OpenAIServingDetokenize,
     OpenAIServingTokenize,
 )
-from sglang.srt.entrypoints.openai.serving_transcription import (
-    OpenAIServingTranscription,
-)
 from sglang.srt.entrypoints.request_headers import apply_header_overrides
 from sglang.srt.entrypoints.warmup import execute_warmups
 from sglang.srt.environ import envs
@@ -337,7 +334,26 @@ async def lifespan(fast_api_app: FastAPI):
     fast_api_app.state.openai_serving_detokenize = OpenAIServingDetokenize(
         _global_state.tokenizer_manager
     )
-    fast_api_app.state.openai_serving_transcription = OpenAIServingTranscription(
+    class _LazyOpenAIServingTranscription:
+        """Defer importing serving_transcription (-> qwen3_asr -> model_loader/flashinfer) until first audio request."""
+
+        def __init__(self, tokenizer_manager):
+            self._tokenizer_manager = tokenizer_manager
+            self._impl = None
+
+        def _get(self):
+            if self._impl is None:
+                from sglang.srt.entrypoints.openai.serving_transcription import (
+                    OpenAIServingTranscription,
+                )
+
+                self._impl = OpenAIServingTranscription(self._tokenizer_manager)
+            return self._impl
+
+        def __getattr__(self, name):
+            return getattr(self._get(), name)
+
+    fast_api_app.state.openai_serving_transcription = _LazyOpenAIServingTranscription(
         _global_state.tokenizer_manager
     )
 

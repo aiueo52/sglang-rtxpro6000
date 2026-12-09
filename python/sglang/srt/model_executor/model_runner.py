@@ -719,7 +719,20 @@ class ModelRunner:
                 prepin_host_arena()
         self.load_model()
         if self.device == "cuda" and prepin_late:
-            prepin_host_arena()
+            defer_for_ple = False
+            if (
+                not self.is_draft_worker
+                and os.environ.get("SGLANG_FAST_FRONT") == "1"
+                and os.environ.get("SGLANG_HICACHE_PREPIN_AFTER_PLE", "1") != "0"
+            ):
+                try:
+                    from sglang.srt.model_loader import ple_early
+
+                    defer_for_ple = ple_early.is_registration_pending()
+                except Exception:
+                    defer_for_ple = False
+            if not defer_for_ple:
+                prepin_host_arena()
         prepare_moe_topk(
             model=self.model,
             model_config=self.model_config,

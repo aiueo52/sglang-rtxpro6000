@@ -3048,7 +3048,11 @@ class EAGLEWorkerV2(BaseSpecWorker):
             )
 
     def forward_batch_generation(
-        self, batch: ScheduleBatch, on_publish=None, grammar_barrier=None
+        self,
+        batch: ScheduleBatch,
+        on_publish=None,
+        grammar_barrier=None,
+        on_early_copy=None,
     ):
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
             # Target prefill
@@ -3074,6 +3078,10 @@ class EAGLEWorkerV2(BaseSpecWorker):
             # Publish before draft_extend so the fence is at target-end.
             if on_publish is not None:
                 on_publish(batch_output.new_seq_lens)
+            # Early D2H of Token 0 right at target-end (before draft_extend) so TTFT
+            # does not wait behind _draft_extend_for_prefill on GPU.
+            if on_early_copy is not None:
+                on_early_copy(batch_output)
 
             # Draft prefill
             with (

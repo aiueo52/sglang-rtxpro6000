@@ -11,6 +11,7 @@ import math
 import os
 from pathlib import Path
 import re
+import sys
 import threading
 import time
 
@@ -18,8 +19,21 @@ logger = logging.getLogger(__name__)
 _lock = threading.Lock()
 _claim_started = False
 _taken = False
+_reg_active = False
 _pin_gate = threading.Event()
 _register_gate = threading.Event()
+
+
+def is_registration_pending() -> bool:
+    """True while a claimed early PLE table is awaiting or running cudaHostRegister."""
+    with _lock:
+        return _reg_active
+
+
+def _mark_reg_done() -> None:
+    global _reg_active
+    with _lock:
+        _reg_active = False
 _PAGE = 4096
 _DTYPES = {"torch.float8_e4m3fn": "F8_E4M3", "torch.bfloat16": "BF16"}
 
@@ -40,9 +54,19 @@ class _Refused(ValueError):
     """A claim refusal with a fixed, path-free reason."""
 
 
+def _get_inproc_reader():
+    mod = sys.modules.get("_sglang_inproc_ple")
+    if mod is None:
+        return None
+    getter = getattr(mod, "get_inproc_reader", None)
+    return getter() if getter is not None else None
+
+
 def enabled():
     if os.environ.get("SGLANG_PLE_EARLY_READ") != "1":
         return False
+    if _get_inproc_reader() is not None:
+        return True
     state = os.environ.get("SGLANG_PLE_EARLY_DIR")
     return bool(state and os.path.isdir(state))
 
@@ -173,8 +197,17 @@ def _validate(info, expect, pid):
 def check_plan(expect, timeout_s=10.0):
     started = time.monotonic()
     try:
+        if os.environ.get("SGLANG_PLE_EARLY_READ") != "1":
+            raise _Refused("reader unavailable")
+        inproc = _get_inproc_reader()
+        if inproc is not None:
+            info = inproc.wait_plan(timeout_s=timeout_s)
+            if info is None:
+                raise _Refused("timed out waiting for inproc plan")
+            _validate_layout(info, expect, os.getpid(), require_fd=False)
+            return info
         state_dir = os.environ.get("SGLANG_PLE_EARLY_DIR")
-        if os.environ.get("SGLANG_PLE_EARLY_READ") != "1" or not state_dir:
+        if not state_dir:
             raise _Refused("reader unavailable")
         state = Path(state_dir)
         pid = int(os.environ["SGLANG_PLE_EARLY_PID"])
@@ -193,8 +226,61 @@ def _round_page(size):
     return (size + _PAGE - 1) // _PAGE * _PAGE
 
 
+def claim_inproc(expect, timeout_s=None):
+    global _claim_started, _taken, _reg_active
+    inproc = _get_inproc_reader()
+    if inproc is None:
+        return None, {"reason": "no inproc reader"}
+    with _lock:
+        if _claim_started:
+            return _unavailable("already claimed")
+        _claim_started = True
+
+    started = time.monotonic()
+    mm = None
+    try:
+        if os.environ.get("SGLANG_PLE_EARLY_READ") != "1":
+            raise _Refused("reader unavailable")
+        mm, info = inproc.claim(timeout_s=wait_seconds() if timeout_s is None else timeout_s)
+        _validate_layout(info, expect, os.getpid(), require_fd=False)
+        if mm is None:
+            raise _Refused("inproc mmap unavailable")
+        if len(mm) < expect.table_bytes:
+            raise _Refused("inproc mmap smaller than table")
+        with _lock:
+            _taken = True
+            _reg_active = True
+        wait_s = time.monotonic() - started
+        logger.info(
+            "PLE early inproc-THP taken: shards=%d bytes=%d read=%.2fs "
+            "(%.2f GiB/s threads=%d chunk=%dMiB direct=%s page_cache=%s thp=%s) claim wait %.3fs",
+            info["shards"],
+            info["extent_bytes"],
+            info["seconds"],
+            info["gib_s"],
+            info["threads"],
+            info.get("chunk_bytes", 0) >> 20,
+            info["direct"],
+            info.get("page_cache", False),
+            info.get("thp", False),
+            wait_s,
+        )
+        return mm, info
+    except Exception as exc:
+        if mm is not None:
+            try:
+                mm.close()
+            except Exception:
+                pass
+        reason = str(exc) if isinstance(exc, _Refused) else type(exc).__name__
+        if isinstance(exc, OSError) and exc.errno is not None:
+            reason += " " + errno.errorcode.get(exc.errno, "UNKNOWN")
+        inproc.release(reason)
+        return _unavailable(reason)
+
+
 def claim(expect, timeout_s=None):
-    global _claim_started, _taken
+    global _claim_started, _taken, _reg_active
     with _lock:
         if _claim_started:
             return _unavailable("already claimed")
@@ -231,6 +317,7 @@ def claim(expect, timeout_s=None):
                 raise _Refused("reader released")
             _ack(state, "claimed")
             _taken = True
+            _reg_active = True
         logger.info(
             "PLE early read taken: shards=%d bytes=%d read=%.2fs "
             "(%.2f GiB/s threads=%d chunk=%dMiB direct=%s mmap=%s) reader +%.2fs..+%.2fs after "
@@ -255,7 +342,11 @@ def release(reason):
     try:
         with _lock:
             if not _taken and enabled():
-                _ack(Path(os.environ["SGLANG_PLE_EARLY_DIR"]), f"released: {reason}")
+                inproc = _get_inproc_reader()
+                if inproc is not None:
+                    inproc.release(reason)
+                elif os.environ.get("SGLANG_PLE_EARLY_DIR"):
+                    _ack(Path(os.environ["SGLANG_PLE_EARLY_DIR"]), f"released: {reason}")
     except Exception:
         pass
 
@@ -275,6 +366,15 @@ class Request:
             return fd
         finally:
             self.taken = fd is not None
+            self._event.set()
+
+    def claim_inproc_mmap(self):
+        mm = None
+        try:
+            mm, self.info = claim_inproc(self.expect)
+            return mm
+        finally:
+            self.taken = mm is not None
             self._event.set()
 
     def wait_plan(self, timeout=10.0):
@@ -322,23 +422,54 @@ def wrap_allocate(
     ))
 
     def allocate():
-        from sglang.srt.mem_cache.pool_host.common import alloc_registered_memfd
+        from sglang.srt.mem_cache.pool_host.common import (
+            alloc_registered_existing_mmap,
+            alloc_registered_memfd,
+        )
+
+        if _get_inproc_reader() is not None:
+            mm = request.claim_inproc_mmap()
+            if mm is None:
+                return base_allocate()
+            try:
+                if release_gil and pin_late_enabled():
+                    t_wait0 = time.perf_counter()
+                    _pin_gate.wait(timeout=30.0)
+                    waited = time.perf_counter() - t_wait0
+                    if waited >= 0.01:
+                        logger.info(
+                            "PLE early inproc pin late: waited %.3fs for model init & bulk plan before register",
+                            waited,
+                        )
+                return alloc_registered_existing_mmap(
+                    mm,
+                    shape,
+                    dtype,
+                    cuda_device=cuda_device,
+                    release_gil=release_gil,
+                    thp=bool(request.info.get("thp", False)),
+                )
+            finally:
+                _mark_reg_done()
 
         fd = request.claim_fd()
         if fd is None:
             return base_allocate()
-        if release_gil and pin_late_enabled():
-            t_wait0 = time.perf_counter()
-            _pin_gate.wait(timeout=30.0)
-            waited = time.perf_counter() - t_wait0
-            if waited >= 0.01:
-                logger.info(
-                    "PLE early pin late: waited %.3fs for model init & bulk plan before populate+register",
-                    waited,
-                )
-        return alloc_registered_memfd(
-            fd, shape, dtype, cuda_device=cuda_device, release_gil=release_gil
-        )
+        try:
+            if release_gil and pin_late_enabled():
+                t_wait0 = time.perf_counter()
+                _pin_gate.wait(timeout=30.0)
+                waited = time.perf_counter() - t_wait0
+                if waited >= 0.01:
+                    logger.info(
+                        "PLE early pin late: waited %.3fs for model init & bulk plan before populate+register",
+                        waited,
+                    )
+            return alloc_registered_memfd(
+                fd, shape, dtype, cuda_device=cuda_device, release_gil=release_gil
+            )
+        finally:
+            _mark_reg_done()
 
     return allocate, request
 

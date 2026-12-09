@@ -322,6 +322,10 @@ class SchedulerBatchResultProcessor:
 
                     req.update_finish_state()
                     if req.finished():
+                        if result._full_forward_done is not None:
+                            # Ensure draft_extend_for_prefill finished before freeing KV/Mamba slots.
+                            result._full_forward_done.synchronize()
+                            result._full_forward_done = None
                         self._maybe_collect_routed_experts(req)
                         self._maybe_collect_indexer_topk(req)
                         release_kv_cache(req, self.tree_cache)

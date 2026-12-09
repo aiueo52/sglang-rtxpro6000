@@ -1,3 +1,4 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
 from __future__ import annotations
 
 # Copyright 2023-2024 SGLang Team
@@ -60,7 +61,6 @@ from sglang.srt.managers.load_snapshot import (
     create_load_snapshot_reader,
     zmq_reader_owner,
 )
-from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.srt.runtime_context import (
     get_disagg,
 )
@@ -75,6 +75,7 @@ from sglang.utils import get_exception_traceback
 
 if TYPE_CHECKING:
     from sglang.srt.managers.detokenizer_manager import DetokenizerManager
+    from sglang.srt.managers.tokenizer_manager import TokenizerManager
 
 logger = logging.getLogger(__name__)
 
@@ -649,94 +650,114 @@ def run_multi_detokenizer_router_process(
         parent_process.send_signal(signal.SIGQUIT)
 
 
-class TokenizerWorker(TokenizerManager):
-    """Tokenizer Worker in multi-http-worker mode"""
+def _load_tokenizer_worker_cls():
+    """Lazily define TokenizerWorker so detokenizer_manager avoids importing TokenizerManager."""
+    cached = globals().get("_TOKENIZER_WORKER_CLS")
+    if cached is not None:
+        return cached
+    from sglang.srt.managers.tokenizer_manager import TokenizerManager
 
-    def __init__(
-        self,
-        server_args: ServerArgs,
-        port_args: PortArgs,
-    ):
-        setproctitle.setproctitle(f"sglang::tokenizer_worker:{os.getpid()}")
-        import torch
+    class TokenizerWorker(TokenizerManager):
+        """Tokenizer Worker in multi-http-worker mode"""
 
-        torch.set_num_threads(1)
-        super().__init__(
-            server_args,
-            port_args,
-            start_pd_bootstrap_service=False,
-        )
+        def __init__(
+            self,
+            server_args: ServerArgs,
+            port_args: PortArgs,
+        ):
+            setproctitle.setproctitle(f"sglang::tokenizer_worker:{os.getpid()}")
+            import torch
 
-        self.worker_id = os.getpid()
-        self.tokenizer_ipc_name = port_args.tokenizer_ipc_name
+            torch.set_num_threads(1)
+            super().__init__(
+                server_args,
+                port_args,
+                start_pd_bootstrap_service=False,
+            )
 
-        # For PD disaggregation
-        self.disaggregation_transfer_backend = TransferBackend(
-            get_disagg().disaggregation_transfer_backend
-        )
+            self.worker_id = os.getpid()
+            self.tokenizer_ipc_name = port_args.tokenizer_ipc_name
 
-        # Register this worker with the router for pause/continue broadcasting
-        reg = TokenizerWorkerRegistrationReq(worker_ipc_name=self.tokenizer_ipc_name)
-        self._dispatch_to_scheduler(reg)
+            # For PD disaggregation
+            self.disaggregation_transfer_backend = TransferBackend(
+                get_disagg().disaggregation_transfer_backend
+            )
 
-        # Future for awaiting pause/continue broadcast confirmation
-        self._pause_continue_future: Optional[asyncio.Future] = None
+            # Register this worker with the router for pause/continue broadcasting
+            reg = TokenizerWorkerRegistrationReq(worker_ipc_name=self.tokenizer_ipc_name)
+            self._dispatch_to_scheduler(reg)
 
-        # Register PauseContinueBroadcastReq in the result dispatcher so
-        # handle_loop routes it to _handle_pause_continue_broadcast
-        from sglang.utils import TypeBasedDispatcher
+            # Future for awaiting pause/continue broadcast confirmation
+            self._pause_continue_future: Optional[asyncio.Future] = None
 
-        self._result_dispatcher += TypeBasedDispatcher(
-            [(PauseContinueBroadcastReq, self._handle_pause_continue_broadcast)]
-        )
+            # Register PauseContinueBroadcastReq in the result dispatcher so
+            # handle_loop routes it to _handle_pause_continue_broadcast
+            from sglang.utils import TypeBasedDispatcher
 
-    async def pause_generation(self, obj: PauseGenerationReqInput):
-        loop = asyncio.get_event_loop()
-        self._pause_continue_future = loop.create_future()
-        # Send to router which will broadcast to all workers
-        # (router also handles forwarding to scheduler for non-abort modes)
-        self._dispatch_to_scheduler(obj)
-        await self._pause_continue_future
+            self._result_dispatcher += TypeBasedDispatcher(
+                [(PauseContinueBroadcastReq, self._handle_pause_continue_broadcast)]
+            )
 
-        if obj.mode == "abort":
-            # Abort polling: only the originator checks its own lock state
-            while True:
-                self.abort_request(abort_all=True)
-                is_locked = await self.model_update_lock.is_locked()
-                if not is_locked:
-                    break
-                await asyncio.sleep(1.0)
+        async def pause_generation(self, obj: PauseGenerationReqInput):
+            loop = asyncio.get_event_loop()
+            self._pause_continue_future = loop.create_future()
+            # Send to router which will broadcast to all workers
+            # (router also handles forwarding to scheduler for non-abort modes)
+            self._dispatch_to_scheduler(obj)
+            await self._pause_continue_future
 
-    async def continue_generation(self, obj: ContinueGenerationReqInput):
-        loop = asyncio.get_event_loop()
-        self._pause_continue_future = loop.create_future()
-        self._dispatch_to_scheduler(obj)
-        await self._pause_continue_future
+            if obj.mode == "abort":
+                # Abort polling: only the originator checks its own lock state
+                while True:
+                    self.abort_request(abort_all=True)
+                    is_locked = await self.model_update_lock.is_locked()
+                    if not is_locked:
+                        break
+                    await asyncio.sleep(1.0)
 
-    def _handle_pause_continue_broadcast(self, obj: PauseContinueBroadcastReq):
-        """Called from handle_loop when a broadcast arrives from the router."""
-        loop = asyncio.get_event_loop()
-        loop.create_task(self._apply_pause_continue_broadcast(obj))
+        async def continue_generation(self, obj: ContinueGenerationReqInput):
+            loop = asyncio.get_event_loop()
+            self._pause_continue_future = loop.create_future()
+            self._dispatch_to_scheduler(obj)
+            await self._pause_continue_future
 
-    async def _apply_pause_continue_broadcast(self, obj: PauseContinueBroadcastReq):
-        """Apply pause/continue state under the condition lock."""
-        async with self.is_pause_cond:
-            if obj.is_pause:
-                self.is_pause = True
-            else:
-                self.is_pause = False
-                self.is_pause_cond.notify_all()
+        def _handle_pause_continue_broadcast(self, obj: PauseContinueBroadcastReq):
+            """Called from handle_loop when a broadcast arrives from the router."""
+            loop = asyncio.get_event_loop()
+            loop.create_task(self._apply_pause_continue_broadcast(obj))
 
-        # Resolve the pending future if this worker initiated the pause/continue
-        if self._pause_continue_future and not self._pause_continue_future.done():
-            self._pause_continue_future.set_result(True)
-            self._pause_continue_future = None
+        async def _apply_pause_continue_broadcast(self, obj: PauseContinueBroadcastReq):
+            """Apply pause/continue state under the condition lock."""
+            async with self.is_pause_cond:
+                if obj.is_pause:
+                    self.is_pause = True
+                else:
+                    self.is_pause = False
+                    self.is_pause_cond.notify_all()
+
+            # Resolve the pending future if this worker initiated the pause/continue
+            if self._pause_continue_future and not self._pause_continue_future.done():
+                self._pause_continue_future.set_result(True)
+                self._pause_continue_future = None
+
+    TokenizerWorker.__qualname__ = "TokenizerWorker"
+    TokenizerWorker.__module__ = __name__
+    globals()["_TOKENIZER_WORKER_CLS"] = TokenizerWorker
+    globals()["TokenizerWorker"] = TokenizerWorker
+    return TokenizerWorker
+
+
+def __getattr__(name: str):
+    if name == "TokenizerWorker":
+        return _load_tokenizer_worker_cls()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def get_tokenizer_worker_class(server_args: ServerArgs) -> Type[TokenizerWorker]:
+    tokenizer_worker_cls = _load_tokenizer_worker_cls()
     worker_class = server_args.get_tokenizer_worker_class()
     if not isinstance(worker_class, type) or not issubclass(
-        worker_class, TokenizerWorker
+        worker_class, tokenizer_worker_cls
     ):
         raise TypeError(
             "ServerArgs.get_tokenizer_worker_class() must return a TokenizerWorker "

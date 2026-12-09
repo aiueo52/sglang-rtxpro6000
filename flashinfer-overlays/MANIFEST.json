@@ -2,6 +2,10 @@
   "trees": {
     "vt": {
       "files": {
+        "cute_dsl/__init__.py": {
+          "sha256": "67ef077433c8afb936275ab3202d534d62c39780a4ab7f2877c7f2841163040e",
+          "wheel_sha256": "a6ce284f561bff4730b09278082b1037af58fe82942f60092fd57d2f96e194ef"
+        },
         "data/csrc/fused_moe/cutlass_backend/cutlass_fused_moe_kernels.cuh": {
           "sha256": "1920458c714cdbbbd445bb00c4478e6d4efae6e6b68d1d9e2f8c63353407989a",
           "wheel_sha256": "fd24f5f8234b0736f205dd2540f47dcaf90783a53c2fbbab66d0490c9494dbac"
@@ -47,13 +51,17 @@
           "wheel_sha256": "4314cf98ec2f54aaf1b85b8cbc4ab2137c7ed2d3efb0afea006935595acc2747"
         }
       },
-      "tree_sha256": "75af48c7ea78eb1130e54f35bce854623f75c32491ab81acfcb8db1dcb2c0326"
+      "tree_sha256": "d6fb17e75c10316318ff1ab0067748006cc85d7f85962c3ae73a03de7a45c4ab"
     },
     "vtoea": {
       "files": {
         "_pinned_workspace.py": {
           "sha256": "81869a3af6d582a03a6813a5ba38affffb8190c7c7d873cc8941332f7a5945c0",
           "wheel_sha256": "added"
+        },
+        "cute_dsl/__init__.py": {
+          "sha256": "67ef077433c8afb936275ab3202d534d62c39780a4ab7f2877c7f2841163040e",
+          "wheel_sha256": "a6ce284f561bff4730b09278082b1037af58fe82942f60092fd57d2f96e194ef"
         },
         "data/csrc/fused_moe/cutlass_backend/cutlass_fused_moe_kernels.cuh": {
           "sha256": "72c493cf1f188cfe8b628f78466c54412bade5ea5c19a7ea4a22f1c8ed51de11",
@@ -108,7 +116,7 @@
           "wheel_sha256": "7b83362805dabf5d6da80738ab8910be4d0ce60b5dadcbbec2ebdc64594f6525"
         }
       },
-      "tree_sha256": "a36639cdddd885a4cced257279798ec69fdb12032986d5fdd014eeb6c7f954b1"
+      "tree_sha256": "7680250ee06fb98a83f1a6cdf2c27c5f0cdc2933aa9770116eb3f5253df2dbb7"
     }
   },
   "version": "0.6.17"

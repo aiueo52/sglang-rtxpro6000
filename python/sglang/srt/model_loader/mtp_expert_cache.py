@@ -190,7 +190,9 @@ def _peek_valid_header(
 
 def _load_mmap_bundle(path: str) -> Tuple[mmap.mmap, Dict[str, torch.Tensor], Dict[str, str], bool, float]:
     t0 = time.perf_counter()
-    mm, size, direct = _read_file_to_mmap(path)
+    # Background-preloaded cache: populate into anon mmap off the critical path so
+    # synchronous H2D avoids taking minor/major page faults on unfaulted file mappings.
+    mm, size, direct = _read_file_to_mmap(path, allow_zerocopy=False)
     try:
         (hlen,) = struct.unpack("<Q", mm[:8])
         base = 8 + hlen

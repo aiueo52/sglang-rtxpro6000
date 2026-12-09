@@ -22,22 +22,7 @@ if __name__ == "__main__":
     _take_admin_key(sys.argv, os.environ)
 
 
-if (
-    __name__ == "__main__"
-    and os.environ.get("SGLANG_PLE_EARLY_READ") == "1"
-    and os.environ.get("SGLANG_PLE_Q4", "0").strip().lower() not in ("1", "true", "yes", "on")
-):
-    try:  # Start the PLE early reader before the sglang imports
-        _pe_spec = importlib.util.spec_from_file_location(
-            "sglang_ple_early_reader",
-            Path(__file__).resolve().parent / "python/sglang/srt/model_loader/ple_early_reader.py")
-        _pe_mod = importlib.util.module_from_spec(_pe_spec)
-        _pe_spec.loader.exec_module(_pe_mod)
-        _pe_mod.start_from_launcher(sys.argv)
-    except Exception as _pe_exc:
-        print(f"[ple-early] not started: {type(_pe_exc).__name__}", file=sys.stderr)
-
-
+_prefork_started = False
 if (
     __name__ == "__main__"
     and os.environ.get("SGLANG_FAST_FRONT") == "1"
@@ -52,9 +37,35 @@ if (
         _pf_mod = importlib.util.module_from_spec(_pf_spec)
         sys.modules["_sglang_prefork_scheduler"] = _pf_mod
         _pf_spec.loader.exec_module(_pf_mod)
-        _pf_mod.maybe_prefork(sys.argv, str(Path(__file__).resolve().parent))
+        _prefork_started = bool(
+            _pf_mod.maybe_prefork(sys.argv, str(Path(__file__).resolve().parent))
+        )
     except Exception as _pf_exc:
         print(f"[prefork-sched] not started: {type(_pf_exc).__name__}", file=sys.stderr)
+
+
+_use_inproc_ple = (
+    _prefork_started
+    and os.environ.get("SGLANG_FAST_FRONT") == "1"
+    and os.environ.get("SGLANG_PLE_INPROC_EARLY", "1").strip().lower()
+    not in ("0", "false", "no", "off")
+)
+
+if (
+    __name__ == "__main__"
+    and not _use_inproc_ple
+    and os.environ.get("SGLANG_PLE_EARLY_READ") == "1"
+    and os.environ.get("SGLANG_PLE_Q4", "0").strip().lower() not in ("1", "true", "yes", "on")
+):
+    try:  # Start the external PLE early reader fallback when in-proc is off
+        _pe_spec = importlib.util.spec_from_file_location(
+            "sglang_ple_early_reader",
+            Path(__file__).resolve().parent / "python/sglang/srt/model_loader/ple_early_reader.py")
+        _pe_mod = importlib.util.module_from_spec(_pe_spec)
+        _pe_spec.loader.exec_module(_pe_mod)
+        _pe_mod.start_from_launcher(sys.argv)
+    except Exception as _pe_exc:
+        print(f"[ple-early] not started: {type(_pe_exc).__name__}", file=sys.stderr)
 
 
 # With SGLANG_IMPORT_GC_OFF=1 the cyclic GC stays off while this process imports

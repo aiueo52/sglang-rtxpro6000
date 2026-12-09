@@ -177,6 +177,28 @@ def pack_ple_fp8_to_q4_torch(
     return out
 
 
+def _default_pack_threads() -> int:
+    # Zen 5 / AVX-512 saturates cleanly on physical cores without SMT contention.
+    ncpu = os.cpu_count() or 16
+    phys = (ncpu // 2) if ncpu > 24 else ncpu
+    return max(1, min(24, phys))
+
+
+def advise_ple_table(
+    table: torch.Tensor,
+    *,
+    hugepage: bool = True,
+    willneed: bool = False,
+) -> int:
+    """Apply page-aligned Linux madvise(MADV_HUGEPAGE / MADV_WILLNEED) on a CPU PLE table."""
+    ext = load_cpu_ext()
+    if ext is None or not hasattr(ext, "advise_table_cpu"):
+        return 0
+    if table.device.type != "cpu" or not table.is_contiguous():
+        return 0
+    return int(ext.advise_table_cpu(table, bool(hugepage), bool(willneed)))
+
+
 def pack_ple_fp8_to_q4(
     src_fp8: torch.Tensor,
     dst_q4: Optional[torch.Tensor] = None,
@@ -194,7 +216,7 @@ def pack_ple_fp8_to_q4(
         src_c = src_fp8.contiguous()
         # Explicitly override OpenMP thread count because ModelRunner.load_model() calls
         # torch.set_num_threads(1), which would otherwise throttle 51.2 GB packing to 1 core.
-        eff_threads = int(num_threads) if int(num_threads) > 0 else min(32, os.cpu_count() or 16)
+        eff_threads = int(num_threads) if int(num_threads) > 0 else _default_pack_threads()
         ext.pack_fp8_to_q4_cpu(src_c, dst_q4, int(n_iter), eff_threads)
         return dst_q4
     packed = pack_ple_fp8_to_q4_torch(src_fp8.cpu(), n_iter=n_iter)
@@ -290,6 +312,7 @@ def _gather_ple_q4_from_pinned_kernel(
     tp_vocab_start,
     tp_vocab_end,
     BLOCK_D: tl.constexpr,
+    ALIGNED_SCALE: tl.constexpr,
 ):
     """Zero-copy Triton GPU gather from pinned 82B/row 4-bit Lloyd-Max PLE host RAM (0 VRAM)."""
     row_id = tl.program_id(0)
@@ -301,10 +324,14 @@ def _gather_ple_q4_from_pinned_kernel(
     packed_w = embedding_dim // 2
 
     # Read 2-byte FP16 per-row scale from bytes [packed_w, packed_w + 1]
-    s_lo = tl.load(base_u8 + packed_w).to(tl.uint16)
-    s_hi = tl.load(base_u8 + packed_w + 1).to(tl.uint16)
-    s_u16 = s_lo | (s_hi << 8)
-    row_scale = s_u16.to(tl.float16, bitcast=True).to(tl.float32)
+    if ALIGNED_SCALE:
+        scale_ptr = (base_u8 + packed_w).to(tl.pointer_type(tl.float16))
+        row_scale = tl.load(scale_ptr).to(tl.float32)
+    else:
+        s_lo = tl.load(base_u8 + packed_w).to(tl.uint16)
+        s_hi = tl.load(base_u8 + packed_w + 1).to(tl.uint16)
+        s_u16 = s_lo | (s_hi << 8)
+        row_scale = s_u16.to(tl.float16, bitcast=True).to(tl.float32)
 
     offsets = tl.arange(0, BLOCK_D)
     mask = offsets < embedding_dim
@@ -349,15 +376,20 @@ def gather_ple_q4_pinned_gpu(
     flat_ids = input_ids.reshape(-1).long()
     if flat_ids.numel():
         block_d = triton.next_power_of_2(embedding_dim)
+        row_bytes = ple_q4_row_bytes(embedding_dim)
+        packed_w = embedding_dim // 2
+        ptr = int(weight_q4_pinned.data_ptr())
+        aligned_scale = ((ptr % 2) == 0) and ((packed_w % 2) == 0) and ((row_bytes % 2) == 0)
         _gather_ple_q4_from_pinned_kernel[(flat_ids.numel(),)](
-            weight_q4_pinned.data_ptr(),
+            ptr,
             flat_ids,
             out,
             embedding_dim=embedding_dim,
-            row_stride_bytes=ple_q4_row_bytes(embedding_dim),
+            row_stride_bytes=row_bytes,
             tp_vocab_start=tp_vocab_start,
             tp_vocab_end=tp_vocab_end,
             BLOCK_D=block_d,
+            ALIGNED_SCALE=aligned_scale,
         )
     return out
 

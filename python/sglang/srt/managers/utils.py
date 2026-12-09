@@ -116,6 +116,37 @@ class GenerationBatchResult:
     # Accepted target-node top-k snapshot, including bonus; device-only for FIFO.
     draft_context_topk_ids: Optional[torch.Tensor] = None
 
+    # Early prefill first-token D2H state (issued at target-end before draft_extend).
+    _early_next_token_ids_cpu: Optional[torch.Tensor] = None
+    _early_copy_done: Optional[Any] = None
+    _full_forward_done: Optional[Any] = None
+
+    def can_early_copy_next_token_ids(
+        self, return_logprob: bool, return_hidden_states: bool
+    ) -> bool:
+        return (
+            not return_logprob
+            and not return_hidden_states
+            and self.has_sampled_token_ids
+            and self.delay_sample_func is None
+            and self.accept_lens is None
+            and self.block_accept_lens is None
+            and self.cap_lens is None
+            and self.routed_experts_output is None
+            and self.indexer_topk_output is None
+            and self.expert_distribution_metrics is None
+            and (
+                self.logits_output is None
+                or self.logits_output.auxiliary_device_output is None
+            )
+        )
+
+    def copy_next_token_ids_early(self, copy_done_event) -> None:
+        """Async D2H of next_token_ids without mutating GPU next_token_ids (still needed by draft_extend)."""
+        self._early_next_token_ids_cpu = _async_d2h(self.next_token_ids)
+        copy_done_event.record()
+        self._early_copy_done = copy_done_event
+
     @property
     def has_sampled_token_ids(self) -> bool:
         """True when this iter sampled token ids; False when none were produced

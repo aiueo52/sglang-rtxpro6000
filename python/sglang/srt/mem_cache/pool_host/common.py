@@ -183,10 +183,22 @@ def _register_prepin_arena(
         )
         == "1"
     )
+    # Opt-in THP for HiCache prepin (default 0: under Linux defrag=[madvise] with warm
+    # page cache, MADV_HUGEPAGE on 32 GB triggers synchronous direct compaction).
+    use_thp = use_private and (
+        os.environ.get("SGLANG_HICACHE_PREPIN_THP", "0").strip().lower()
+        in ("1", "true", "yes", "on")
+    )
     base = (
-        alloc_mmap((n,), torch.uint8, private=use_private)
+        alloc_mmap((n,), torch.uint8, private=use_private, thp=True if use_thp else None)
         if device is None
-        else alloc_mmap((n,), torch.uint8, private=use_private, release_gil=True)
+        else alloc_mmap(
+            (n,),
+            torch.uint8,
+            private=use_private,
+            thp=True if use_thp else None,
+            release_gil=True,
+        )
     )
     populated = time.perf_counter()
     logger.info("hicache prepin: populated bytes=%d in %.2f s", n, populated - start)
@@ -649,42 +661,120 @@ def alloc_registered_memfd(
             pass
     reg_started = time.perf_counter()
 
+    def _kick_hicache_after_ple() -> None:
+        if (
+            os.environ.get("SGLANG_FAST_FRONT") == "1"
+            and os.environ.get("SGLANG_HICACHE_PREPIN_LATE") == "1"
+            and os.environ.get("SGLANG_HICACHE_PREPIN_AFTER_PLE", "1") != "0"
+        ):
+            dev_idx = (
+                cuda_device.index
+                if isinstance(cuda_device, torch.device) and cuda_device.index is not None
+                else (cuda_device if isinstance(cuda_device, int) else None)
+            )
+            prepin_host_arena(device=dev_idx)
+
     buffer = torch.frombuffer(mm, dtype=dtype, count=math.prod(dims)).reshape(dims)
     owner = (ctypes.c_uint8 * n_bytes).from_address(buffer.data_ptr())
     tensor = torch.frombuffer(owner, dtype=dtype).view(dims)
-    if register_chunk <= 0 or register_chunk >= n_bytes:
-        with torch.cuda.device(cuda_device):
-            _cuda_host_register(buffer, release_gil=release_gil)
-        cleanup = weakref.finalize(owner, _release_registered_mmap, buffer, cuda_device)
-        pieces = 1
-    else:
-        regions = _register_in_pieces(buffer, n_bytes, register_chunk, cuda_device, release_gil)
-        cleanup = weakref.finalize(owner, _release_registered_pieces, regions, cuda_device)
-        pieces = len(regions)
-    cleanup.atexit = False
-    if pieces == 1 and populate_chunk == 1 << 30:
+    try:
+        if register_chunk <= 0 or register_chunk >= n_bytes:
+            with torch.cuda.device(cuda_device):
+                _cuda_host_register(buffer, release_gil=release_gil)
+            cleanup = weakref.finalize(owner, _release_registered_mmap, buffer, cuda_device)
+            pieces = 1
+        else:
+            regions = _register_in_pieces(buffer, n_bytes, register_chunk, cuda_device, release_gil)
+            cleanup = weakref.finalize(owner, _release_registered_pieces, regions, cuda_device)
+            pieces = len(regions)
+        cleanup.atexit = False
+        if pieces == 1 and populate_chunk == 1 << 30:
+            logger.info(
+                "Registered host memfd: bytes=%d populate=%.3fs register=%.3fs",
+                n_bytes, populated - started, time.perf_counter() - reg_started,
+            )
+        else:
+            logger.info(
+                "Registered host memfd: bytes=%d populate=%.3fs register=%.3fs "
+                "(populate chunk %d MiB, register pieces %d)",
+                n_bytes, populated - started, time.perf_counter() - reg_started,
+                populate_chunk >> 20, pieces,
+            )
+    finally:
+        _kick_hicache_after_ple()
+    return tensor
+
+
+def alloc_registered_existing_mmap(
+    mm: mmap.mmap,
+    dims: tuple,
+    dtype: torch.dtype,
+    *,
+    cuda_device: torch.device,
+    release_gil: bool = False,
+    thp: bool = True,
+) -> torch.Tensor:
+    """Register an already-populated in-process PLE mmap (e.g. 2 MiB THP anon) without re-populating."""
+    n_bytes = math.prod(dims) * dtype.itemsize
+    if len(mm) < n_bytes:
+        mm.close()
+        raise ValueError(f"existing mmap smaller than requested table ({len(mm)} < {n_bytes})")
+
+    register_chunk = _ple_chunk_bytes("SGLANG_PLE_EARLY_REGISTER_CHUNK_MB", 0, mmap.PAGESIZE)
+
+    if release_gil:
+        try:
+            from sglang.srt.model_loader import ple_early as _ple_early
+
+            if _ple_early.register_after_target_enabled():
+                t_rg0 = time.perf_counter()
+                _ple_early.wait_register_gate(timeout=60.0)
+                rg_wait = time.perf_counter() - t_rg0
+                if rg_wait >= 0.01:
+                    logger.info(
+                        "PLE early register gate: waited %.3fs for target weight load before cudaHostRegister",
+                        rg_wait,
+                    )
+        except Exception:
+            pass
+    reg_started = time.perf_counter()
+
+    def _kick_hicache_after_ple() -> None:
+        if (
+            os.environ.get("SGLANG_FAST_FRONT") == "1"
+            and os.environ.get("SGLANG_HICACHE_PREPIN_LATE") == "1"
+            and os.environ.get("SGLANG_HICACHE_PREPIN_AFTER_PLE", "1") != "0"
+        ):
+            dev_idx = (
+                cuda_device.index
+                if isinstance(cuda_device, torch.device) and cuda_device.index is not None
+                else (cuda_device if isinstance(cuda_device, int) else None)
+            )
+            prepin_host_arena(device=dev_idx)
+
+    buffer = torch.frombuffer(mm, dtype=dtype, count=math.prod(dims)).reshape(dims)
+    owner = (ctypes.c_uint8 * n_bytes).from_address(buffer.data_ptr())
+    tensor = torch.frombuffer(owner, dtype=dtype).view(dims)
+    try:
+        if register_chunk <= 0 or register_chunk >= n_bytes:
+            with torch.cuda.device(cuda_device):
+                _cuda_host_register(buffer, release_gil=release_gil)
+            cleanup = weakref.finalize(owner, _release_registered_mmap, buffer, cuda_device)
+            pieces = 1
+        else:
+            regions = _register_in_pieces(buffer, n_bytes, register_chunk, cuda_device, release_gil)
+            cleanup = weakref.finalize(owner, _release_registered_pieces, regions, cuda_device)
+            pieces = len(regions)
+        cleanup.atexit = False
         logger.info(
-            "Registered host memfd: bytes=%d populate=%.3fs register=%.3fs",
-            n_bytes, populated - started, time.perf_counter() - reg_started,
+            "Registered host inproc-mmap: bytes=%d thp=%s populate=0.000s register=%.3fs (pieces %d)",
+            n_bytes,
+            thp,
+            time.perf_counter() - reg_started,
+            pieces,
         )
-    else:
-        logger.info(
-            "Registered host memfd: bytes=%d populate=%.3fs register=%.3fs "
-            "(populate chunk %d MiB, register pieces %d)",
-            n_bytes, populated - started, time.perf_counter() - reg_started,
-            populate_chunk >> 20, pieces,
-        )
-    if (
-        os.environ.get("SGLANG_FAST_FRONT") == "1"
-        and os.environ.get("SGLANG_HICACHE_PREPIN_LATE") == "1"
-        and os.environ.get("SGLANG_HICACHE_PREPIN_AFTER_PLE", "1") != "0"
-    ):
-        dev_idx = (
-            cuda_device.index
-            if isinstance(cuda_device, torch.device) and cuda_device.index is not None
-            else (cuda_device if isinstance(cuda_device, int) else None)
-        )
-        prepin_host_arena(device=dev_idx)
+    finally:
+        _kick_hicache_after_ple()
     return tensor
 
 

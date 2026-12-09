@@ -8,9 +8,7 @@ from typing import List, Optional, Union
 
 import numpy as np
 import torch
-import torchvision
 from PIL import Image
-from torchvision.transforms import InterpolationMode
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
@@ -292,6 +290,9 @@ async def preprocess_video(
             max_pixels=max_pixels,
         )
     smart_resize_time = time.perf_counter()
+    import torchvision
+    from torchvision.transforms import InterpolationMode
+
     video = torchvision.transforms.functional.resize(
         video,
         [resized_height, resized_width],

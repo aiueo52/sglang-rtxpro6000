@@ -1,9 +1,11 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
 from __future__ import annotations
 
 import copy
 import json
 import logging
 import math
+import os
 import time
 import uuid
 from enum import Enum
@@ -304,6 +306,13 @@ class OpenAIServingChat(OpenAIServingBase):
         # Which Python-based chat encoder (if any) bypasses apply_chat_template.
         # Values: "dsv32", "dsv4", or custom values set by subclass. None for default.
         self.chat_encoding_spec = self._resolve_chat_encoding_spec()
+        _hf_cfg = getattr(self.tokenizer_manager.model_config, "hf_config", None)
+        _archs = getattr(_hf_cfg, "architectures", None) or ()
+        self._is_mossvl = "MossVLForConditionalGeneration" in _archs
+        self._skip_vlm_text_roundtrip = (
+            os.environ.get("SGLANG_CHAT_SKIP_VLM_TEXT_ROUNDTRIP", "1").strip().lower()
+            not in ("0", "false", "no", "off")
+        )
         self._dsv4_reasoning_effort_profile = (
             chat_encoding.resolve_dsv4_reasoning_effort_profile(
                 model_path=self.tokenizer_manager.model_path,
@@ -1020,12 +1029,24 @@ class OpenAIServingChat(OpenAIServingBase):
             # Standard VLMs render a text prompt (with placeholder strings) for the MM
             # processor to tokenize. Inkling's custom encoder instead produces pre-rendered
             # input_ids with single placeholders; pass those through so the MM processor
-            # expands them rather than re-tokenizing an empty prompt. Gated on the Inkling
-            # encoding spec so every other model keeps the standard text path.
+            # expands them rather than re-tokenizing an empty prompt.
+            # For pure text-only requests (no image/video/audio) on standard VLMs (e.g.
+            # Qwen4ExpForConditionalGeneration), pass the already-encoded prompt_ids
+            # directly so TokenizerManager does not waste CPU decoding->re-encoding them.
+            has_mm_payload = bool(
+                processed_messages.image_data
+                or processed_messages.video_data
+                or processed_messages.audio_data
+            )
             if (
                 self.chat_encoding_spec == "inkling"
                 and isinstance(processed_messages.prompt_ids, list)
                 and processed_messages.prompt_ids
+            ) or (
+                self._skip_vlm_text_roundtrip
+                and not has_mm_payload
+                and not self._is_mossvl
+                and isinstance(processed_messages.prompt_ids, list)
             ):
                 prompt_kwargs = {"input_ids": processed_messages.prompt_ids}
             else:
@@ -1233,12 +1254,18 @@ class OpenAIServingChat(OpenAIServingBase):
                 message, strict=self.chat_encoding_spec != "kimi_k3"
             )
 
-        prompt_ids = self._encode_messages(
-            copy.deepcopy(messages),
-            request,
-            thinking_mode,
-            tools=tools,
-        )
+        if (
+            self.chat_encoding_spec is None
+            and type(self)._encode_messages is OpenAIServingChat._encode_messages
+        ):
+            prompt_ids = None
+        else:
+            prompt_ids = self._encode_messages(
+                copy.deepcopy(messages),
+                request,
+                thinking_mode,
+                tools=tools,
+            )
 
         if prompt_ids is not None:
             if self.chat_encoding_spec in ("inkling", "kimi_k3"):
@@ -1329,7 +1356,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     prompt_ids, assistant_prefix
                 )
         else:
-            for msg_dict in copy.deepcopy(messages):
+            for msg_dict in messages:
                 if msg_dict.get("content") is None:
                     msg_dict["content"] = ""
 
@@ -1428,7 +1455,13 @@ class OpenAIServingChat(OpenAIServingBase):
                     prompt_ids, assistant_prefix
                 )
 
-            if is_multimodal:
+            if is_multimodal and (
+                image_data
+                or video_data
+                or audio_data
+                or self._is_mossvl
+                or not self._skip_vlm_text_roundtrip
+            ):
                 prompt = self.tokenizer_manager.tokenizer.decode(prompt_ids)
 
         stop = request.stop

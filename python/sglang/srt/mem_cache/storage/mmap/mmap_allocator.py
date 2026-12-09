@@ -145,15 +145,25 @@ def _populate_setting(name, default):
     return value
 
 
-def _read_memfree_mb():
+def _read_meminfo_free_avail_mb():
+    memfree = memavail = None
     try:
         with open("/proc/meminfo") as stream:
             for line in stream:
                 if line.startswith("MemFree:"):
-                    return int(line.split()[1]) / 1024
+                    memfree = int(line.split()[1]) / 1024
+                elif line.startswith("MemAvailable:"):
+                    memavail = int(line.split()[1]) / 1024
+                if memfree is not None and memavail is not None:
+                    break
     except (OSError, ValueError, IndexError):
         pass
-    return None
+    return memfree, memavail
+
+
+def _read_memfree_mb():
+    memfree, _ = _read_meminfo_free_avail_mb()
+    return memfree
 
 
 def _populate_psi_file():
@@ -311,15 +321,22 @@ def _paced_populate(mm, alloc_bytes, advise, label=None):
             if off + length < alloc_bytes and fraction > stall_limit:
                 wait_for(2 * stall)
             while True:
-                memfree = _read_memfree_mb()
+                memfree, memavail = _read_meminfo_free_avail_mb()
                 if memfree is not None:
                     min_memfree = (
                         memfree if min_memfree is None else min(min_memfree, memfree)
                     )
+                # On high-RAM hosts with large clean file page cache, MemFree can dip below
+                # min_free while MemAvailable still has tens of GiB of reclaimable cache.
+                avail_headroom = (
+                    memavail is not None
+                    and memavail >= max(min_free * 8.0, 16384.0)
+                )
                 if (
                     off + length == alloc_bytes
                     or memfree is None
                     or memfree >= min_free
+                    or avail_headroom
                     or not wait_for(sleep_step)
                 ):
                     break

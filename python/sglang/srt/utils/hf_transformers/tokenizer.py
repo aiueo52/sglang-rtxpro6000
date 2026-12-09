@@ -1,3 +1,4 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
 # Copyright 2023-2024 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -37,7 +38,6 @@ from .common import (
     gguf_sidecar_dir,
     resolve_runai_obj_uri,
 )
-from .gguf_native import build_gguf_tokenizer, has_native_gguf_support
 from .mistral_utils import (
     _MISTRAL_TOKENIZER_REDIRECTS,
     is_bare_tekken_checkpoint,
@@ -500,13 +500,15 @@ def get_tokenizer(
     if (
         check_gguf_file(tokenizer_name)
         and gguf_sidecar_dir(tokenizer_name, "tokenizer_config.json") is None
-        and has_native_gguf_support(tokenizer_name)
     ):
-        _ensure_gguf_version()
-        tokenizer = build_gguf_tokenizer(tokenizer_name)
-        _fix_special_tokens_pattern(tokenizer)
-        attach_additional_stop_token_ids(tokenizer)
-        return patch_tokenizer(tokenizer)
+        from .gguf_native import build_gguf_tokenizer, has_native_gguf_support
+
+        if has_native_gguf_support(tokenizer_name):
+            _ensure_gguf_version()
+            tokenizer = build_gguf_tokenizer(tokenizer_name)
+            _fix_special_tokens_pattern(tokenizer)
+            attach_additional_stop_token_ids(tokenizer)
+            return patch_tokenizer(tokenizer)
 
     tokenizer_name = _resolve_tokenizer_name(tokenizer_name, kwargs)
 

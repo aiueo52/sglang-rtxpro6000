@@ -50,7 +50,6 @@ from fastapi import BackgroundTasks
 from sglang.srt.arg_groups.overrides import redacted_argv, redacted_server_args
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
-from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
 from sglang.srt.disaggregation.utils import DisaggregationMode
 from sglang.srt.environ import envs
 from sglang.srt.lora.lora_registry import LoRARef, LoRARegistry
@@ -93,7 +92,6 @@ from sglang.srt.managers.io_struct import (
 )
 from sglang.srt.managers.load_snapshot import create_load_snapshot_reader
 from sglang.srt.managers.mm_utils import wrap_shm_features
-from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
 from sglang.srt.managers.schedule_batch import (
     MultimodalDataItem,
     get_request_return_hidden_states_mode,
@@ -486,6 +484,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Initialize tokenizer and processor
         if self.model_config.is_multimodal and not get_disagg().language_model_only:
+            from sglang.srt.managers.multimodal_processor import (
+                get_mm_processor,
+                import_processors,
+            )
+
             import_processors(
                 "sglang.srt.multimodal.processors",
                 architectures=getattr(
@@ -681,6 +684,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if get_disagg().language_only:
             from sglang.srt.disaggregation.encoder.receiver import (
                 EncoderBootstrapServer,
+                create_mm_receiver,
             )
 
             # Shared mutable URL list: the bootstrap server appends / removes

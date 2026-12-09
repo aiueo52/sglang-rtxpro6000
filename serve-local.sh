@@ -26,6 +26,7 @@ CONTEXT_LENGTH="${CONTEXT_LENGTH:-262144}"
 PORT="${PORT:-8001}"
 MAMBA_SLOTS="${MAMBA_SLOTS:-24}"
 MAX_TOTAL_TOKENS="${MAX_TOTAL_TOKENS:-}"
+KV_CACHE_DTYPE="${KV_CACHE_DTYPE:-fp8_e4m3}"
 
 EXTRA_ARGS=()
 if [ -n "$MAX_TOTAL_TOKENS" ]; then
@@ -50,7 +51,7 @@ CMD=("${PYTHON:-python3}" -P "$REPO/server.py" serve \
   --load-format safetensors \
   --served-model-name flash-next \
   --host 127.0.0.1 --port "$PORT" --tp 1 \
-  --dtype bfloat16 --quantization modelopt_fp4 --kv-cache-dtype fp8_e4m3 \
+  --dtype bfloat16 --quantization modelopt_fp4 --kv-cache-dtype "$KV_CACHE_DTYPE" \
   --mem-fraction-static "$MEM_FRACTION" \
   --context-length "$CONTEXT_LENGTH" \
   --page-size 64 --max-running-requests 4 --sleep-on-idle \
@@ -77,16 +78,22 @@ import json, os, re, sys
 allowed = {
     "ADAPTIVE_CONFIG", "CC", "CONC", "CONTEXT_LENGTH", "CPATH", "CUDACXX",
     "CUDAHOSTCXX", "CXX", "DISPLAY_RESERVE_GB", "GPU_MEMORY_GB", "HF_HOME",
-    "HF_HUB_CACHE", "HF_HUB_OFFLINE", "HUGGINGFACE_HUB_CACHE", "LANG", "LC_ALL",
+    "HF_HUB_CACHE", "HF_HUB_OFFLINE", "HUGGINGFACE_HUB_CACHE", "KV_CACHE_DTYPE", "LANG", "LC_ALL",
     "LIBRARY_PATH", "MAMBA_SLOTS", "MAX_TOTAL_TOKENS", "MEM_FRACTION",
     "NUMBA_CACHE_DIR", "PATH", "PORT", "PYTHON", "PYTHONDONTWRITEBYTECODE",
     "PYTHONNOUSERSITE", "PYTHONPATH", "PYTORCH_CUDA_ALLOC_CONF", "TARGET_MODEL",
     "TEMP", "TMP", "TMPDIR", "TRANSFORMERS_CACHE", "TRANSFORMERS_OFFLINE",
     "WA_MEM_FRACTION",
 }
-prefixes = ("SGLANG_", "FLASHINFER_", "FLASH_NEXT_", "HB_1K_", "CUDA_", "TORCH", "TRITON_", "XDG_")
+prefixes = ("SGLANG_", "FLASHINFER_", "FLASH_NEXT_", "HB_1K_", "HBMTP_", "CUDA_", "TORCH", "TRITON_", "XDG_")
 sensitive = re.compile("TOKEN|KEY|SECRET|PASS|AUTH|CRED", re.IGNORECASE)
-_NONSECRET_ENV_KEYS = frozenset({"SGLANG_LOOPED_NUM_PASSES"})
+_NONSECRET_ENV_KEYS = frozenset({
+    "MAX_TOTAL_TOKENS",
+    "SGLANG_LOOPED_NUM_PASSES",
+    "SGLANG_THINK_GUARD_DRY_LONG_BYPASS",
+    "SGLANG_PREFILL_EARLY_FIRST_TOKEN",
+    "SGLANG_PREFILL_FIRST_TOKEN_FLUSH",
+})
 env = {key: "<redacted>" if (sensitive.search(key) and key not in _NONSECRET_ENV_KEYS) else value
        for key, value in os.environ.items()
        if key in allowed or key.startswith(prefixes)}

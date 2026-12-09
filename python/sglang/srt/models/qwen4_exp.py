@@ -1239,11 +1239,37 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         elif host_alloc in ("mmap", "mmap_thp", "anon", "anon_thp"):
             from sglang.srt.mem_cache.pool_host.common import alloc_registered_mmap
 
+            use_thp = host_alloc.endswith("_thp")
+            if (
+                not use_thp
+                and self._is_ple_q4
+                and host_alloc == "anon"
+                and os.environ.get("SGLANG_FAST_FRONT") == "1"
+            ):
+                # Default 0: under Linux THP defrag=[madvise], MADV_HUGEPAGE on 26.2 GB
+                # triggers synchronous direct compaction (48 s stall) even when fragmented
+                # MemFree exceeds table size. Opt-in via SGLANG_PLE_Q4_THP=1 (or =auto
+                # which only enables under non-blocking defrag=[never]/[defer]).
+                _q4_thp = os.environ.get("SGLANG_PLE_Q4_THP", "0").strip().lower()
+                if _q4_thp in ("1", "true", "yes", "on"):
+                    use_thp = True
+                elif _q4_thp == "auto":
+                    try:
+                        defrag = ""
+                        try:
+                            with open("/sys/kernel/mm/transparent_hugepage/defrag", "r", encoding="utf-8") as _df:
+                                defrag = _df.read()
+                        except OSError:
+                            pass
+                        if "[never]" in defrag or "[defer]" in defrag:
+                            use_thp = True
+                    except Exception:
+                        pass
             allocate = partial(
                 alloc_registered_mmap,
                 shape,
                 dtype,
-                thp=host_alloc.endswith("_thp"),
+                thp=use_thp,
                 private=host_alloc.startswith("anon"),
                 cuda_device=target_cuda_device,
                 release_gil=async_pin,
